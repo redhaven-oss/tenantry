@@ -639,7 +639,7 @@ One test waits up to 130 seconds for an unused connection to close. It runs only
 - An update or delete by `id` alone passes the guard. Read the model through `scope` first.
 - On MySQL, the guard knows the read of a new model only by its place in your code: the line and column of the insert.
 - The guard doesn't see queries that you send through SQLx directly.
-- One-database mode still needs a filter and a `central` wrapper by hand. The framework has no model-wide scopes, so each query names its condition. [`ROADMAP.md`](ROADMAP.md) says which parts Tenantry will write, and which parts stay yours.
+- One-database mode still needs a filter and a `central` wrapper by hand. The framework has no model-wide scopes, so each query names its condition. [`ROADMAP.md`](ROADMAP.md) says which parts Tenantry writes, and which parts stay yours.
 - A deleted tenant's values in a shared cache store or in Redis stay until they expire. See the framework limits.
 - MySQL and MariaDB commit each schema statement on its own. When a tenant migration stops after it made a table, and before the framework records the migration, each later run fails with "Table already exists". A `create` without `.id` drops that database, so call `create` again. With `.id`, drop the tenant's database first. For a tenant with data, remove what the migration made, and run `tenants:migrate` again. PostgreSQL and SQLite undo the whole migration.
 
