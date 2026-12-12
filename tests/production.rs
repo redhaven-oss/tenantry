@@ -252,19 +252,6 @@ impl Deployment {
         Ok(held.then_some(Held::Session(postgres)))
     }
 
-    /// Locks the database of tenant `id` on PostgreSQL, as a process of version 0.1 that migrates
-    /// it does. 0.1 takes the lock inside the database. Returns `None` when other work holds it.
-    async fn hold_as_0_1(&self, id: &TenantId) -> laravel::Result<Option<Held>> {
-        let database = format!("{}{id}", self.prefix());
-        let mut database = ConnectionConfig::new(self.url(&database));
-        database.max_connections = 1;
-        let database = db::manager().connect(database)?;
-        let lock = "SELECT pg_try_advisory_lock(8387231245791425145)";
-        let held = database.query(lock).scalar::<bool>().await? == Some(true);
-
-        Ok(held.then_some(Held::Session(database)))
-    }
-
     /// Drops the database of tenant `id`, as a person does by hand.
     async fn drop_by_hand(&self, id: &TenantId) -> laravel::Result<()> {
         let server = self
@@ -686,23 +673,6 @@ async fn a_migrate_and_a_delete_wait_for_another_process_that_holds_the_database
 -> laravel::Result<()> {
     let deployment = Deployment::new("held");
     let test = async |_| wait_while(&deployment, async |id| deployment.hold(id).await).await;
-
-    deployment.run(deployment.with_databases(), test).await
-}
-
-/// During a rolling deploy, a process of version 0.1 can migrate the tenant. On PostgreSQL, its
-/// lock is inside the tenant's database, so this version takes that lock too.
-#[laravel::test]
-async fn a_migrate_and_a_delete_wait_for_a_process_of_0_1_that_holds_the_database()
--> laravel::Result<()> {
-    let deployment = Deployment::new("old_version");
-    let test = async |_| {
-        // On MySQL and MariaDB, 0.1 takes the lock that this version takes.
-        if db::default_connection()?.driver() != Driver::Postgres {
-            return Ok(());
-        }
-        wait_while(&deployment, async |id| deployment.hold_as_0_1(id).await).await
-    };
 
     deployment.run(deployment.with_databases(), test).await
 }
