@@ -368,29 +368,6 @@ fn each_crate_has_the_lints_of_the_library() {
 }
 
 #[test]
-fn the_lock_of_0_1_ends_with_0_2() {
-    let version = env!("CARGO_PKG_VERSION");
-    let mut parts = version.split('.').map(str::parse::<u64>);
-    let (Some(Ok(major)), Some(Ok(minor))) = (parts.next(), parts.next()) else {
-        panic!("\nThe version {version} in Cargo.toml has no major and minor number.\n");
-    };
-    let database = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/database.rs"))
-        .expect("src/database.rs is readable");
-    let holds_the_lock_of_0_1 = database.contains("fn with_the_lock_of_0_1");
-
-    assert!(
-        (major, minor) < (0, 3) || !holds_the_lock_of_0_1,
-        "\nThe version is {version}, and src/database.rs still takes the PostgreSQL lock of 0.1 \
-         in `with_the_lock_of_0_1`. Only a rolling deploy from 0.1 needs it, and that deploy goes \
-         to 0.2. Remove the function and its calls, the `LockOf01` step and the `deploy!` \
-         scenarios of tests/lifecycle.rs, their entries in `AWAITS`, \
-         `a_migrate_and_a_delete_wait_for_a_process_of_0_1_that_holds_the_database` and \
-         `Deployment::hold_as_0_1` of tests/production.rs, and the rolling deploy line of \
-         README.md.\n",
-    );
-}
-
-#[test]
 fn the_crates_of_crates_keep_the_framework_out() {
     let mut broken = Vec::new();
     for krate in crates() {
@@ -969,8 +946,8 @@ fn resolve(
 /// calls that it awaits, in the order of the code: `prepare` for `prepare(tenant).await`,
 /// `dispatch` for `event.dispatch().await`, and `central(free)` for `central(|| free(tenant))`.
 /// A local variable is the call that it holds: `destroy` for `let gone = destroy(..); gone.await`.
-/// A future of src/ in an argument is in the call too: `in_one_process(with_the_lock_of_0_1)` for
-/// `let locked = with_the_lock_of_0_1(..); in_one_process(unlocked, &connection, locked).await`.
+/// A future of src/ in an argument is in the call too: `destroy(set_down)` for
+/// `let destroyed = destroy(unlocked, &tenant, set_down(..), removed); destroyed.await`.
 #[derive(Default)]
 struct Functions {
     /// The name of each `async fn` of src/, without its module or type, such as `destroy`.

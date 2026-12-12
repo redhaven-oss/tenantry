@@ -16,7 +16,7 @@ It needs `laravel-rust` 0.2. Its tests run on PostgreSQL, MySQL, MariaDB, and SQ
 ```toml
 [dependencies]
 laravel-rust = { version = "0.2", features = ["database-postgres"] }
-laravel-tenantry = "0.2"
+laravel-tenantry = "0.3"
 ```
 
 Your application's `laravel-rust` selects the database driver: `database-postgres`, `database-mysql`, or `database-sqlite`. Tenantry uses that driver. Without one, the framework's database crate doesn't compile, and its errors don't name the cause.
@@ -176,7 +176,7 @@ With a tenant database, `create` also creates the database and migrates it. `del
 - The work that builds the tenant runs as the tenant. So a `TenantEntered` listener reads it with `laravel_tenantry::tenant()`, and can call `migrate` for it. The `tenants` table doesn't have it yet: `tenants::find` returns nothing, `tenants::add_domain` gets "the tenant doesn't exist", and a central row can't refer to it. Do that work in a `TenantCreated` listener.
 - One `create` runs at a time in a process, and the others wait. So a second `create` of the same ID gets "the tenant already exists".
 - A lock for the tenant's database lets one process migrate it at a time. So when two processes create the same ID at the same moment, the second one waits, runs no migration, and gets "the tenant already exists". Two `tenants:migrate` commands are safe for the same reason. A SQLite database in memory has no such lock, because one process owns it.
-- On PostgreSQL, 0.1 took its lock inside the tenant's database, and 0.2 takes it on the server's `postgres` database. So during a rolling deploy from 0.1, 0.2 takes the lock of 0.1 too, and a process of each version never migrates one tenant at the same moment. 0.3 stops taking the lock of 0.1. So deploy 0.2 to each process before 0.3. A `delete` during the deploy can still leave a database: a `migrate` of 0.1 that read the tenant before the `delete` builds the database again. So delete a tenant after the deploy.
+- On PostgreSQL, 0.1 took its lock inside the tenant's database, and 0.3 doesn't take that lock. So to upgrade from 0.1, deploy 0.2 to each process before 0.3.
 
 `create` dispatches `TenantCreated`, and `delete` dispatches `TenantDeleted`. `update`, `add_domain`, and `remove_domain` dispatch `TenantUpdated`. `update` gives your closure the tenant's `data` in a transaction that locks the row, so two changes at the same time both stay. Write a listener to give a new tenant its first user or its default data:
 
