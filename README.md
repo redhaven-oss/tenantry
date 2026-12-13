@@ -57,7 +57,11 @@ let projects = run(&acme, || Project::ours().get()).await?;
 let total = central(|| Project::query().count()).await?;
 ```
 
-A tenant ID is a `TenantId`. It has 1 to 63 letters, digits, `-`, or `_`, because it names a database. `parse` checks the text once, and returns `Error::InvalidId` for any other text. An integer is always an ID, so `run(7, ..)` needs no `parse`. Each function that takes an ID takes a `TenantId` or an integer, and `Tenant::id` and the events hold a `TenantId`.
+A tenant ID is a `TenantId`. It has 1 to 63 lower case letters, digits, `-`, or `_`, because it names a database. `parse` checks the text once, and returns `Error::InvalidId` for any other text. An integer is always an ID, so `run(7, ..)` needs no `parse`. Each function that takes an ID takes a `TenantId` or an integer, and `Tenant::id` and the events hold a `TenantId`.
+
+An ID has no upper case letter, on any database. MySQL and MariaDB compare text without case by default, so `ACME` found the tenant `acme` there and read its rows. A tenant's database and its files can ignore case too: MySQL's database names do on Windows and macOS, and so do the file systems there. So no two tenants differ only in case, and a tenant column that compares text without case still reads only its tenant's rows.
+
+0.4 took upper case letters. A row of `tenants` with one now fails each read of it with `Error::InvalidId`, such as `tenants::all()`. Rename the tenant in lower case: its row, its domains, its tenant columns, and its database.
 
 Inside a tenant:
 
@@ -86,6 +90,7 @@ The tenant belongs to the work that you give to `run`, so two requests on one th
 The host resolvers match a domain. The others read a tenant ID.
 
 - A request that names a tenant that doesn't exist gets a 404.
+- An ID with an upper case letter, such as `/ACME/projects`, names no tenant, so it gets a 404.
 - A request that names no tenant runs in `central`.
 - The central domains serve the application itself. They are the host of `APP_URL`, or the hosts in `CENTRAL_DOMAINS`, with commas between them.
 - An entry of `CENTRAL_DOMAINS` is a host, or a host and a port, such as `localhost:8000` or `[::1]:8000`. Tenantry keeps the host only.

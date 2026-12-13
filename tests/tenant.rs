@@ -6,7 +6,7 @@ use common::{Project, User, assert_stopped, names, seed, statements};
 use laravel::db::values;
 use laravel::event::Event;
 use laravel::foundation::ApplicationBuilder;
-use laravel::model::create;
+use laravel::model::{create, row};
 use laravel::queue::{IntoMiddleware, Queueable, job};
 use laravel::testing::prelude::*;
 use laravel_tenantry::{
@@ -61,7 +61,7 @@ fn unguarded() -> Application {
 
 #[laravel::test(app = unguarded)]
 async fn scope_keeps_tenants_apart_without_the_guard(_app: Application) -> laravel::Result<()> {
-    seed().await?;
+    let taylor = seed().await?;
 
     assert_eq!(ours().await?, [""; 0]);
     assert_eq!(run(1, ours).await?, ["Alpha", "Beta"]);
@@ -71,7 +71,13 @@ async fn scope_keeps_tenants_apart_without_the_guard(_app: Application) -> larav
         let projects = Project::query().filter(scope(Project::name));
         projects.pluck(Project::name).await
     };
-    assert_eq!(run(tenant_id("Gamma"), named).await?, ["Gamma"]);
+    let delta = row!(Project {
+        tenant_id: 2,
+        user_id: taylor.id,
+        name: "delta"
+    });
+    Project::insert([delta]).await?;
+    assert_eq!(run(tenant_id("delta"), named).await?, ["delta"]);
     Ok(())
 }
 
