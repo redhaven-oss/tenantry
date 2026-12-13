@@ -10,9 +10,11 @@ use crate::tenant::Scope;
 
 pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
     let scope = Scope::current();
-    if matches!(scope, Some(Scope::Central)) {
-        return Ok(());
-    }
+    let tenant = match &scope {
+        Some(Scope::Central) => return Ok(()),
+        Some(Scope::Tenant(id, _)) => Some(id.as_str()),
+        None => None,
+    };
     let driver = match query.driver {
         db::Driver::Sqlite => Driver::Sqlite,
         db::Driver::Postgres => Driver::Postgres,
@@ -23,7 +25,7 @@ pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
         violation,
         table,
         column,
-    }) = guard.check(driver, &query.sql, query.location)
+    }) = guard.check(driver, &query.sql, query.location, tenant)
     else {
         return Ok(());
     };
@@ -32,6 +34,11 @@ pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
     Err(match (violation, scope) {
         (_, None) => Error::Outside { table, location },
         (Violation::Query, _) => Error::Unscoped {
+            table,
+            column,
+            location,
+        },
+        (Violation::OtherTenant, _) => Error::OtherTenant {
             table,
             column,
             location,

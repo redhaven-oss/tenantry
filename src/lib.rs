@@ -5,7 +5,8 @@
 //!
 //! - **One database.** Tenant rows share tables and carry a `tenant_id`. Name those tables with
 //!   [`TenantryServiceProvider::tenant_table`], and filter queries with [`scope`]. A query on a
-//!   tenant table that doesn't filter on its `tenant_id` fails before it reaches the database.
+//!   tenant table that doesn't filter on the current tenant's `tenant_id` fails before it reaches
+//!   the database.
 //!   A [`TenantTable`] gives the column another name. A [`TenantModel`] gives its table, sets
 //!   its tenant on create, and has the query of the current tenant. A handler takes [`Ours`]
 //!   for a tenant model that a route parameter names.
@@ -117,10 +118,13 @@ impl TenantryServiceProvider {
     /// Marks `table` as a table of the application's database whose rows belong to a tenant
     /// through a `tenant_id` column.
     ///
-    /// A statement on the table must then compare `tenant_id` with a value, as [`scope`] does, and
-    /// an insert must set it. A statement that doesn't fails with an [`Error`] before it reaches
-    /// the database, unless it runs in [`central`]. An update or delete of one row by its `id`
-    /// also passes, because that is how a model saves and deletes itself.
+    /// A statement on the table must then compare `tenant_id` with the current tenant's ID, as
+    /// [`scope`] does, and an insert must set it. A statement that doesn't fails with an [`Error`]
+    /// before it reaches the database, unless it runs in [`central`]. An update or delete of one
+    /// row by its `id` also passes, because that is how a model saves and deletes itself.
+    ///
+    /// The guard reads the ID that [`scope`] writes into the SQL. The SQL doesn't hold a bound
+    /// value, so a condition with one passes, whatever tenant it names.
     ///
     /// A [`TenantTable`] names other columns:
     ///
@@ -469,6 +473,23 @@ pub enum Error {
          of `laravel_tenantry::run` with `laravel_tenantry::scope`, or run it in `laravel_tenantry::central`"
     )]
     Unscoped {
+        /// The tenant table.
+        table: String,
+        /// The tenant column of the table.
+        column: String,
+        /// The place in the application's code that ran the statement.
+        location: &'static Location<'static>,
+    },
+    /// A read, update, or delete of a tenant table compared its tenant column with the ID of
+    /// another tenant. A query built in one tenant and run in another does, because [`scope`]
+    /// writes the ID of the tenant that it is called in.
+    #[error(
+        "the query at {location} compares `{column}` of the tenant table `{table}` with the ID of another tenant; \
+         `scope` writes the tenant that it is called in, so a query built in one tenant and run in another names \
+         the first; build the query in the closure of `laravel_tenantry::run`, or run it in \
+         `laravel_tenantry::central`"
+    )]
+    OtherTenant {
         /// The tenant table.
         table: String,
         /// The tenant column of the table.

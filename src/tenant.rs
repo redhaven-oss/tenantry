@@ -170,6 +170,20 @@ impl TenantId {
         let number: i64 = self.0.parse().ok()?;
         (number.to_string() == *self.0).then_some(number)
     }
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "an ID has only letters, digits, `-`, and `_`, so its literal needs no escape"
+    )]
+    fn literal(&self) -> db::Raw {
+        use laravel::db::AssertSqlSafe;
+
+        let sql = match self.as_number() {
+            Some(number) => number.to_string(),
+            None => format!("'{}'", self.0),
+        };
+        db::raw!(AssertSqlSafe(sql))
+    }
 }
 
 impl fmt::Display for TenantId {
@@ -515,13 +529,14 @@ pub(crate) fn current() -> Result<TenantId, Error> {
 /// # }
 /// ```
 ///
+/// The condition writes the tenant's ID into the SQL, such as `tenant_id = 7` or
+/// `tenant_id = 'acme'`, and not as a bound value. So the guard reads it, and stops the query in
+/// another tenant with [`Error::OtherTenant`].
+///
 /// In [`central`] work, the condition matches every row. Outside both, it matches no row.
 pub fn scope(column: impl IntoExpr) -> Condition {
     match Scope::current() {
-        Some(Scope::Tenant(id, _)) => match id.as_number() {
-            Some(number) => column.into_expr().eq(number),
-            None => column.into_expr().eq(id.to_string()),
-        },
+        Some(Scope::Tenant(id, _)) => column.into_expr().eq(id.literal()),
         Some(Scope::Central) => db::all(None::<Condition>),
         None => db::any(None::<Condition>),
     }

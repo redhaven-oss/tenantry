@@ -70,7 +70,8 @@ pub trait TenantModel: Model + TenantHooks {
     const COLUMN: Column<Self, Self::Value>;
 
     /// Returns the model's query, with the condition of the current tenant. Each call reads the
-    /// tenant again, so build the query inside [`run`](crate::run).
+    /// tenant again, so build the query inside [`run`](crate::run). In another tenant, the query
+    /// fails with [`Error::OtherTenant`](crate::Error::OtherTenant).
     ///
     /// In [`central`](crate::central), the query reads every row. Outside both, the guard stops
     /// it.

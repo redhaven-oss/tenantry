@@ -315,15 +315,79 @@ async fn a_table_names_its_tenant_column_and_its_key(_app: Application) -> larav
     .await
 }
 
-/// The guard's promise, checked by the database: a statement that the guard lets through
-/// touches the rows of one tenant at most. The statements come from a small grammar. For each
-/// one, the database counts the tenants of the rows that it touches.
+#[laravel::test(app = common::create)]
+async fn a_query_of_another_tenant_is_stopped_for_a_negative_id(
+    _app: Application,
+) -> laravel::Result<()> {
+    let taylor = seed().await?;
+    let minus = || {
+        create!(Project {
+            user_id: taylor.id,
+            name: "Minus"
+        })
+    };
+    run(-5, minus).await?;
+    run(i64::MIN, minus).await?;
+    let ours = || Project::query().filter(scope(Project::tenant_id));
+
+    for id in [-5, i64::MIN] {
+        assert_eq!(run(id, || ours().pluck(Project::name)).await?, ["Minus"]);
+    }
+    assert_eq!(run(5, || ours().count()).await?, 0);
+    let built = run(-5, || async { ours() }).await;
+    assert_stopped!(Error::OtherTenant { .. }, [run(5, || built.get())]);
+    Ok(())
+}
+
+/// An application in which `name` is the tenant column of `projects`. It stands in for the
+/// column of a tenant with a text ID.
+fn named() -> Application {
+    let projects = TenantTable::new("projects").column("name");
+    common::configure()
+        .with_providers(|providers| {
+            providers.add(TenantryServiceProvider::new().tenant_table(projects));
+        })
+        .refresh_database()
+        .create()
+}
+
+#[laravel::test(app = named)]
+async fn a_query_of_another_tenant_is_stopped_for_a_text_id(
+    _app: Application,
+) -> laravel::Result<()> {
+    let taylor = seed().await?;
+    let ids = ["Gamma", "a-b_C9", "-", "--", "007"];
+    let rows = ids[1..].iter().map(|&name| {
+        row!(Project {
+            tenant_id: 3,
+            user_id: taylor.id,
+            name
+        })
+    });
+    Project::insert(rows).await?;
+    let ours = || Project::query().filter(scope(Project::name));
+
+    for id in ids {
+        let names = run(common::tenant_id(id), || ours().pluck(Project::name)).await?;
+        assert_eq!(names, [id]);
+    }
+    let built = run(common::tenant_id("Gamma"), || async { ours() }).await;
+    assert_stopped!(
+        Error::OtherTenant { .. },
+        [run(common::tenant_id("Alpha"), || built.get())]
+    );
+    Ok(())
+}
+
+/// The guard's promise, checked by the database: a statement that the guard lets through in
+/// tenant 1 touches no row of another tenant. The statements come from a small grammar, and bind
+/// no value. For each one, the database counts the rows of other tenants that it touches.
 #[laravel::test(app = common::create)]
 #[expect(
     clippy::disallowed_types,
     reason = "the test sends SQL that it generates, with no value from outside the test"
 )]
-async fn a_statement_that_the_guard_passes_touches_one_tenant_at_most(
+async fn a_statement_that_the_guard_passes_touches_only_the_rows_of_its_tenant(
     _app: Application,
 ) -> laravel::Result<()> {
     use laravel::db::AssertSqlSafe;
@@ -339,11 +403,11 @@ async fn a_statement_that_the_guard_passes_touches_one_tenant_at_most(
     .await?;
     let app = db::manager().connection("app")?;
 
-    let (mut passed, mut stopped, mut spanning) = (0, 0, 0);
+    let (mut passed, mut stopped, mut foreign) = (0, 0, 0);
     let mut broken = Vec::new();
     for (statement, probe) in grammar(taylor) {
         let count = central(|| app.query(AssertSqlSafe(probe)).scalar::<i64>()).await?;
-        let tenants = count.unwrap_or_default();
+        let others = count.unwrap_or_default();
         let sent = run(1, || async {
             let query = app.query(AssertSqlSafe(statement.clone()));
             if statement.starts_with("SELECT") {
@@ -365,27 +429,28 @@ async fn a_statement_that_the_guard_passes_touches_one_tenant_at_most(
                 restore(taylor).await?;
             }
         }
-        if tenants > 1 {
-            spanning += 1;
+        if others > 0 {
+            foreign += 1;
             if !guarded {
-                broken.push(format!("{statement}  -- {tenants} tenants"));
+                broken.push(format!("{statement}  -- {others} rows of other tenants"));
             }
         }
     }
 
     assert!(
         broken.is_empty(),
-        "the guard passed statements on the rows of more than one tenant:\n{}",
+        "the guard passed statements on the rows of other tenants:\n{}",
         broken.join("\n")
     );
     assert!(
-        passed > 0 && stopped > 0 && spanning > 0,
+        passed > 0 && stopped > 0 && foreign > 0,
         "the grammar misses a case"
     );
     Ok(())
 }
 
-/// Statements on `projects`, each with a query that counts the tenants of the rows it touches.
+/// Statements on `projects`, each with a query that counts the rows of tenants other than 1 that
+/// it touches.
 fn grammar(user: i64) -> Vec<(String, String)> {
     let conditions = |on: &str| {
         let atoms = [
@@ -413,7 +478,7 @@ fn grammar(user: i64) -> Vec<(String, String)> {
 
     let mut statements = Vec::new();
     for condition in conditions("") {
-        let probe = format!("SELECT COUNT(DISTINCT tenant_id) FROM projects WHERE {condition}");
+        let probe = format!("SELECT COUNT(*) FROM projects WHERE ({condition}) AND tenant_id <> 1");
         for statement in [
             format!("SELECT id FROM projects WHERE {condition}"),
             format!("UPDATE projects SET name = name WHERE {condition}"),
@@ -426,7 +491,7 @@ fn grammar(user: i64) -> Vec<(String, String)> {
         let join = "FROM users u JOIN projects p ON p.user_id = u.id";
         statements.push((
             format!("SELECT u.name {join} WHERE {condition}"),
-            format!("SELECT COUNT(DISTINCT p.tenant_id) {join} WHERE {condition}"),
+            format!("SELECT COUNT(*) {join} WHERE ({condition}) AND p.tenant_id <> 1"),
         ));
     }
     for condition in conditions("projects.") {
@@ -436,8 +501,8 @@ fn grammar(user: i64) -> Vec<(String, String)> {
                  (SELECT 1 FROM projects WHERE projects.user_id = users.id AND {condition})"
             ),
             format!(
-                "SELECT COUNT(DISTINCT projects.tenant_id) FROM users \
-                 JOIN projects ON projects.user_id = users.id WHERE {condition}"
+                "SELECT COUNT(*) FROM users JOIN projects ON projects.user_id = users.id \
+                 WHERE ({condition}) AND projects.tenant_id <> 1"
             ),
         ));
     }
