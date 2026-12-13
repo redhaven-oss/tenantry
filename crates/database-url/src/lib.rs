@@ -1,3 +1,6 @@
+//! Internal to `laravel-tenantry`, and not for direct use. An application adds `laravel-tenantry`,
+//! and it brings this crate with it.
+//!
 //! The database URLs of `laravel-tenantry`. A tenant's database has the URL of the application's
 //! own database, with another database in it.
 //!

@@ -21,6 +21,8 @@ laravel-tenantry = "0.3"
 
 Your application's `laravel-rust` selects the database driver: `database-postgres`, `database-mysql`, or `database-sqlite`. Tenantry uses that driver. Without one, the framework's database crate doesn't compile, and its errors don't name the cause.
 
+Tenantry brings its own crates with it, such as `laravel-tenantry-guard` and `laravel-tenantry-macros`. Don't add them to your `Cargo.toml`.
+
 Register the provider in `src/app.rs`, and call the methods for the parts that you want:
 
 ```rust
