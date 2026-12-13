@@ -511,6 +511,8 @@ Without the connection, each query of the model inside `run` goes to the tenant'
 
 The tables are in the application's database, so their migrations go in the application's migrations, not in the tenant migrations.
 
+The guard knows a tenant table by its name alone, on each connection. So give each table of the tenant migrations a name that no tenant table has. A table of a tenant's database with a tenant table's name is checked as the tenant table: a query of it without `tenant_id` fails with `Error::Unscoped`. With the name of the table of a tenant model that the provider doesn't name, each statement on it fails with `Error::UnnamedTenantModel`. The guard can't go by the connection instead. On MySQL and MariaDB, a tenant's connection reaches the application's database by its name, as in `portal.replies`. And a `tenant_connection` can give a tenant the application's own database.
+
 `delete` drops the tenant's database, and deletes the tenant's rows of the tenant tables in the application's database. Work as a deleted tenant, such as a job that was queued before the `delete`, still reaches the application's database. So a tenant model there can write a row after the `delete`. A foreign key from the tenant column to `tenants.id` refuses such a row:
 
 ```rust
