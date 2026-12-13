@@ -158,11 +158,15 @@ impl TenantId {
     /// Returns [`Error::InvalidId`] when `text` isn't 1 to 63 lower case letters, digits, `-`, or
     /// `_`.
     pub fn new(text: &str) -> Result<Self, Error> {
-        if text.is_empty() || text.len() > Self::MAX_LENGTH || !text.bytes().all(Self::can_hold) {
-            return Err(Error::InvalidId);
+        if Self::can_be(text) {
+            Ok(Self(text.into()))
+        } else {
+            Err(Error::InvalidId)
         }
+    }
 
-        Ok(Self(text.into()))
+    fn can_be(text: &str) -> bool {
+        !text.is_empty() && text.len() <= Self::MAX_LENGTH && text.bytes().all(Self::can_hold)
     }
 
     fn can_hold(byte: u8) -> bool {
