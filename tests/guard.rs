@@ -4,8 +4,11 @@ use common::{Project, User, assert_stopped, names, panic_of, project, seed, stat
 use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, col};
 use laravel::model::{create, model, row, update};
+use laravel::routing::RouteModel;
 use laravel::testing::prelude::*;
-use laravel_tenantry::{Error, TenantTable, TenantryServiceProvider, central, run, scope};
+use laravel_tenantry::{
+    Error, Ours, TenantModel, TenantTable, TenantryServiceProvider, central, run, scope,
+};
 use serde_json::json;
 
 fn tenant(id: i64) -> db::Condition {
@@ -63,6 +66,78 @@ async fn a_query_without_the_tenant_is_stopped_before_the_database(
     let reached: Vec<_> = reached.map(|sql| sql.replace(['`', '"'], "")).collect();
     assert_eq!(reached, ["select users.id, users.name from users limit 1"]);
     assert_eq!(names().await?, ["Alpha", "Beta", "Gamma"]);
+    Ok(())
+}
+
+/// An application whose provider names no tenant table, so the guard knows `Project` only from its
+/// attribute.
+fn unnamed() -> Application {
+    common::with_provider(TenantryServiceProvider::new())
+}
+
+#[laravel::test(app = unnamed)]
+async fn a_tenant_model_that_the_provider_doesnt_name_is_stopped_before_the_database(
+    _app: Application,
+) -> laravel::Result<()> {
+    let taylor = create!(User { name: "Taylor" }).await?;
+    let statements = statements();
+    let each_use = async || {
+        assert_stopped!(
+            Error::UnnamedTenantModel {
+                model: "Project",
+                ..
+            },
+            [
+                Project::query().get(),
+                Project::find(3),
+                Project::query().update().name("Lost"),
+                Project::query().delete(),
+                Project::query().truncate(),
+                Project::ours().get(),
+                Project::query().filter(Project::scope()).count(),
+                taylor.projects().get(),
+                User::query().has(User::projects).get(),
+                Project::insert([row!(Project {
+                    tenant_id: 1,
+                    user_id: taylor.id,
+                    name: "Delta"
+                })]),
+                db::table("projects").get::<(i64,)>(),
+                db::query!("select * from projects").select(),
+            ]
+        );
+    };
+
+    run(1, &each_use).await;
+    central(&each_use).await;
+    each_use().await;
+    run(1, || async {
+        assert_stopped!(
+            Error::UnnamedTenantModel { .. },
+            [
+                create!(Project {
+                    user_id: taylor.id,
+                    name: "Delta"
+                }),
+                <Ours<Project> as RouteModel>::find(3),
+            ]
+        );
+    })
+    .await;
+
+    // On SQLite, `truncate` opens a transaction first.
+    let reached: Vec<_> = statements.lock().unwrap().drain(..).collect();
+    let reached = reached
+        .iter()
+        .filter(|sql| !["BEGIN", "ROLLBACK"].contains(&sql.as_str()));
+    assert_eq!(reached.count(), 0);
+    let error = Project::query().get().await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("add `.tenant_model::<Project>()` to the `TenantryServiceProvider`"),
+        "{error}"
+    );
     Ok(())
 }
 

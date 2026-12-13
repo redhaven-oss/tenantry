@@ -234,6 +234,33 @@ async fn a_tenant_model_names_its_column_and_its_key(_app: Application) -> larav
     .await
 }
 
+/// `with_documents` names `Document` alone, so the tables of the other tenant models are closed.
+#[laravel::test(app = with_documents)]
+async fn the_other_tenant_models_of_a_provider_are_stopped(
+    _app: Application,
+) -> laravel::Result<()> {
+    run(1, || async {
+        assert_stopped!(
+            Error::UnnamedTenantModel { model: "Task", .. },
+            [Task::ours().get()]
+        );
+        // Six tenant models have the table `projects`, and `Board` is the first by name.
+        assert_stopped!(
+            Error::UnnamedTenantModel { model: "Board", .. },
+            [
+                create!(Plan {
+                    user_id: 1,
+                    name: "Plan"
+                }),
+                Project::query().get(),
+            ]
+        );
+        assert_eq!(Document::ours().pluck(Document::title).await?, [""; 0]);
+        Ok(())
+    })
+    .await
+}
+
 /// A tenant model whose tenant column is text. `name` stands in for a `tenant_id` of a `string`
 /// column, such as a foreign key to `tenants.id`.
 #[laravel_tenantry::tenant_model(column = name)]

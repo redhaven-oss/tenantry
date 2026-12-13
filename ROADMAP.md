@@ -40,7 +40,7 @@ Done. The application writes no hook for a tenant model.
   - It implements the trait `laravel_tenantry::TenantModel`, which names the tenant column. `column = team_id` names another column.
   - A model without `#[model(hooks)]` gets `hooks`, and an `impl Hooks` whose `creating` sets the tenant column.
   - A model with `#[model(hooks)]` keeps its own `impl Hooks`. The application marks it with `#[laravel_tenantry::hooks]`, which sets the tenant column first in `creating`. Without that mark, the model doesn't compile, and the error names the mark.
-  - `TenantryServiceProvider::tenant_model::<Project>()` registers the tenant table from the model: its table, its tenant column, and its key.
+  - `TenantryServiceProvider::tenant_model::<Project>()` registers the tenant table from the model: its table, its tenant column, and its key. Without the call, each statement on the model's table fails with `Error::UnnamedTenantModel`, which names the call (GAP-39).
   - `TenantModel` gives `Project::ours()`, the model's query with the current tenant's condition, and `Project::scope()`, the condition alone. `scope()` returns a `TenantScope<Project>`, which `filter` and a relationship's `filter` take.
 - **Done when.** `create!(Project { name: "Delta" })` inside `run(2, ..)` saves `tenant_id` 2, and the model has no hook of its own. `tests/model.rs` checks it.
 
