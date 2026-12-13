@@ -1,12 +1,14 @@
 mod common;
 
+use std::panic::Location;
+
 use common::{Project, User, assert_stopped, names, panic_of, project, seed, statements};
 use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, col};
 use laravel::model::{Fill, create, model, row, update};
 use laravel::testing::prelude::*;
 use laravel_tenantry::{
-    Error, TenantModel, TenantTable, TenantryServiceProvider, central, run, scope,
+    Error, TenantCondition, TenantModel, TenantTable, TenantryServiceProvider, central, run, scope,
 };
 use serde_json::json;
 
@@ -66,6 +68,97 @@ async fn a_query_without_the_tenant_is_stopped_before_the_database(
     assert_eq!(reached, ["select users.id, users.name from users limit 1"]);
     assert_eq!(names().await?, ["Alpha", "Beta", "Gamma"]);
     Ok(())
+}
+
+/// The error of a query that the guard stopped without a tenant condition: what the query has in
+/// its place, the place that the error names, and its message.
+fn unscoped<T: std::fmt::Debug>(
+    result: laravel::Result<T>,
+) -> (TenantCondition, &'static Location<'static>, String) {
+    let error = result.expect_err("the guard stops the query");
+    let Some(&Error::Unscoped {
+        condition,
+        location,
+        ..
+    }) = error.downcast_ref::<Error>()
+    else {
+        panic!("{error}");
+    };
+    (condition, location, error.to_string())
+}
+
+/// [`unscoped`], for a query at the line `line` of this file.
+fn unscoped_at<T: std::fmt::Debug>(
+    result: laravel::Result<T>,
+    line: u32,
+) -> (TenantCondition, &'static Location<'static>, String) {
+    let (condition, location, message) = unscoped(result);
+    assert_eq!((location.file(), location.line()), (file!(), line));
+    (condition, location, message)
+}
+
+/// Each way to leave out the tenant condition gets a message that names what the query has in
+/// its place, and the fix for it.
+#[laravel::test(app = common::create)]
+async fn the_error_of_an_unscoped_query_names_its_cause_and_its_fix(
+    _app: Application,
+) -> laravel::Result<()> {
+    seed().await?;
+    let before = Project::ours();
+    let in_central = central(|| async { Project::ours() }).await;
+    let in_run = "build the query in the closure of `laravel_tenantry::run`";
+    let loose = "with its `tenant_id` condition under `OR` or `NOT`, or other than \
+                 `tenant_id = <the tenant>`, so it can reach the rows of other tenants; join \
+                 `laravel_tenantry::scope` to the other conditions with `&`, or give it a \
+                 `filter` of its own";
+
+    run(1, || async {
+        let either = Project::query().filter(scope(Project::tenant_id) | Project::name.eq("Gamma"));
+        let (condition, at, message) = unscoped_at(either.count().await, line!());
+        assert_eq!(condition, TenantCondition::Loose);
+        assert_eq!(
+            message,
+            format!("the query at {at} uses the tenant table `projects` {loose}")
+        );
+        let neither = Project::query().filter(!scope(Project::tenant_id));
+        let (condition, at, message) = unscoped_at(neither.count().await, line!());
+        assert_eq!(condition, TenantCondition::Loose);
+        assert_eq!(
+            message,
+            format!("the query at {at} uses the tenant table `projects` {loose}")
+        );
+
+        let (condition, at, message) = unscoped_at(in_central.count().await, line!());
+        assert_eq!(condition, TenantCondition::EachRow);
+        assert_eq!(
+            message,
+            format!(
+                "the query at {at} uses the tenant table `projects` with `1 = 1` in place of a \
+                 `tenant_id` condition; `ours` and `scope` write `1 = 1` in `central`, so a query \
+                 built in `central` has it; {in_run}"
+            )
+        );
+        let (condition, at, message) = unscoped_at(before.count().await, line!());
+        assert_eq!(condition, TenantCondition::NoRow);
+        assert_eq!(
+            message,
+            format!(
+                "the query at {at} uses the tenant table `projects` with `0 = 1` in place of a \
+                 `tenant_id` condition; `ours` and `scope` write `0 = 1` outside both `run` and \
+                 `central`, so a query built before `run` has it; {in_run}"
+            )
+        );
+
+        let missing = "uses the tenant table `projects` without a `tenant_id` condition; start it \
+                       from the tenant model's `ours()`, such as `ours().find(id)` in place of \
+                       `find(id)`, or filter it with `laravel_tenantry::scope`, or run it in \
+                       `laravel_tenantry::central`";
+        let (condition, at, message) = unscoped_at(Project::query().count().await, line!());
+        assert_eq!(condition, TenantCondition::Missing);
+        assert_eq!(message, format!("the query at {at} {missing}"));
+        Ok(())
+    })
+    .await
 }
 
 #[laravel::test(app = common::create)]

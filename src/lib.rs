@@ -61,7 +61,7 @@ use laravel::foundation::ServiceProvider;
 pub use self::binding::Ours;
 use self::database::Database;
 use self::guard::Guard;
-pub use self::guard::TenantTable;
+pub use self::guard::{TenantCondition, TenantTable};
 use self::identify::{By, Stored};
 pub use self::identify::{Resolver, by, require_central, require_tenant, throttle};
 pub use self::migrator::{TenantMigrations, tenant_migrations};
@@ -529,12 +529,12 @@ pub enum Error {
         /// The place in the application's code that ran the statement.
         location: &'static Location<'static>,
     },
-    /// A read, update, or delete of a tenant table had no condition on its tenant column.
-    /// A query built before [`run`] has none, because [`scope`] reads the tenant when it is called.
+    /// A read, update, or delete of a tenant table had no condition on its tenant column that
+    /// the guard reads as the tenant. The message names what the query has in its place, and the
+    /// fix for it.
     #[error(
-        "the query at {location} uses the tenant table `{table}` without a `{column}` condition; `scope` reads \
-         the tenant when it is called, so a query built before `run` has none; build the query in the closure \
-         of `laravel_tenantry::run` with `laravel_tenantry::scope`, or run it in `laravel_tenantry::central`"
+        "the query at {location} uses the tenant table `{table}` {}",
+        guard::unscoped(*.condition, .column)
     )]
     Unscoped {
         /// The tenant table.
@@ -543,6 +543,8 @@ pub enum Error {
         column: String,
         /// The place in the application's code that ran the statement.
         location: &'static Location<'static>,
+        /// What the query has in place of the tenant condition.
+        condition: TenantCondition,
     },
     /// A read, update, or delete of a tenant table compared its tenant column with the ID of
     /// another tenant, or with a number. A query built in one tenant and run in another does,
