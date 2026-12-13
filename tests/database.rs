@@ -6,12 +6,13 @@ use std::future::IntoFuture;
 
 use common::{Note, Ticket, assert_stopped, statements, with_databases as create};
 use laravel::config::database::ConnectionConfig;
-use laravel::db::{self, Driver, col};
+use laravel::db::{self, Driver, col, values};
 use laravel::model::{create, model};
 use laravel::storage;
 use laravel::testing::prelude::*;
 use laravel_tenantry::{
-    Error, TenantModel, TenantryServiceProvider, central, migrate, run, scope, tenants,
+    Error, TenantCondition, TenantMigrations, TenantModel, TenantryServiceProvider, central,
+    migrate, run, scope, tenants,
 };
 
 async fn bodies() -> laravel::Result<Vec<String>> {
@@ -131,8 +132,12 @@ struct Unnamed {
 /// `replies` in its own database. A reply refers to its ticket, so the provider names the tickets
 /// first.
 fn with_both_modes() -> Application {
+    both_modes(common::tenant_migrations())
+}
+
+fn both_modes(tenant_migrations: TenantMigrations) -> Application {
     let provider = TenantryServiceProvider::new()
-        .tenant_database(common::tenant_migrations())
+        .tenant_database(tenant_migrations)
         .tenant_model::<Unnamed>()
         .tenant_model::<Ticket>()
         .tenant_table("replies");
@@ -220,6 +225,118 @@ async fn a_query_without_a_connection_reads_the_tenants_database(
     let read =
         async || Ok::<_, laravel::Error>((bodies().await.is_err(), Ticket::ours().count().await?));
     assert_eq!(run(tenant_id("initech"), read).await?, (true, 0));
+    Ok(())
+}
+
+laravel_tenantry::tenant_migrations!(fn same_names = "tests/migrations/same_names");
+
+/// The application of `with_both_modes`, whose tenant databases have a `replies` table, with the
+/// name of a tenant table, and a `projects` table, with the name of the table of the tenant model
+/// `Project`, which the provider doesn't name.
+fn with_tenant_table_names_in_each_database() -> Application {
+    both_modes(same_names())
+}
+
+/// The name of the default connection's database, or `None` on SQLite.
+async fn database_name() -> laravel::Result<Option<String>> {
+    let connection = db::default_connection()?;
+    let name = match connection.driver() {
+        Driver::Postgres => "SELECT current_database()::text",
+        Driver::MySql | Driver::MariaDb => "SELECT CAST(DATABASE() AS CHAR)",
+        Driver::Sqlite => return Ok(None),
+    };
+    connection.query(name).scalar().await
+}
+
+/// The guard knows a tenant table by its name, on each connection. So it checks a table of the
+/// tenant's database with that name as the tenant table.
+#[laravel::test(app = with_tenant_table_names_in_each_database)]
+async fn a_table_of_a_tenants_database_with_a_tenant_tables_name_is_checked_as_one(
+    _app: Application,
+) -> laravel::Result<()> {
+    storage::fake("local")?;
+    storage::fake("public")?;
+    // The tables stay in the tenant's database after the test, so no other test has the ID.
+    let hooli = || tenant_id("hooli");
+    tenants::create().id(hooli()).await?;
+    run(hooli(), common::write_ticket).await?;
+
+    assert_stopped!(
+        Error::Unscoped {
+            condition: TenantCondition::Missing,
+            ..
+        },
+        [run(hooli(), || db::table("replies").count())]
+    );
+    assert_stopped!(
+        Error::UnnamedTenantModel {
+            model: "Project",
+            ..
+        },
+        [run(hooli(), || db::table("projects").count())]
+    );
+
+    // On MySQL and MariaDB, the tenant's connection reaches the application's database by its
+    // name. Only the application's `replies` has a `tenant_id`. The test's writes don't commit, so
+    // the tenant's connection reads no row of them.
+    let connection = run(hooli(), async || db::default_connection()).await?;
+    if let Some(database) = database_name().await?
+        && matches!(connection.driver(), Driver::MySql | Driver::MariaDb)
+    {
+        let shared = format!("{database}.replies");
+        let read = || {
+            connection
+                .table(shared.as_str())
+                .pluck::<String>("tenant_id")
+        };
+        assert_eq!(central(read).await?, [""; 0]);
+        assert_stopped!(Error::Unscoped { .. }, [run(hooli(), read)]);
+    }
+
+    // `delete` deletes the rows of the tenant tables on the application's connection.
+    tenants::delete(hooli()).await?;
+    assert_eq!(central(|| db::table("replies").count()).await?, 0);
+    Ok(())
+}
+
+/// An application whose tenants get the application's own database from `tenant_connection`,
+/// with the tenant table `replies`.
+fn with_the_applications_database_for_each_tenant() -> Application {
+    let provider = TenantryServiceProvider::new()
+        .tenant_database(common::tenant_migrations())
+        .tenant_connection(|_| {
+            db::manager()
+                .configuration("app")
+                .expect("the application's connection")
+        })
+        .tenant_table("replies");
+    common::configure()
+        .with_migrations(common::ticket_migrations())
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .refresh_database()
+        .create()
+}
+
+/// The name of a tenant's connection doesn't say which database it reaches. So the guard checks a
+/// tenant table on a tenant's connection too.
+#[laravel::test(app = with_the_applications_database_for_each_tenant)]
+async fn a_tenants_connection_to_the_applications_database_is_checked(
+    _app: Application,
+) -> laravel::Result<()> {
+    // `create` would run the tenant migrations in the application's database.
+    let id = tenant_id("hooli");
+    let row = values! { id: id.as_str(), data: &serde_json::json!({}) };
+    central(|| db::table("tenants").insert(row)).await?;
+
+    let connection = async || Ok::<_, laravel::Error>(db::default_connection()?.name().to_owned());
+    assert_eq!(run(&id, connection).await?, "tenant_hooli");
+    assert_eq!(run(&id, database_name).await?, database_name().await?);
+    assert_stopped!(
+        Error::Unscoped { .. },
+        [run(&id, || db::table("replies").count())]
+    );
     Ok(())
 }
 
