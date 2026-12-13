@@ -158,14 +158,15 @@ impl TenantId {
     /// Returns [`Error::InvalidId`] when `text` isn't 1 to 63 lower case letters, digits, `-`, or
     /// `_`.
     pub fn new(text: &str) -> Result<Self, Error> {
-        let names_a_database = |byte: u8| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
-        };
-        if text.is_empty() || text.len() > Self::MAX_LENGTH || !text.bytes().all(names_a_database) {
+        if text.is_empty() || text.len() > Self::MAX_LENGTH || !text.bytes().all(Self::can_hold) {
             return Err(Error::InvalidId);
         }
 
         Ok(Self(text.into()))
+    }
+
+    fn can_hold(byte: u8) -> bool {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
     }
 
     /// Returns the ID as text.
