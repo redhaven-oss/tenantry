@@ -79,7 +79,8 @@ pub struct Ticket {
 }
 
 /// Writes a ticket and a reply for the current tenant, with its ID as their text. `replies` is a
-/// tenant table without a tenant model.
+/// tenant table without a tenant model. The reply names the application's connection, as the
+/// ticket does, so both stay in the application's database beside a database for each tenant.
 pub async fn write_ticket() -> laravel::Result<()> {
     let name: String = laravel_tenantry::id()?;
     let ticket = create!(Ticket {
@@ -87,7 +88,10 @@ pub async fn write_ticket() -> laravel::Result<()> {
     })
     .await?;
     let reply = values! { tenant_id: &name, ticket_id: ticket.id, body: &name };
-    db::table("replies").insert(reply).await?;
+    db::connection("app")?
+        .table("replies")
+        .insert(reply)
+        .await?;
     Ok(())
 }
 
