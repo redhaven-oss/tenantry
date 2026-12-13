@@ -4,12 +4,15 @@ use common::tenant_id;
 
 use std::future::IntoFuture;
 
-use common::{Note, assert_stopped, statements, with_databases as create};
+use common::{Note, Ticket, assert_stopped, statements, with_databases as create};
 use laravel::config::database::ConnectionConfig;
-use laravel::db::{self, Driver};
-use laravel::model::create;
+use laravel::db::{self, Driver, col};
+use laravel::model::{create, model};
+use laravel::storage;
 use laravel::testing::prelude::*;
-use laravel_tenantry::{Error, TenantryServiceProvider, central, migrate, run, tenants};
+use laravel_tenantry::{
+    Error, TenantModel, TenantryServiceProvider, central, migrate, run, scope, tenants,
+};
 
 async fn bodies() -> laravel::Result<Vec<String>> {
     Note::query().order_by(Note::id).pluck(Note::body).await
@@ -112,6 +115,111 @@ async fn each_tenant_reads_and_writes_its_own_database(_app: Application) -> lar
     assert_eq!(run(42, || db::table("notes").count()).await?, 1);
     let (acme, other) = tokio::join!(run(tenant_id("acme"), bodies), run(42, bodies));
     assert_eq!((acme?.len(), other?.len()), (2, 1));
+    Ok(())
+}
+
+/// The tickets, through a tenant model without a connection.
+#[laravel_tenantry::tenant_model]
+#[model(table = "tickets")]
+struct Unnamed {
+    id: i64,
+    tenant_id: String,
+    subject: String,
+}
+
+/// An application with a database for each tenant, and with the tenant tables `tickets` and
+/// `replies` in its own database. A reply refers to its ticket, so the provider names the tickets
+/// first.
+fn with_both_modes() -> Application {
+    let provider = TenantryServiceProvider::new()
+        .tenant_database(common::tenant_migrations())
+        .tenant_model::<Unnamed>()
+        .tenant_model::<Ticket>()
+        .tenant_table("replies");
+    common::configure()
+        .with_migrations(common::ticket_migrations())
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .refresh_database()
+        .create()
+}
+
+/// The current tenant's replies, on the application's connection.
+async fn replies() -> laravel::Result<Vec<String>> {
+    let replies = db::connection("app")?.table("replies");
+    replies.filter(scope(col("tenant_id"))).pluck("body").await
+}
+
+#[laravel::test(app = with_both_modes)]
+async fn a_tenant_model_on_the_applications_connection_works_beside_the_tenants_database(
+    _app: Application,
+) -> laravel::Result<()> {
+    storage::fake("local")?;
+    storage::fake("public")?;
+    for id in ["acme", "globex"].map(tenant_id) {
+        tenants::create().id(&id).await?;
+        let write = async || {
+            create!(Note { body: id.as_str() }).await?;
+            common::write_ticket().await
+        };
+        run(&id, write).await?;
+    }
+
+    // The note is in the tenant's database, and the ticket and the reply are in the application's.
+    let read = async || {
+        let tickets = Ticket::ours().pluck(Ticket::subject).await?;
+        Ok::<_, laravel::Error>((bodies().await?, tickets, replies().await?))
+    };
+    let acme = || vec!["acme".to_owned()];
+    assert_eq!(
+        run(tenant_id("acme"), read).await?,
+        (acme(), acme(), acme())
+    );
+    let every = || {
+        central(|| async {
+            let tickets = Ticket::query().order_by(Ticket::id).pluck(Ticket::subject);
+            let replies = db::table("replies").order_by("id").pluck("body");
+            Ok::<_, laravel::Error>((tickets.await?, replies.await?))
+        })
+    };
+    let both = ["acme", "globex"].map(str::to_owned).to_vec();
+    assert_eq!(every().await?, (both.clone(), both));
+
+    tenants::delete(tenant_id("acme")).await?;
+    let globex = vec!["globex".to_owned()];
+    assert_eq!(every().await?, (globex.clone(), globex));
+
+    // Work as the deleted tenant still reaches the application's database. The foreign key to
+    // `tenants.id` refuses its ticket.
+    let late = run(tenant_id("acme"), common::write_ticket).await;
+    assert!(db::is_foreign_key_violation(&late.unwrap_err()));
+    Ok(())
+}
+
+#[laravel::test(app = with_both_modes)]
+async fn a_query_without_a_connection_reads_the_tenants_database(
+    _app: Application,
+) -> laravel::Result<()> {
+    tenants::create().id(tenant_id("acme")).await?;
+    run(tenant_id("acme"), common::write_ticket).await?;
+
+    // Inside a tenant, the default connection is the tenant's database, which has no such table.
+    // The guard passes each query, and the database's error names the tenant's connection.
+    let unnamed = run(tenant_id("acme"), || Unnamed::ours().count()).await;
+    let replies = || db::table("replies").filter(scope(col("tenant_id"))).count();
+    let table = run(tenant_id("acme"), replies).await;
+    for read in [unnamed, table] {
+        let error = read.expect_err("the tenant's database has the table");
+        assert!(error.downcast_ref::<Error>().is_none(), "{error}");
+        assert!(error.to_string().contains("tenant_acme"), "{error}");
+    }
+    assert_eq!(central(|| Unnamed::query().count()).await?, 1);
+
+    // An ID that no tenant has gets no connection. The application's connection still works.
+    let read =
+        async || Ok::<_, laravel::Error>((bodies().await.is_err(), Ticket::ours().count().await?));
+    assert_eq!(run(tenant_id("initech"), read).await?, (true, 0));
     Ok(())
 }
 
