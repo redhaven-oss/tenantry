@@ -19,9 +19,8 @@ use laravel::config::database::ConnectionConfig;
     clippy::disallowed_types,
     reason = "the tests create and drop databases by hand, as a person does"
 )]
-use laravel::db::sqlx::AssertSqlSafe;
-use laravel::db::sqlx::{Connection as _, Executor as _, PgConnection};
-use laravel::db::{self, AnyConnection, Driver, values};
+use laravel::db::AssertSqlSafe;
+use laravel::db::{self, Connection, Driver, values};
 use laravel::event::Event;
 use laravel::foundation::ApplicationBuilder;
 use laravel::model::create;
@@ -157,7 +156,7 @@ impl Deployment {
     }
 
     /// A connection to the server, on the database that always exists.
-    fn server(&self) -> Option<AnyConnection> {
+    fn server(&self) -> Option<Connection> {
         let mut server = ConnectionConfig::new(self.server.clone()?);
         server.max_connections = 1;
 
@@ -166,7 +165,7 @@ impl Deployment {
 
     /// The databases of the test's tenants that the server has. A set, because the server lists
     /// them in no fixed order.
-    async fn databases(&self, server: &AnyConnection) -> laravel::Result<BTreeSet<String>> {
+    async fn databases(&self, server: &Connection) -> laravel::Result<BTreeSet<String>> {
         let names = match server.driver() {
             Driver::Postgres => "SELECT datname::text FROM pg_database",
             _ => "SELECT CAST(schema_name AS CHAR) FROM information_schema.schemata",
@@ -269,7 +268,7 @@ impl Deployment {
 /// The lock of another process on a tenant's database. It ends when its file or its session closes.
 enum Held {
     File(std::fs::File),
-    Session(AnyConnection),
+    Session(Connection),
 }
 
 impl Held {
@@ -283,14 +282,14 @@ impl Held {
 
 /// A second set of connections to the database of tenant `id`, as another process of the
 /// application has.
-fn another_process(id: &str) -> laravel::Result<AnyConnection> {
+fn another_process(id: &str) -> laravel::Result<Connection> {
     let connection = db::manager().connection(&format!("tenant_{id}"))?;
 
     db::manager().connect(connection.configuration().clone())
 }
 
 /// `database` as the server reads a name. A UUID has `-` in it.
-fn quoted(server: &AnyConnection, database: &str) -> String {
+fn quoted(server: &Connection, database: &str) -> String {
     match server.driver() {
         Driver::Postgres => format!("\"{database}\""),
         _ => format!("`{database}`"),
@@ -448,9 +447,12 @@ fn in_another_process(url: &str, sql: &str) {
                 .build()
                 .unwrap();
             runtime.block_on(async {
-                let mut connection = PgConnection::connect(url).await.unwrap();
-                connection.execute(AssertSqlSafe(sql)).await.unwrap();
-                connection.close().await.unwrap();
+                let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+                    .await
+                    .unwrap();
+                let work = async move { client.batch_execute(sql).await.unwrap() };
+                let ((), ended) = tokio::join!(work, connection);
+                ended.unwrap();
             });
         });
     });

@@ -13,5 +13,5 @@ disallowed-methods = [
 ]
 
 disallowed-types = [
-    { path = "laravel::db::sqlx::AssertSqlSafe", reason = "it sends text as SQL with no bound values. Bind values with the query builder. Only `statement` in `src/database.rs` sends SQL text, for statements that take no values" },
+    { path = "laravel::db::AssertSqlSafe", reason = "it sends text as SQL with no bound values. Bind values with the query builder. Only `statement` in `src/database.rs` sends SQL text, for statements that take no values" },
 ]

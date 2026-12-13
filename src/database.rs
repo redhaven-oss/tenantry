@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use laravel::config::app::Environment;
 use laravel::config::database::{ConnectionConfig, Host, Source};
-use laravel::db::{self, AnyConnection, Driver, Migrations};
-use laravel_database::db::migrations::Migrator;
+use laravel::db::{self, Connection, Driver, Migrations};
 use laravel_database::db::migrations::database::drop_all;
+use laravel_database::db::migrations::{MigrationsInternals, Migrator};
 use laravel_tenantry_database_url::{database_of, file_stem, with_database, with_suffix};
 use tokio::sync::Mutex;
 
@@ -61,7 +61,7 @@ pub(crate) async fn one_at_a_time<T>(work: impl Future<Output = T>) -> T {
 
 async fn in_one_process<T>(
     _: Unlocked,
-    connection: &AnyConnection,
+    connection: &Connection,
     work: impl Future<Output = laravel::Result<T>>,
 ) -> laravel::Result<T> {
     let work = HOLDS_A_DATABASE.scope((), work);
@@ -104,7 +104,7 @@ async fn in_one_process<T>(
     done
 }
 
-async fn lock_file(connection: &AnyConnection) -> laravel::Result<Option<std::fs::File>> {
+async fn lock_file(connection: &Connection) -> laravel::Result<Option<std::fs::File>> {
     let database = connection
         .query(SQLITE_FILE_OR_EMPTY_IN_MEMORY)
         .scalar::<String>()
@@ -173,7 +173,7 @@ pub(crate) async fn register(tenant: &Tenant) -> laravel::Result<String> {
 struct DatabaseName(String);
 
 impl DatabaseName {
-    fn of(connection: &AnyConnection) -> Result<Option<Self>, Error> {
+    fn of(connection: &Connection) -> Result<Option<Self>, Error> {
         let driver = connection.driver();
         if driver == Driver::Sqlite {
             return Ok(None);
@@ -300,7 +300,7 @@ pub(crate) async fn prepare(
     ran
 }
 
-async fn create(connection: &AnyConnection) -> laravel::Result<()> {
+async fn create(connection: &Connection) -> laravel::Result<()> {
     let Some((server, database)) = server(connection)? else {
         return Ok(());
     };
@@ -326,7 +326,7 @@ async fn create(connection: &AnyConnection) -> laravel::Result<()> {
     created
 }
 
-async fn found(server: &AnyConnection, database: &DatabaseName) -> laravel::Result<bool> {
+async fn found(server: &Connection, database: &DatabaseName) -> laravel::Result<bool> {
     let name = database.0.as_str();
     let found = if server.driver() == Driver::Postgres {
         db::query!(
@@ -390,7 +390,7 @@ pub(crate) async fn when_migrated<T>(
     in_one_process(unlocked, &connection, checked).await
 }
 
-async fn has_each_migration(registered: &AnyConnection) -> laravel::Result<bool> {
+async fn has_each_migration(registered: &Connection) -> laravel::Result<bool> {
     let config = laravel::config();
     let migrations = config
         .get::<Tenancy>()
@@ -429,7 +429,7 @@ async fn has_each_migration(registered: &AnyConnection) -> laravel::Result<bool>
         .all(|name| ran.iter().any(|ran| ran.name == *name)))
 }
 
-async fn drop_database(connection: &AnyConnection) -> laravel::Result<()> {
+async fn drop_database(connection: &Connection) -> laravel::Result<()> {
     let the_next_test_uses_its_tables = laravel::config().app.env == Environment::Testing;
     if the_next_test_uses_its_tables {
         return Ok(());
@@ -456,7 +456,7 @@ async fn drop_database(connection: &AnyConnection) -> laravel::Result<()> {
     dropped
 }
 
-fn server(connection: &AnyConnection) -> laravel::Result<Option<(AnyConnection, DatabaseName)>> {
+fn server(connection: &Connection) -> laravel::Result<Option<(Connection, DatabaseName)>> {
     let Some(database) = DatabaseName::of(connection)? else {
         return Ok(None);
     };
@@ -480,8 +480,8 @@ fn server(connection: &AnyConnection) -> laravel::Result<Option<(AnyConnection, 
     clippy::disallowed_types,
     reason = "the one place that sends SQL text; its callers quote each name in it"
 )]
-async fn statement(connection: &AnyConnection, sql: String) -> laravel::Result<()> {
-    use laravel::db::sqlx::AssertSqlSafe;
+async fn statement(connection: &Connection, sql: String) -> laravel::Result<()> {
+    use laravel::db::AssertSqlSafe;
 
     connection
         .query(AssertSqlSafe(sql))

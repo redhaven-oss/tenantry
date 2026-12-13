@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use laravel::console::{Console, clap};
 use laravel::container::Inject;
 use laravel::db::Seeders;
-use laravel_database::db::seeders;
+use laravel_database::db::seeders::{self, SeedersInternals};
 
 use crate::registry;
 use crate::{Error, Tenant, TenantId};
