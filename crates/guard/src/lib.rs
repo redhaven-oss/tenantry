@@ -31,10 +31,10 @@ use std::panic::Location;
 use std::sync::{Mutex, PoisonError};
 
 use sqlparser::ast::{
-    Assignment, AssignmentTarget, BinaryOperator, Delete, Expr, FromTable, Ident, Insert,
-    JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OnConflict, OnConflictAction,
-    OnInsert, Query, Select, Statement, TableFactor, TableObject, TableWithJoins, UnaryOperator,
-    Update, UpdateTableFromKind, Value, ValueWithSpan, Visit, Visitor,
+    Assignment, AssignmentTarget, BinaryOperator, ConflictTarget, Delete, Expr, FromTable, Ident,
+    Insert, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OnConflict, OnConflictAction,
+    OnInsert, Query, Select, SqliteOnConflict, Statement, TableFactor, TableObject, TableWithJoins,
+    UnaryOperator, Update, UpdateTableFromKind, Value, ValueWithSpan, Visit, Visitor,
 };
 use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
@@ -150,6 +150,12 @@ pub enum Unscoped {
     EachRow,
     /// `0 = 1`, which no row meets. It comes before `1 = 1`.
     NoRow,
+    /// The conflict target of an upsert on PostgreSQL or SQLite, without the tenant column. The
+    /// upsert updates the row with the same key, which can be a row of another tenant.
+    UniqueKey,
+    /// Any unique key of the table: an upsert on MySQL or MariaDB updates the row with the same
+    /// value of any unique key, and a replace deletes it. That row can be a row of another tenant.
+    AnyUniqueKey,
 }
 
 /// A statement that the guard stopped: what it did wrong, and to which tenant table.
@@ -223,6 +229,10 @@ impl Guard {
     ///
     /// An update that sets the tenant column is stopped, whatever the value, and so is the update
     /// of an upsert.
+    ///
+    /// An upsert finds its row by a unique key. It passes when its conflict target holds the tenant
+    /// column, or the `where` of its `do update` has the tenant condition. An upsert on MySQL or
+    /// MariaDB is stopped, because it can update the row of any unique key, and so is a replace.
     ///
     /// # Errors
     ///
@@ -355,10 +365,55 @@ impl<'a> Checker<'a, '_> {
         if sets(updates, table) {
             return ControlFlow::Break((Violation::Move, table));
         }
+        self.upsert(insert, name, table)?;
         self.inserted = self
             .tables
             .iter()
             .position(|other| std::ptr::eq(other, table));
+
+        ControlFlow::Continue(())
+    }
+
+    fn upsert(
+        &self,
+        insert: &Insert,
+        name: &ObjectName,
+        table: &'a TenantTable,
+    ) -> ControlFlow<Stop<'a>> {
+        let any_key = ControlFlow::Break((Violation::Query(Unscoped::AnyUniqueKey), table));
+        let (target, selection) = match &insert.on {
+            _ if insert.replace_into || matches!(insert.or, Some(SqliteOnConflict::Replace)) => {
+                return any_key;
+            }
+            Some(OnInsert::DuplicateKeyUpdate(_)) => return any_key,
+            Some(OnInsert::OnConflict(OnConflict {
+                conflict_target,
+                action: OnConflictAction::DoUpdate(update),
+            })) => (conflict_target, update.selection.as_ref()),
+            _ => return ControlFlow::Continue(()),
+        };
+        let source = Source {
+            name,
+            alias: insert.table_alias.as_ref().map(|alias| &alias.alias),
+            on: None,
+        };
+        let tenants: Vec<Compared<'_>> = conjuncts(selection)
+            .filter_map(|condition| compared(condition, &table.column, &source, true))
+            .collect();
+        if tenants
+            .iter()
+            .any(|value| value.names_another_tenant(self.tenant))
+        {
+            return ControlFlow::Break((Violation::OtherTenant, table));
+        }
+        let keyed = matches!(
+            target,
+            Some(ConflictTarget::Columns { columns, .. })
+                if columns.iter().any(|column| is(&table.column)(&column.value))
+        );
+        if tenants.is_empty() && !keyed {
+            return ControlFlow::Break((Violation::Query(Unscoped::UniqueKey), table));
+        }
 
         ControlFlow::Continue(())
     }
@@ -372,6 +427,14 @@ impl<'a> Checker<'a, '_> {
             .find(|table| sets(&update.assignments, table));
         if let Some(table) = moved {
             return ControlFlow::Break((Violation::Move, table));
+        }
+        let tenant_table = written
+            .iter()
+            .find_map(|source| self.tenant_table(source.name));
+        if let Some(table) = tenant_table
+            && matches!(update.or, Some(SqliteOnConflict::Replace))
+        {
+            return ControlFlow::Break((Violation::Query(Unscoped::AnyUniqueKey), table));
         }
         let from = match &update.from {
             Some(
@@ -916,18 +979,153 @@ mod tests {
             ),
             (
                 Driver::Postgres,
-                r#"insert into "projects" ("id", "tenant_id", "name") values ($1, $2, $3) on conflict ("id") do update set "name" = "excluded"."name""#,
+                r#"insert into "projects" ("id", "tenant_id", "name") values ($1, $2, $3) on conflict ("tenant_id", "id") do update set "name" = "excluded"."name""#,
             ),
             (
                 Driver::Postgres,
                 r#"insert into "projects" ("id", "tenant_id") values ($1, $2) on conflict do nothing"#,
             ),
             (
-                Driver::MariaDb,
-                "insert into `projects` (`id`, `tenant_id`, `name`) values (?, ?, ?) on duplicate key update `name` = values(`name`)",
+                Driver::Sqlite,
+                "insert into projects (id, tenant_id, name) values (?, ?, ?) on conflict (id) do update set name = excluded.name where projects.tenant_id = '1'",
             ),
         ] {
             assert!(!stopped(driver, sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_upsert_by_a_unique_key_without_the_tenant_column_is_stopped() {
+        let insert = "insert into projects (id, tenant_id, name) values (7, '1', 'Raw')";
+        let upsert = format!("{insert} on conflict (id) do update set name = excluded.name");
+        let quoted = r#"insert into "projects" ("id", "tenant_id", "name") values ($1, $2, $3)"#;
+        for (driver, sql, unscoped) in [
+            (Driver::Sqlite, upsert.clone(), Unscoped::UniqueKey),
+            (
+                Driver::Postgres,
+                format!(
+                    r#"{quoted} on conflict ("id") do update set "name" = "excluded"."name""#
+                ),
+                Unscoped::UniqueKey,
+            ),
+            (
+                Driver::Sqlite,
+                format!("{insert} on conflict do update set name = excluded.name"),
+                Unscoped::UniqueKey,
+            ),
+            (
+                Driver::Postgres,
+                format!(
+                    "{insert} on conflict on constraint projects_pkey do update set name = excluded.name"
+                ),
+                Unscoped::UniqueKey,
+            ),
+            (
+                Driver::Postgres,
+                format!("{upsert} where excluded.tenant_id = '1'"),
+                Unscoped::UniqueKey,
+            ),
+            (
+                Driver::Sqlite,
+                format!("{upsert} where projects.tenant_id = '1' or projects.name = 'Alpha'"),
+                Unscoped::UniqueKey,
+            ),
+            (
+                Driver::Postgres,
+                "insert into projects as p (id, tenant_id, name) values ($1, $2, $3) on conflict (id) do update set name = excluded.name where projects.tenant_id = '1'".to_owned(),
+                Unscoped::UniqueKey,
+            ),
+            (
+                Driver::MySql,
+                "insert into `projects` (`id`, `tenant_id`, `name`) values (?, ?, ?) as `excluded` on duplicate key update `name` = `excluded`.`name`".to_owned(),
+                Unscoped::AnyUniqueKey,
+            ),
+            (
+                Driver::MariaDb,
+                "insert into `projects` (`id`, `tenant_id`, `name`) values (?, ?, ?) on duplicate key update `name` = values(`name`)".to_owned(),
+                Unscoped::AnyUniqueKey,
+            ),
+            (
+                Driver::MySql,
+                insert.replacen("insert", "replace", 1),
+                Unscoped::AnyUniqueKey,
+            ),
+            (
+                Driver::Sqlite,
+                insert.replacen("insert", "insert or replace", 1),
+                Unscoped::AnyUniqueKey,
+            ),
+            (
+                Driver::Sqlite,
+                insert.replacen("insert", "replace", 1),
+                Unscoped::AnyUniqueKey,
+            ),
+            (
+                Driver::Sqlite,
+                "update or replace projects set id = ? where tenant_id = '1'".to_owned(),
+                Unscoped::AnyUniqueKey,
+            ),
+        ] {
+            assert!(stopped(driver, &sql), "{sql}");
+            let stopped = violation(driver, Some("1"), &sql);
+            assert_eq!(stopped, Some(Violation::Query(unscoped)), "{sql}");
+        }
+        for (driver, condition) in [
+            (Driver::Postgres, "projects.tenant_id = '2'"),
+            (Driver::Sqlite, "tenant_id = 1 and projects.tenant_id = '1'"),
+        ] {
+            let sql = format!("{upsert} where {condition}");
+            let stopped = violation(driver, Some("1"), &sql);
+            assert_eq!(stopped, Some(Violation::OtherTenant), "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_upsert_that_reaches_only_the_rows_of_the_tenant_passes() {
+        let insert =
+            "insert into projects (id, tenant_id, slug, name) values (7, '1', 'roadmap', 'Raw')";
+        let upsert = format!("{insert} on conflict (id) do update set name = excluded.name");
+        for (driver, sql) in [
+            (
+                Driver::Sqlite,
+                format!("{insert} on conflict (slug, tenant_id) do update set name = excluded.name"),
+            ),
+            (
+                Driver::Postgres,
+                format!("{upsert} where projects.tenant_id = '1' and projects.name <> 'Alpha'"),
+            ),
+            (Driver::Sqlite, format!("{upsert} where tenant_id = '1'")),
+            (
+                Driver::Postgres,
+                r#"insert into "projects" as "p" ("id", "tenant_id", "name") values ($1, $2, $3) on conflict ("id") do update set "name" = "excluded"."name" where "p"."tenant_id" = $4"#.to_owned(),
+            ),
+            (
+                Driver::Sqlite,
+                format!("{insert} on conflict (id) do nothing"),
+            ),
+            (Driver::MySql, insert.replacen("insert", "insert ignore", 1)),
+            (
+                Driver::Sqlite,
+                insert.replacen("insert", "insert or ignore", 1),
+            ),
+            (
+                Driver::Sqlite,
+                "update or ignore projects set name = ? where tenant_id = '1'".to_owned(),
+            ),
+            (
+                Driver::MySql,
+                "insert into users (id, name) select user_id, name from projects where tenant_id = '1' on duplicate key update name = values(name)".to_owned(),
+            ),
+            (
+                Driver::MySql,
+                "replace into users (id, name) select user_id, name from projects where tenant_id = '1'".to_owned(),
+            ),
+            (
+                Driver::Sqlite,
+                "update or replace users set id = ? where id in (select user_id from projects where tenant_id = '1')".to_owned(),
+            ),
+        ] {
+            assert!(!stopped(driver, &sql), "{sql}");
         }
     }
 

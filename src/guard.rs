@@ -34,6 +34,13 @@ pub enum TenantCondition {
     /// `0 = 1`, which [`scope`](crate::scope) writes outside both [`run`](crate::run) and
     /// [`central`](crate::central). A query built before `run` has it.
     NoRow,
+    /// A unique key without the tenant column, as the `unique_by` of an upsert on PostgreSQL or
+    /// SQLite. The upsert updates the row with the same key, which can be another tenant's.
+    UniqueKey,
+    /// Any unique key of the table. An upsert on MySQL or MariaDB updates the row with the same
+    /// value of any unique key, whatever its `unique_by` names, and a replace deletes it. That row
+    /// can be another tenant's.
+    AnyUniqueKey,
 }
 
 pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
@@ -80,6 +87,8 @@ pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
                 Unscoped::Loose => TenantCondition::Loose,
                 Unscoped::EachRow => TenantCondition::EachRow,
                 Unscoped::NoRow => TenantCondition::NoRow,
+                Unscoped::UniqueKey => TenantCondition::UniqueKey,
+                Unscoped::AnyUniqueKey => TenantCondition::AnyUniqueKey,
             },
         },
         (Violation::OtherTenant, _) => Error::OtherTenant {
@@ -108,6 +117,7 @@ pub(crate) fn unscoped(
     location: &Location<'_>,
 ) -> String {
     let in_run = "build the query in the closure of `laravel_tenantry::run`";
+    let through_ours = "update the tenant's rows through `ours()`, and insert the new ones";
     match condition {
         TenantCondition::Missing => {
             let missing = format!(
@@ -136,6 +146,16 @@ pub(crate) fn unscoped(
         TenantCondition::NoRow => format!(
             "with `0 = 1` in place of a `{column}` condition; `ours` and `scope` write `0 = 1` \
              outside both `run` and `central`, so a query built before `run` has it; {in_run}"
+        ),
+        TenantCondition::UniqueKey => format!(
+            "with a unique key in place of a `{column}` condition, so the update of the upsert can \
+             reach the row of another tenant; put `{column}` in its `unique_by`, with a unique \
+             index on those columns, or {through_ours}"
+        ),
+        TenantCondition::AnyUniqueKey => format!(
+            "with any unique key in place of a `{column}` condition: an upsert on MySQL or MariaDB \
+             updates the row with the same value of any unique key, whatever its `unique_by` names, \
+             and a replace deletes it, so it can reach the row of another tenant; {through_ours}"
         ),
     }
 }
