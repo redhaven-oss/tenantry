@@ -621,7 +621,7 @@ fn compared<'e>(
     [(left, right), (right, left)]
         .into_iter()
         .filter(|(side, _)| refers(side, column, source, sole))
-        .find_map(|(_, value)| Compared::new(value))
+        .find_map(|(_, value)| Compared::with(value))
 }
 
 enum Compared<'e> {
@@ -631,7 +631,7 @@ enum Compared<'e> {
 }
 
 impl<'e> Compared<'e> {
-    fn new(value: &'e Expr) -> Option<Self> {
+    fn with(value: &'e Expr) -> Option<Self> {
         match value {
             Expr::Value(literal) => Some(match &literal.value {
                 Value::Placeholder(_) => Self::Bound,
