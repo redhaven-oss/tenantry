@@ -405,10 +405,11 @@ The guard also passes an update or delete of one row by its `id`, because that i
 
 MySQL returns no inserted row, so there the framework reads a new model back by its `id`. The guard passes that read: a read of one row by its `id`, from the place in your code that inserted into the table.
 
-Some framework features read a tenant table by `id` alone, so the guard stops them: `Project::find`, `find_or_fail`, `fresh`, `refresh`, route model binding of a tenant model, and a tenant model stored in a job. Each has a way through `ours`:
+Some framework features read a tenant table by `id` alone, so the guard stops them: `Project::find`, `find_or_fail`, `fresh`, `refresh`, a model's `update_values`, route model binding of a tenant model, and a tenant model stored in a job. Each has a way through `ours`:
 
 - In place of `Project::find(id)`, call `Project::ours().find(id)`. `find_or_fail` is the same.
 - In place of `fresh` and `refresh`, read the model again: `Project::ours().find(project.id)`.
+- In place of `project.update_values(values)`, update the row through `ours`: `Project::ours().filter(Project::id.eq(project.id)).update_values(values)`. It returns the number of rows that it changed, and doesn't reload the model. A model's `update_values` updates its row by its `id`, then reloads the model as `refresh` does. Its update sends the SQL of a model's save, so the guard can't stop it. The guard stops the reload, after the update ran: the call fails with `Error::Unscoped`, the row has the new values, and the model keeps the old ones. Don't call it again for a value that SQL computes, such as `col("views") + 1`, because the value would change twice.
 - A handler takes `laravel_tenantry::Ours<Project>` in place of `Project`.
 - A job carries the model's ID, and reads the model in `handle`. See "Queued jobs".
 

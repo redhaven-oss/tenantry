@@ -102,14 +102,27 @@ pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
     .into())
 }
 
-pub(crate) fn unscoped(condition: TenantCondition, column: &str) -> String {
+pub(crate) fn unscoped(
+    condition: TenantCondition,
+    column: &str,
+    location: &Location<'_>,
+) -> String {
     let in_run = "build the query in the closure of `laravel_tenantry::run`";
     match condition {
-        TenantCondition::Missing => format!(
-            "without a `{column}` condition; start it from the tenant model's `ours()`, such as \
-             `ours().find(id)` in place of `find(id)`, or filter it with `laravel_tenantry::scope`, \
-             or run it in `laravel_tenantry::central`"
-        ),
+        TenantCondition::Missing => {
+            let missing = format!(
+                "without a `{column}` condition; start it from the tenant model's `ours()`, such as \
+                 `ours().find(id)` in place of `find(id)`, or filter it with \
+                 `laravel_tenantry::scope`, or run it in `laravel_tenantry::central`"
+            );
+            if !in_the_framework(location.file()) {
+                return missing;
+            }
+            format!(
+                "{missing}; if a model's `update_values` sent it, its update ran; update the row \
+                 with `ours().filter(..).update_values(..)` in place of the model's `update_values`"
+            )
+        }
         TenantCondition::Loose => format!(
             "with its `{column}` condition under `OR` or `NOT`, or other than \
              `{column} = <the tenant>`, so it can reach the rows of other tenants; join \

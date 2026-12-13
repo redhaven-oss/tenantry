@@ -238,14 +238,16 @@ async fn the_error_of_an_unscoped_query_names_its_cause_and_its_fix(
         let (condition, at, message) = unscoped_at(Project::query().count().await, line!());
         assert_eq!(condition, TenantCondition::Missing);
         assert_eq!(message, format!("the query at {at} {missing}"));
-        // `find` doesn't pass on its caller, so the framework gives a line of its own.
+        // `find` doesn't pass on its caller, so the framework gives a line of its own. The reload
+        // of a model's `update_values` comes from the same line.
         let (condition, at, found) = unscoped(Project::find(gamma).await);
         assert_eq!(condition, TenantCondition::Missing);
         assert_ne!(at.file(), file!());
         assert_eq!(
             found,
             format!(
-                "the query of a framework function, such as a model's `get` or `find`, {missing}"
+                "the query of a framework function, such as a model's `get` or `find`, {missing}; \
+                 {UPDATE_VALUES}"
             )
         );
         Ok(())
@@ -378,6 +380,44 @@ async fn a_model_read_through_ours_saves_and_deletes_itself(
         Ok(())
     })
     .await
+}
+
+/// The fix that the error of a framework function's read names for a model's `update_values`.
+const UPDATE_VALUES: &str = "if a model's `update_values` sent it, its update ran; update the row \
+                             with `ours().filter(..).update_values(..)` in place of the model's \
+                             `update_values`";
+
+/// A model's `update_values` updates its row by its key, then reloads the model by its key alone,
+/// from a line of the framework. The guard passes the update and stops the reload, so the call
+/// fails after its update ran. The update through `ours` is the way, and it reaches no row of
+/// another tenant.
+#[laravel::test(app = common::create)]
+async fn a_models_update_values_fails_after_its_update_and_ours_updates_the_row(
+    _app: Application,
+) -> laravel::Result<()> {
+    seed().await?;
+    let alpha = project("Alpha").await?;
+    let ours = || Project::ours().filter(Project::id.eq(alpha));
+
+    run(1, || async {
+        let mut model = Project::ours().find_or_fail(alpha).await?;
+        let renamed = model.update_values(db::values! { name: "Aleph" }).await;
+        let (condition, at, message) = unscoped(renamed);
+        assert_eq!(condition, TenantCondition::Missing);
+        assert_ne!(at.file(), file!());
+        assert!(message.ends_with(UPDATE_VALUES), "{message}");
+        assert_eq!(model.name, "Alpha");
+        assert_eq!(names().await?, ["Aleph", "Beta", "Gamma"]);
+
+        assert_eq!(ours().update_values(db::values! { name: "Alef" }).await?, 1);
+        assert_eq!(ours().first_or_fail().await?.name, "Alef");
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    let lost = run(2, || ours().update_values(db::values! { name: "Lost" }));
+    assert_eq!(lost.await?, 0);
+    assert_eq!(names().await?, ["Alef", "Beta", "Gamma"]);
+    Ok(())
 }
 
 /// A row stays with its tenant. Outside `central`, an update can't set the tenant column, whatever
