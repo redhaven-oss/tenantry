@@ -236,6 +236,10 @@ impl TenantryServiceProvider {
     /// [`tenant_connection`](Self::tenant_connection).
     ///
     /// [`tenants::create`] creates and migrates the database of a new tenant.
+    ///
+    /// In [`run`], the tenant's database is the default connection. So a [tenant model](TenantModel)
+    /// in the application's database names the application's connection, as in
+    /// `#[model(connection = "postgres")]`.
     #[must_use]
     pub fn tenant_database(mut self, migrations: TenantMigrations) -> Self {
         self.tenancy.database = Some(Database {
