@@ -3,9 +3,11 @@ mod common;
 use common::{Project, User, assert_stopped, names, panic_of, project, seed, statements};
 use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, col};
-use laravel::model::{create, model, row, update};
+use laravel::model::{Fill, create, model, row, update};
 use laravel::testing::prelude::*;
-use laravel_tenantry::{Error, TenantTable, TenantryServiceProvider, central, run, scope};
+use laravel_tenantry::{
+    Error, TenantModel, TenantTable, TenantryServiceProvider, central, run, scope,
+};
 use serde_json::json;
 
 fn tenant(id: i64) -> db::Condition {
@@ -141,6 +143,135 @@ async fn a_model_that_was_read_saves_and_deletes_itself(_app: Application) -> la
         Ok(())
     })
     .await
+}
+
+/// A form that fills a project, such as the input of a request.
+#[derive(Fill)]
+#[fills(Project)]
+struct ProjectForm {
+    tenant_id: i64,
+    name: String,
+}
+
+/// The guard stops each update that sets the tenant column, so it relies on a save that writes
+/// only the columns that changed.
+#[laravel::test(app = common::create)]
+async fn a_model_read_through_ours_saves_and_deletes_itself(
+    _app: Application,
+) -> laravel::Result<()> {
+    seed().await?;
+    let alpha = project("Alpha").await?;
+    let unchanged = "\nA save of a model whose tenant column didn't change was stopped. The framework \
+                     now writes a column that didn't change, so the guard can't tell a save from an \
+                     update that moves a row. Change the rule of `sets` in crates/guard/src/lib.rs, \
+                     and the README's section on the guard.\n";
+
+    run(1, || async {
+        let mut alpha = Project::ours().find_or_fail(alpha).await?;
+        update!(alpha { name: "Aleph" }).await?;
+        update!(alpha {
+            tenant_id: 1,
+            name: "Alef"
+        })
+        .await
+        .expect(unchanged);
+        let form = ProjectForm {
+            tenant_id: 1,
+            name: "Alpha".into(),
+        };
+        alpha.update().fill(form).await.expect(unchanged);
+        assert_eq!(names().await?, ["Alpha", "Beta", "Gamma"]);
+        alpha.delete().await?;
+        assert_eq!(names().await?, ["Beta", "Gamma"]);
+        Ok(())
+    })
+    .await
+}
+
+/// A row stays with its tenant. Outside `central`, an update can't set the tenant column, whatever
+/// the value. Nor can the update of an upsert.
+#[laravel::test(app = common::create)]
+async fn an_update_that_sets_the_tenant_column_is_stopped_before_the_database(
+    _app: Application,
+) -> laravel::Result<()> {
+    let taylor = seed().await?.id;
+    let (alpha, gamma) = (project("Alpha").await?, project("Gamma").await?);
+    let to_tenant_2 = || {
+        Project::query()
+            .filter(Project::id.eq(alpha))
+            .update()
+            .tenant_id(2)
+    };
+    let tenants = || {
+        central(|| {
+            Project::query()
+                .order_by(Project::id)
+                .pluck(Project::tenant_id)
+        })
+    };
+
+    run(1, || async {
+        let mut model = Project::ours().find_or_fail(alpha).await?;
+        let statements = statements();
+        let row = |name| {
+            row!(Project {
+                id: alpha,
+                tenant_id: 2,
+                user_id: taylor,
+                name
+            })
+        };
+        let form = ProjectForm {
+            tenant_id: 2,
+            name: "Alpha".into(),
+        };
+        assert_stopped!(
+            Error::MovesRows { .. },
+            [
+                Project::ours().update().tenant_id(2),
+                Project::ours().update_values(db::values! { tenant_id: 2 }),
+                to_tenant_2(),
+                Project::query()
+                    .filter(Project::id.eq(gamma))
+                    .update()
+                    .tenant_id(1),
+                update!(model { tenant_id: 2 }),
+                model.update().fill(form),
+                Project::upsert([row("Alpha")], [Project::id], [Project::tenant_id]),
+                Project::upsert(
+                    [row("Alpha")],
+                    [Project::id],
+                    (Project::name, Project::tenant_id)
+                ),
+            ]
+        );
+        let error = Project::ours().update().tenant_id(2).await.unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("sets `tenant_id` of the tenant table `projects` in an update")
+                && message.contains("move the rows in `laravel_tenantry::central`"),
+            "{message}"
+        );
+        let reached = statements.lock().unwrap().clone();
+        let transaction = ["BEGIN", "ROLLBACK", "COMMIT"];
+        assert!(
+            reached
+                .iter()
+                .all(|sql| transaction.contains(&sql.as_str())),
+            "{reached:?}"
+        );
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    assert_eq!(tenants().await?, [1, 1, 2]);
+
+    assert_eq!(central(to_tenant_2).await?, 1);
+    assert_eq!(tenants().await?, [2, 1, 2]);
+    let names = run(2, || {
+        Project::ours().order_by(Project::id).pluck(Project::name)
+    });
+    assert_eq!(names.await?, ["Alpha", "Gamma"]);
+    Ok(())
 }
 
 #[laravel::test(app = common::create)]
