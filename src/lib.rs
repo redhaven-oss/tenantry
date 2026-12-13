@@ -392,9 +392,9 @@ pub enum Error {
         /// The tenant's ID.
         id: TenantId,
     },
-    /// A tenant ID can't name a database. The message leaves the ID out, because it can come from
-    /// outside the application.
-    #[error("a tenant ID has 1 to 63 letters, digits, `-`, or `_`")]
+    /// A tenant ID can't name a database, or has an upper case letter. The message leaves the ID
+    /// out, because it can come from outside the application.
+    #[error("a tenant ID has 1 to 63 lower case letters, digits, `-`, or `_`")]
     InvalidId,
     /// No tenant has this ID.
     #[error("the tenant `{id}` doesn't exist")]

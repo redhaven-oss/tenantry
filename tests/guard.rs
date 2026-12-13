@@ -356,8 +356,8 @@ async fn a_query_of_another_tenant_is_stopped_for_a_text_id(
     _app: Application,
 ) -> laravel::Result<()> {
     let taylor = seed().await?;
-    let ids = ["Gamma", "a-b_C9", "-", "--", "007", "7", "07", "7-b", "7e0"];
-    let rows = ids[1..].iter().map(|&name| {
+    let ids = ["delta", "a-b_c9", "-", "--", "007", "7", "07", "7-b", "7e0"];
+    let rows = ids.iter().map(|&name| {
         row!(Project {
             tenant_id: 3,
             user_id: taylor.id,
@@ -371,10 +371,10 @@ async fn a_query_of_another_tenant_is_stopped_for_a_text_id(
         let names = run(common::tenant_id(id), || ours().pluck(Project::name)).await?;
         assert_eq!(names, [id]);
     }
-    let built = run(common::tenant_id("Gamma"), || async { ours() }).await;
+    let built = run(common::tenant_id("delta"), || async { ours() }).await;
     assert_stopped!(
         Error::OtherTenant { .. },
-        [run(common::tenant_id("Alpha"), || built.get())]
+        [run(common::tenant_id("epsilon"), || built.get())]
     );
     Ok(())
 }
@@ -390,10 +390,11 @@ async fn each_character_of_an_id_reads_back_from_the_sql(_app: Application) -> l
         .collect();
     assert_eq!(
         characters.len(),
-        64,
+        38,
         "\nAn ID can hold a new character. `TenantId::literal` in src/tenant.rs writes an ID into \
          the SQL with no escape. Check that the new character needs none in a quoted literal on \
-         each database, then change this number.\n"
+         each database, and that the default collations of MySQL and MariaDB compare it equal to \
+         no other character, as they do `A` and `a`. Then change this number.\n"
     );
     let rows = characters.iter().map(|name| {
         row!(Project {
@@ -407,11 +408,7 @@ async fn each_character_of_an_id_reads_back_from_the_sql(_app: Application) -> l
 
     for id in &characters {
         let names = run(common::tenant_id(id), || ours().pluck(Project::name)).await?;
-        // MySQL and MariaDB compare text without its case.
-        assert!(
-            !names.is_empty() && names.iter().all(|name| name.eq_ignore_ascii_case(id)),
-            "the ID {id:?} read {names:?}"
-        );
+        assert_eq!(names, [id.as_str()], "the ID {id:?}");
     }
     Ok(())
 }

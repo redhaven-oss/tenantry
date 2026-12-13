@@ -285,6 +285,7 @@ async fn a_route_parameter_names_its_tenant(app: Application) {
         .assert_see("acme");
     app.get("/t/7/whoami").await.assert_ok().assert_see("7");
     app.get("/t/nobody/whoami").await.assert_not_found();
+    app.get("/t/ACME/whoami").await.assert_not_found();
     app.get("/whoami").await.assert_ok().assert_see("central");
 }
 
