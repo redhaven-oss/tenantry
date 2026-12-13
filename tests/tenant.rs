@@ -439,7 +439,7 @@ async fn a_listener_of_a_create_can_create_a_tenant(_app: Application) -> larave
     Ok(())
 }
 
-laravel::db::migrations!(fn migrations_that_migrate = "tests/migrations/migrating");
+laravel_tenantry::tenant_migrations!(fn migrations_that_migrate = "tests/migrations/migrating");
 
 fn with_a_migration_that_migrates() -> Application {
     let provider = TenantryServiceProvider::new().tenant_database(migrations_that_migrate());
@@ -469,7 +469,7 @@ async fn a_migration_cannot_migrate_a_tenant(_app: Application) -> laravel::Resu
     Ok(())
 }
 
-laravel::db::migrations!(fn migrations_that_delete = "tests/migrations/deleting");
+laravel_tenantry::tenant_migrations!(fn migrations_that_delete = "tests/migrations/deleting");
 
 fn with_a_migration_that_deletes() -> Application {
     let provider = TenantryServiceProvider::new().tenant_database(migrations_that_delete());

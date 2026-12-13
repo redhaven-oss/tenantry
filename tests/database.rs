@@ -5,6 +5,7 @@ use common::tenant_id;
 use std::future::IntoFuture;
 
 use common::{Note, assert_stopped, statements, with_databases as create};
+use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, Driver};
 use laravel::model::create;
 use laravel::testing::prelude::*;
@@ -319,5 +320,44 @@ async fn a_tenant_whose_connection_isnt_a_url_uses_its_database_as_it_is(
 
     run(tenant_id("acme"), || create!(Note { body: "Buy anvils" })).await?;
     assert_eq!(run(tenant_id("acme"), bodies).await?, ["Buy anvils"]);
+    Ok(())
+}
+
+/// An application in the `production` environment, where a delete drops what the tenant's
+/// database holds. Each database is a SQLite database in memory, with one connection.
+fn in_memory_in_production() -> Application {
+    let in_memory = || {
+        let mut connection = ConnectionConfig::new("sqlite::memory:");
+        connection.max_connections = 1;
+        connection
+    };
+    let provider = TenantryServiceProvider::new()
+        .tenant_database(common::tenant_migrations())
+        .tenant_connection(move |_| in_memory());
+
+    common::configure()
+        .with_env("APP_ENV", "production")
+        .with_config(move |config, _| {
+            config.database.add_connection("app", in_memory());
+        })
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .create()
+}
+
+#[laravel::test(app = in_memory_in_production)]
+async fn a_delete_empties_a_database_in_memory_through_its_one_connection(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    tenants::create().id(tenant_id("acme")).await?;
+    run(tenant_id("acme"), || create!(Note { body: "old" })).await?;
+
+    tenants::delete(tenant_id("acme")).await?;
+    assert!(db::manager().connection("tenant_acme").is_err());
+
+    tenants::create().id(tenant_id("acme")).await?;
+    assert_eq!(run(tenant_id("acme"), bodies).await?, [""; 0]);
     Ok(())
 }

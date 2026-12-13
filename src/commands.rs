@@ -1,14 +1,48 @@
 //! Commands that work on the tenants of the application.
 
-use std::collections::BTreeSet;
+use std::pin::Pin;
+use std::sync::Arc;
 
 use laravel::console::{Console, clap};
-use laravel::container::Inject;
-use laravel::db::Seeders;
-use laravel_database::db::seeders::{self, SeedersInternals};
+use laravel::db;
 
 use crate::registry;
 use crate::{Error, Tenant, TenantId};
+
+type Seeding = Pin<Box<dyn Future<Output = laravel::Result<()>> + Send>>;
+
+#[derive(Clone, Default)]
+pub(crate) struct Seeders(Vec<(String, Arc<dyn Fn() -> Seeding + Send + Sync>)>);
+
+impl Seeders {
+    pub(crate) fn add<S>(&mut self, name: String, seeder: impl Fn() -> S + Send + Sync + 'static)
+    where
+        S: Future<Output = laravel::Result<()>> + Send + 'static,
+    {
+        self.0.push((name, Arc::new(move || Box::pin(seeder()))));
+    }
+
+    fn named(&self, name: Option<&str>) -> Result<&(dyn Fn() -> Seeding + Send + Sync), Error> {
+        let mut the_first_is_the_default = self.0.iter();
+        let found = match name {
+            Some(name) => the_first_is_the_default.find(|(seeder, _)| seeder == name),
+            None => the_first_is_the_default.next(),
+        };
+        let seeders = || {
+            let names = self.0.iter().map(|(name, _)| format!("`{name}`"));
+            names.collect::<Vec<_>>().join(", ")
+        };
+
+        match (found, name) {
+            (Some((_, seeder)), _) => Ok(&**seeder),
+            (None, Some(name)) if !self.0.is_empty() => Err(Error::UnknownTenantSeeder {
+                name: name.to_owned(),
+                seeders: seeders(),
+            }),
+            (None, _) => Err(Error::NoTenantSeeder),
+        }
+    }
+}
 
 #[derive(clap::Parser)]
 #[command(
@@ -116,9 +150,12 @@ impl Up {
 }
 
 #[derive(clap::Parser)]
-#[command(name = "tenants:seed", about = "Run a seeder as each tenant")]
+#[command(name = "tenants:seed", about = "Run a tenant seeder as each tenant")]
 pub(crate) struct Seed {
-    #[arg(help = "The seeder to run. Without a name, the command runs the default seeder")]
+    #[arg(
+        help = "The name of the tenant seeder to run. Without a name, the command runs the first \
+                tenant seeder of the provider"
+    )]
     seeder: Option<String>,
     #[arg(
         long,
@@ -134,8 +171,13 @@ pub(crate) struct Seed {
 
 #[laravel::console::command]
 impl Seed {
-    async fn handle(self, seeders: Inject<Seeders>, console: &mut Console) -> laravel::Result<u8> {
-        let seeder = seeders.find(self.seeder.as_deref())?;
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        let config = laravel::config();
+        let seeders = config.get::<crate::Tenancy>();
+        let seeders = seeders.map(|tenancy| &tenancy.seeders);
+        let seeder = seeders
+            .ok_or(Error::NoTenantSeeder)?
+            .named(self.seeder.as_deref())?;
         let tenants = chosen(&self.tenants).await?;
         if !self.force && laravel::config().app.env.is_production() {
             console.warn("The application is in production.");
@@ -148,9 +190,9 @@ impl Seed {
 
         let mut outcome = Outcome::default();
         for tenant in tenants {
-            let seed = || seeders::run((seeder.run)(), BTreeSet::new(), None);
+            let seed = || db::transaction(async |_| seeder().await);
             let ran = registry::run_read(tenant.clone(), seed).await.flatten();
-            outcome.show(console, &tenant, ran.map(|_| "seeded.".to_owned()));
+            outcome.show(console, &tenant, ran.map(|()| "seeded.".to_owned()));
         }
         Ok(outcome.exit_code(console))
     }

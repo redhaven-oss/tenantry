@@ -5,12 +5,11 @@ use std::time::Duration;
 
 use laravel::config::app::Environment;
 use laravel::config::database::{ConnectionConfig, Host, Source};
-use laravel::db::{self, Connection, Driver, Migrations};
-use laravel_database::db::migrations::database::drop_all;
-use laravel_database::db::migrations::{MigrationsInternals, Migrator};
+use laravel::db::{self, Connection, Driver};
 use laravel_tenantry_database_url::{database_of, file_stem, with_database, with_suffix};
 use tokio::sync::Mutex;
 
+use crate::migrator::{self, TenantMigrations};
 use crate::tenant::{self, Tenant};
 use crate::{Error, Tenancy};
 
@@ -18,7 +17,7 @@ pub(crate) type Resolver = Arc<dyn Fn(&Tenant) -> ConnectionConfig + Send + Sync
 
 #[derive(Clone)]
 pub(crate) struct Database {
-    pub(crate) migrations: Migrations,
+    pub(crate) migrations: TenantMigrations,
     pub(crate) connection: Option<Resolver>,
     pub(crate) prefix: String,
     pub(crate) max_connections: Option<u32>,
@@ -277,20 +276,17 @@ pub(crate) async fn prepare(
     } else {
         Some(manager.connect(registered.configuration().clone())?)
     };
-    let migrator = Migrator {
-        connection: commits_in_a_test_too.clone().unwrap_or(registered),
-        migrations,
-    };
+    let migrated = commits_in_a_test_too.clone().unwrap_or(registered);
     let built = async {
         check.await?;
         if let Some(connection) = &commits_in_a_test_too {
             create(connection).await?;
         }
-        migrator.migrate(|_| {}).await
+        migrator::migrate(&migrated, migrations).await
     };
     let row = Arc::new(tenant.clone());
     let entered = tenant::within(tenant.id.clone(), Some(row), || {
-        Box::pin(in_one_process(unlocked, &migrator.connection, built))
+        Box::pin(in_one_process(unlocked, &migrated, built))
     });
     let ran = Box::pin(one_at_a_time(entered)).await;
     if let Some(connection) = commits_in_a_test_too {
@@ -411,22 +407,15 @@ async fn has_each_migration(registered: &Connection) -> laravel::Result<bool> {
     } else {
         Some(db::manager().connect(registered.configuration().clone())?)
     };
-    let migrator = Migrator {
-        connection: reads_outside_a_test_transaction
-            .clone()
-            .unwrap_or_else(|| registered.clone()),
-        migrations,
-    };
-    let ran = migrator.ran().await;
+    let read = reads_outside_a_test_transaction
+        .as_ref()
+        .unwrap_or(registered);
+    let pending = migrator::pending(read, migrations).await;
     if let Some(connection) = reads_outside_a_test_transaction {
         connection.close().await;
     }
-    let ran = ran?;
 
-    Ok(migrations
-        .by_name()
-        .keys()
-        .all(|name| ran.iter().any(|ran| ran.name == *name)))
+    Ok(pending?.is_empty())
 }
 
 async fn drop_database(connection: &Connection) -> laravel::Result<()> {
@@ -436,9 +425,9 @@ async fn drop_database(connection: &Connection) -> laravel::Result<()> {
     }
 
     if connection.driver() == Driver::Sqlite {
-        let dropped = drop_all(connection).await;
+        let emptied = Box::pin(empty(connection)).await;
         connection.close().await;
-        return dropped;
+        return emptied;
     }
     connection.close().await;
     let (server, database) = server(connection)?.ok_or(Error::NotAUrl)?;
@@ -454,6 +443,26 @@ async fn drop_database(connection: &Connection) -> laravel::Result<()> {
     server.close().await;
 
     dropped
+}
+
+async fn empty(sqlite: &Connection) -> laravel::Result<()> {
+    let quoted_views_then_tables = "SELECT CASE type WHEN 'view' THEN 'VIEW ' ELSE 'TABLE ' END \
+         || '\"' || REPLACE(name, '\"', '\"\"') || '\"' \
+         FROM pragma_table_list \
+         WHERE schema = 'main' AND type IN ('table', 'virtual', 'view') \
+         AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
+         ORDER BY type = 'view' DESC, name";
+    let all_or_none_and_no_delete_cascades = sqlite.schema();
+
+    all_or_none_and_no_delete_cascades
+        .without_foreign_key_constraints(async |_| {
+            let objects = sqlite.query(quoted_views_then_tables).select_as::<String>();
+            for object in objects.await? {
+                statement(sqlite, format!("DROP {object}")).await?;
+            }
+            Ok(())
+        })
+        .await
 }
 
 fn server(connection: &Connection) -> laravel::Result<Option<(Connection, DatabaseName)>> {

@@ -9,12 +9,13 @@ use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
 
 /// The modules of `src/`, from the bottom layer up. A module uses only the modules below it.
-const LAYERS: [&str; 10] = [
+const LAYERS: [&str; 11] = [
     "tenant",
     "model",
     "binding",
     "host",
     "guard",
+    "migrator",
     "database",
     "registry",
     "identify",
@@ -42,8 +43,9 @@ const SURFACES: [(&str, &[&str], &str); 10] = [
     ),
     (
         "laravel_tenantry_macros",
-        &["model"],
-        "`src/model.rs` is the one way in to the macros crate. Re-export what you need there.",
+        &["migrator", "model"],
+        "`src/model.rs` is the way in to the attributes of tenant models, and `src/migrator.rs` \
+         to `tenant_migrations!`. Re-export what you need in one of them.",
     ),
     (
         "laravel_tenantry_database_url",
@@ -52,9 +54,10 @@ const SURFACES: [(&str, &[&str], &str); 10] = [
     ),
     (
         "laravel_database",
-        &["commands", "database"],
-        "`laravel_database` is the framework's own crate, outside its public API. Put the call \
-         in `src/database.rs`, and use it from there.",
+        &[],
+        "`laravel_database` is the framework's own crate, outside its public API, so a release \
+         can change it. No module of src/ uses it. Build what you need from the public API of \
+         `laravel`. Only tests/migrator.rs uses the crate, to compare its migrator with Tenantry's.",
     ),
     (
         "laravel::console",
@@ -80,6 +83,9 @@ const SURFACES: [(&str, &[&str], &str); 10] = [
          `laravel::http` in `src/identify.rs`.",
     ),
 ];
+
+/// The words of SQL that come before the name of a table.
+const BEFORE_A_TABLE: [&str; 6] = ["from", "into", "update", "join", "table", "exists"];
 
 /// The modules that may turn off the tenant guard with `central`.
 const CENTRAL: [&str; 4] = ["identify", "impersonation", "registry", "tenant"];
@@ -135,6 +141,93 @@ fn only_its_owners_use_each_framework_surface() {
         }
     }
     broken.dedup();
+
+    assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
+}
+
+#[test]
+fn src_uses_no_item_that_the_framework_hides() {
+    let source = Source::read();
+    let mut broken = Vec::new();
+    for (module, paths) in &source.modules {
+        for (path, line) in paths {
+            let hidden =
+                |segment: &String| segment.starts_with("__") || segment.ends_with("Internals");
+            if path.iter().any(hidden) {
+                broken.push(format!(
+                    "src/{module}.rs:{line} uses `{}`. A name that starts with `__` or ends in \
+                     `Internals` is outside the framework's public API, so a release can change \
+                     it. Build what you need from the public API of `laravel`.",
+                    path.join("::"),
+                ));
+            }
+        }
+    }
+    broken.dedup();
+
+    assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
+}
+
+#[test]
+fn only_the_migrator_keeps_the_migrations_of_a_tenant() {
+    let mut broken = Vec::new();
+    let mut kept = 0;
+    let mut named = 0;
+    for (module, text) in files() {
+        let mut strings = Vec::new();
+        string_literals(text.parse().expect("a file of src/ lexes"), &mut strings);
+        let names_the_table = strings.iter().filter(|(string, _)| {
+            let words: Vec<String> = string
+                .split(|c: char| c != '_' && !c.is_alphanumeric())
+                .filter(|word| !word.is_empty())
+                .map(str::to_lowercase)
+                .collect();
+            words == ["migrations"]
+                || words.windows(2).any(|pair| {
+                    BEFORE_A_TABLE.contains(&pair[0].as_str()) && pair[1] == "migrations"
+                })
+        });
+        if module != "migrator" {
+            broken.extend(names_the_table.map(|(_, line)| {
+                format!(
+                    "src/{module}.rs:{line} names the `migrations` table. Only `src/migrator.rs` \
+                     reads and writes it, so that a tenant's database holds what the framework's \
+                     migrator writes. Call `migrator::migrate` or `migrator::pending`, or add \
+                     what you need to `src/migrator.rs`."
+                )
+            }));
+            continue;
+        }
+
+        named += names_the_table.count();
+        let file = syn::parse_file(&text).expect("a file of src/ parses");
+        for item in &file.items {
+            let Item::Struct(item) = item else {
+                continue;
+            };
+            if item.ident != "TenantMigrations" {
+                continue;
+            }
+            kept += 1;
+            for field in &item.fields {
+                if !matches!(field.vis, syn::Visibility::Inherited) {
+                    broken.push(format!(
+                        "src/migrator.rs:{} gives a field of `TenantMigrations` to other \
+                         modules. Only `src/migrator.rs` reads the tenant migrations, so that \
+                         one module decides which of them run, and in which order. Keep the \
+                         field private, and add what you need to `src/migrator.rs`.",
+                        field.span().start().line,
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        kept == 1 && named > 0,
+        "src/migrator.rs has {kept} `TenantMigrations` and names the `migrations` table in \
+         {named} strings. If the tenant migrations or their table are somewhere else now, read \
+         them there in tests/architecture.rs."
+    );
 
     assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
 }
@@ -656,6 +749,21 @@ fn literal_spans(tokens: TokenStream, spans: &mut Vec<(LineColumn, LineColumn)>)
             TokenTree::Group(group) => literal_spans(group.stream(), spans),
             TokenTree::Literal(literal) => {
                 spans.push((literal.span().start(), literal.span().end()));
+            }
+            TokenTree::Ident(_) | TokenTree::Punct(_) => {}
+        }
+    }
+}
+
+/// Adds the text of each string in `tokens` to `strings`, with its line. A doc line is a string.
+fn string_literals(tokens: TokenStream, strings: &mut Vec<(String, usize)>) {
+    for token in tokens {
+        match token {
+            TokenTree::Group(group) => string_literals(group.stream(), strings),
+            TokenTree::Literal(literal) => {
+                if let syn::Lit::Str(string) = syn::Lit::new(literal) {
+                    strings.push((string.value(), string.span().start().line));
+                }
             }
             TokenTree::Ident(_) | TokenTree::Punct(_) => {}
         }

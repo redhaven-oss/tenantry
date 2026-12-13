@@ -28,7 +28,7 @@ Register the provider in `src/app.rs`, and call the methods for the parts that y
 ```rust
 use laravel_tenantry::{TenantryServiceProvider, by};
 
-laravel::db::migrations!(fn tenant_migrations = "database/migrations/tenant");
+laravel_tenantry::tenant_migrations!(fn tenant_migrations = "database/migrations/tenant");
 
 Application::configure()
     .with_providers(|providers| {
@@ -404,10 +404,20 @@ On such routes, take `Project` under a parent that isn't a tenant model, as in `
 `tenant_database` takes the migrations that build a tenant's database. Keep them in a folder of their own, apart from the application's migrations.
 
 ```rust
-laravel::db::migrations!(fn tenant_migrations = "database/migrations/tenant");
+laravel_tenantry::tenant_migrations!(fn tenant_migrations = "database/migrations/tenant");
 
 TenantryServiceProvider::new().tenant_database(tenant_migrations())
 ```
+
+`tenant_migrations!` takes what the framework's `laravel::db::migrations!` takes, and goes at module level too. A tenant migration is a migration file of the framework, with the same `migrate` function:
+
+- `pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()>` runs in a transaction.
+- `pub async fn migrate(connection: &Connection) -> laravel::Result<()>` runs without one.
+- A file whose `migrate` comes from a macro call, such as `laravel::cache::tables!();`, runs in a transaction.
+
+A change to a tenant migration builds the application again. A new or a removed tenant migration does so when your `build.rs` prints `cargo::rerun-if-changed=database/migrations`. A new application has that line, and it covers `database/migrations/tenant`.
+
+Tenantry runs the tenant migrations with a migrator of its own. It records them in the `migrations` table of the tenant's database, with the rows that the framework's `migrate` command writes in the application's database.
 
 Inside a tenant, the default connection is the tenant's database, so `Note::query()` needs no condition. Inside `central`, it is the application's own database.
 
@@ -442,13 +452,40 @@ Things to know:
 laravel tenants:list
 laravel tenants:migrate                # every tenant
 laravel tenants:migrate acme globex
-laravel tenants:seed                   # the default seeder, as every tenant
+laravel tenants:seed                   # the first tenant seeder, as every tenant
 laravel tenants:seed demo --tenants=acme,globex
 laravel tenants:down acme              # each request for the tenant gets a 503
 laravel tenants:up acme
 ```
 
 `tenants:migrate` runs the pending tenant migrations. Run it after you add a tenant migration. It also creates a database that is missing. `laravel_tenantry::migrate(id).await?` does the same for one tenant from your code. It returns an error for an ID that names no tenant.
+
+`tenants:seed` runs a tenant seeder as each tenant. Give the provider each tenant seeder, with its name:
+
+```rust
+use laravel::db::seeder;
+
+#[seeder]
+pub async fn database() -> laravel::Result<()> {
+    roles().await
+}
+
+#[seeder]
+pub async fn roles() -> laravel::Result<()> {
+    // ...
+    Ok(())
+}
+
+TenantryServiceProvider::new()
+    .tenant_seeder("database", database)
+    .tenant_seeder("roles", roles)
+```
+
+`tenants:seed roles` runs `roles`. Without a name, `tenants:seed` runs the seeder of the first `tenant_seeder` call, which is `database` here. A name that no tenant seeder has fails the command, and the error lists the names. The seeders of `db:seed` aren't tenant seeders until you give them to the provider.
+
+A tenant seeder is an async function without parameters that returns `laravel::Result<()>`. It needs no `#[seeder]`. Each tenant gets one transaction, so a seeder that fails leaves no row in that tenant.
+
+`db:seed` runs a seeder once, however many seeders call it. `tenants:seed` runs it once for each call. So when `database` calls `roles` and `users`, and `users` calls `roles` too, `roles` runs twice in each tenant.
 
 A tenant that fails doesn't stop the others. The command then names the tenants that failed, and exits with 1. In production, `tenants:seed` asks first, unless you pass `--force`.
 
@@ -635,6 +672,8 @@ TENANTRY_LOAD_SECONDS=3600 cargo test --test production many_tenants -- --nocapt
 
 One test waits up to 130 seconds for an unused connection to close. It runs only when you ask: `cargo test --test production -- --ignored`.
 
+`tests/migrator.rs` runs Tenantry's migrator and the framework's own on the same migrations, each on a database of its own, and compares their `migrations` tables. The framework's `Migrator` is outside its public API. If a release of the framework changes it, delete that test or port it.
+
 ## Limits
 
 - The guard reads the SQL, not the bound values. It proves that a statement has a `tenant_id` condition, not that the value is the current tenant's. `scope` supplies the right value.
@@ -643,7 +682,7 @@ One test waits up to 130 seconds for an unused connection to close. It runs only
 - The guard doesn't see queries that you send through a database driver directly, such as `tokio-postgres`.
 - One-database mode still needs a filter and a `central` wrapper by hand. The framework has no model-wide scopes, so each query names its condition. [`ROADMAP.md`](ROADMAP.md) says which parts Tenantry writes, and which parts stay yours.
 - A deleted tenant's values in a shared cache store or in Redis stay until they expire. See the framework limits.
-- MySQL and MariaDB commit each schema statement on its own. When a tenant migration stops after it made a table, and before the framework records the migration, each later run fails with "Table already exists". A `create` without `.id` drops that database, so call `create` again. With `.id`, drop the tenant's database first. For a tenant with data, remove what the migration made, and run `tenants:migrate` again. PostgreSQL and SQLite undo the whole migration.
+- MySQL and MariaDB commit each schema statement on its own. When a tenant migration stops after it made a table, and before Tenantry records the migration, each later run fails with "Table already exists". A `create` without `.id` drops that database, so call `create` again. With `.id`, drop the tenant's database first. For a tenant with data, remove what the migration made, and run `tenants:migrate` again. PostgreSQL and SQLite undo the whole migration.
 
 ### Framework limits
 
@@ -668,4 +707,4 @@ Tenantry can't close these gaps. Each one needs a change in the framework.
 | A host of `None` for a `Host` header that isn't a host. `Request::host` gives `localhost` then. | Such a request equals a request for `localhost`. Keep `localhost` a central domain, or give it to no tenant. |
 | The bound values of a builder query in the statement hook. `QueryInfo` shows a value only when the query binds it with `bind_visible`. | The guard can't tell which tenant a condition names. A query built in one tenant and run in another reads the rows of the first tenant. |
 | A `--path` for `make:migration`. | Move a new tenant migration into the tenant folder by hand. |
-| A public migrator, seeder registry, and statement hook. | Tenantry uses `laravel-rust-database`'s `Migrator`, the hidden seeder registry, and `DatabaseManager::before_executing`. A framework release can change them. |
+| A public migrator, and a public seeder registry. The framework's `Migrator` and the seeders of `db:seed` are outside its public API. | Tenantry has a migrator of its own, and takes the tenant seeders from `tenant_seeder`. It uses only the framework's public API. `tests/migrator.rs` alone runs the framework's `Migrator`, to check that both write the same `migrations` table. A seeder that two seeders call runs twice in `tenants:seed`. |

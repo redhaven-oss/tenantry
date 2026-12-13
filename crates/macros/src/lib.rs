@@ -1,10 +1,11 @@
 //! Internal to `laravel-tenantry`, and not for direct use. An application adds `laravel-tenantry`,
 //! and it brings this crate with it.
 //!
-//! The attributes of `laravel-tenantry` for tenant models: `#[tenant_model]` and `#[hooks]`.
+//! The macros of `laravel-tenantry`: `#[tenant_model]` and `#[hooks]` for tenant models, and
+//! `tenant_migrations!` for tenant migrations.
 //!
 //! The crate reads and writes Rust syntax, and knows nothing of tenants or of the framework. So the
-//! compiler keeps the rest of `laravel-tenantry` out of it. The code that the attributes write
+//! compiler keeps the rest of `laravel-tenantry` out of it. The code that the macros write
 //! names `laravel_tenantry` and `laravel`, and compiles in the application.
 
 #![warn(
@@ -23,15 +24,18 @@
     clippy::unwrap_used
 )]
 
+use std::ffi::OsStr;
+use std::path::Path;
+
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as Tokens};
-use quote::{quote, quote_spanned};
+use quote::{format_ident, quote, quote_spanned};
 use syn::ext::IdentExt;
-use syn::parse::{ParseStream, Parser};
+use syn::parse::{Parse, ParseStream, Parser};
 use syn::punctuated::Punctuated;
 use syn::{Attribute, Expr, Field, FnArg, GenericArgument, Ident, ImplItem, ImplItemFn, ItemImpl};
-use syn::{ItemStruct, Meta, PathArguments, Token, Type, parenthesized, token};
-use syn::{parse_quote, parse_quote_spanned};
+use syn::{Item, ItemStruct, LitStr, Meta, PathArguments, Token, Type, Visibility};
+use syn::{parenthesized, parse_quote, parse_quote_spanned, token};
 
 const ABOVE_MODEL: &str = "`#[laravel_tenantry::tenant_model]` found no `#[model]` below it; put it \
                            above `#[model]` on the struct of a model";
@@ -79,6 +83,31 @@ pub fn tenant_model(args: TokenStream, item: TokenStream) -> TokenStream {
 pub fn hooks(args: TokenStream, item: TokenStream) -> TokenStream {
     let expanded = hooks_of(args.into(), item.clone().into());
     or_the_item(expanded, item)
+}
+
+/// Makes the tenant migrations of an application from the files of a folder. It goes at module
+/// level, as in
+/// `laravel_tenantry::tenant_migrations!(fn tenant_migrations = "database/migrations/tenant");`.
+///
+/// It takes what `laravel::db::migrations!` takes: `pub` or nothing, the name of a function, and
+/// the folder, from the root of the crate. The function returns the
+/// `laravel_tenantry::TenantMigrations` that `TenantryServiceProvider::tenant_database` takes.
+///
+/// Each `.rs` file of the folder is a migration, and the file's name without `.rs` is the
+/// migration's name. The file has the `migrate` function of a migration of the framework.
+/// `pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()>` runs in a transaction.
+/// `pub async fn migrate(connection: &Connection) -> laravel::Result<()>` runs without one.
+/// A file whose `migrate` comes from a macro call, such as `laravel::cache::tables!();`, runs in
+/// a transaction.
+///
+/// A change to a file builds the crate again. A new file or a removed file does so when the
+/// `build.rs` of the crate prints `cargo::rerun-if-changed=database/migrations`.
+#[proc_macro]
+pub fn tenant_migrations(input: TokenStream) -> TokenStream {
+    match tenant_migrations_of(input.into()) {
+        Ok(expanded) => expanded.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
 }
 
 fn or_the_item(expanded: syn::Result<Tokens>, item: TokenStream) -> TokenStream {
@@ -413,11 +442,219 @@ fn set_the_tenant_first(creating: &mut ImplItemFn) -> syn::Result<()> {
     Ok(())
 }
 
+struct FolderOfMigrations {
+    visibility: Visibility,
+    function: Ident,
+    folder: LitStr,
+}
+
+impl Parse for FolderOfMigrations {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        if input.peek(LitStr) {
+            let folder: LitStr = input.parse()?;
+            let at_module_level = format!(
+                "declare tenant migrations at module level, such as \
+                 `laravel_tenantry::tenant_migrations!(fn tenant_migrations = {:?});`",
+                folder.value()
+            );
+            return Err(syn::Error::new(folder.span(), at_module_level));
+        }
+
+        let visibility = input.parse()?;
+        input.parse::<Token![fn]>()?;
+        let function = input.parse()?;
+        input.parse::<Token![=]>()?;
+        let folder = input.parse()?;
+
+        Ok(Self {
+            visibility,
+            function,
+            folder,
+        })
+    }
+}
+
+fn tenant_migrations_of(input: Tokens) -> syn::Result<Tokens> {
+    let FolderOfMigrations {
+        visibility,
+        function,
+        folder,
+    } = syn::parse2(input)?;
+    let error = |message: String| syn::Error::new(folder.span(), message);
+    let root = std::env::var("CARGO_MANIFEST_DIR")
+        .map_err(|_| error("`CARGO_MANIFEST_DIR` isn't set".to_owned()))?;
+    let path = Path::new(&root).join(folder.value());
+    let mounted = path.to_str().ok_or_else(|| {
+        let folder = path.display();
+        error(format!("the folder `{folder}` isn't named in valid UTF-8"))
+    })?;
+
+    let mut modules = Vec::new();
+    let mut wrappers = Vec::new();
+    let mut added = Vec::new();
+    let mut the_compiler_reports_a_file_that_does_not_parse = false;
+    for (index, (migration, file)) in migration_files(&path).map_err(error)?.iter().enumerate() {
+        let module = format_ident!("__{index}");
+        modules.push(quote! {
+            #[path = #file]
+            mod #module;
+        });
+        let text = std::fs::read_to_string(path.join(file)).ok();
+        let Some(parsed) = text.and_then(|text| syn::parse_file(&text).ok()) else {
+            the_compiler_reports_a_file_that_does_not_parse = true;
+            continue;
+        };
+
+        let wrapper = format_ident!("__migrate_{index}");
+        let migrating = quote! {
+            ::std::pin::Pin<::std::boxed::Box<
+                dyn ::core::future::Future<Output = ::laravel::Result<()>>
+                    + ::core::marker::Send
+                    + 'a,
+            >>
+        };
+        match form(migration, &parsed.items).map_err(error)? {
+            Form::InTransaction => {
+                wrappers.push(quote! {
+                    fn #wrapper<'a>(tx: &'a mut ::laravel::db::Transaction<'_>) -> #migrating {
+                        ::std::boxed::Box::pin(#module::migrate(tx))
+                    }
+                });
+                added.push(quote!(.__in_transaction(#migration, #wrapper)));
+            }
+            Form::OnConnection => {
+                wrappers.push(quote! {
+                    fn #wrapper<'a>(connection: &'a ::laravel::db::Connection) -> #migrating {
+                        ::std::boxed::Box::pin(#module::migrate(connection))
+                    }
+                });
+                added.push(quote!(.__on_connection(#migration, #wrapper)));
+            }
+        }
+    }
+    if the_compiler_reports_a_file_that_does_not_parse {
+        wrappers.clear();
+        added.clear();
+    }
+
+    let container = format_ident!("__{}_tenant_migrations", function.unraw());
+    Ok(quote! {
+        #[doc(hidden)]
+        #[path = #mounted]
+        mod #container {
+            #(#modules)*
+
+            pub(super) fn load() -> ::laravel_tenantry::TenantMigrations {
+                #(#wrappers)*
+                ::laravel_tenantry::TenantMigrations::default() #(#added)*
+            }
+        }
+
+        #visibility fn #function() -> ::laravel_tenantry::TenantMigrations {
+            #container::load()
+        }
+    })
+}
+
+fn migration_files(folder: &Path) -> Result<Vec<(String, String)>, String> {
+    if !folder.is_dir() {
+        let folder = folder.display();
+        return Err(format!("there's no folder of tenant migrations `{folder}`"));
+    }
+    let unreadable = |error: std::io::Error| {
+        let folder = folder.display();
+        format!("the folder of tenant migrations `{folder}` can't be read: {error}")
+    };
+
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(folder).map_err(unreadable)? {
+        let path = entry.map_err(unreadable)?.path();
+        if !path.is_file() || path.extension().is_none_or(|extension| extension != "rs") {
+            continue;
+        }
+        let migration = path.file_stem().and_then(OsStr::to_str);
+        let Some(names) = migration.zip(path.file_name().and_then(OsStr::to_str)) else {
+            let file = path.display();
+            return Err(format!(
+                "the tenant migration `{file}` isn't named in valid UTF-8"
+            ));
+        };
+        if !names.0.starts_with('.') {
+            files.push((names.0.to_owned(), names.1.to_owned()));
+        }
+    }
+    files.sort();
+
+    Ok(files)
+}
+
+#[derive(Debug, PartialEq)]
+enum Form {
+    InTransaction,
+    OnConnection,
+}
+
+fn form(migration: &str, items: &[Item]) -> Result<Form, String> {
+    let function = |name: &str| {
+        items.iter().find_map(|item| match item {
+            Item::Fn(function) if function.sig.ident == name => Some(function),
+            _ => None,
+        })
+    };
+    let fix = match (function("up").is_some(), function("down").is_some()) {
+        (true, true) => "rename `up` to `migrate` and delete `down`",
+        (true, false) => "rename `up` to `migrate`",
+        (false, true) => "delete `down`",
+        (false, false) => "",
+    };
+    if !fix.is_empty() {
+        return Err(format!(
+            "migrations only run forward, so {fix} in the tenant migration `{migration}`"
+        ));
+    }
+
+    let Some(migrate) = function("migrate") else {
+        let a_macro_call_can_define_it = items
+            .iter()
+            .any(|item| matches!(item, Item::Macro(call) if call.ident.is_none()));
+        if a_macro_call_can_define_it {
+            return Ok(Form::InTransaction);
+        }
+        return Err(format!(
+            "the tenant migration `{migration}` has no top-level `pub async fn migrate`"
+        ));
+    };
+    let mut parameters = migrate.sig.inputs.iter();
+    match (parameters.next(), parameters.next()) {
+        (Some(FnArg::Typed(only)), None) if refers_to(&only.ty, "Transaction", true) => {
+            Ok(Form::InTransaction)
+        }
+        (Some(FnArg::Typed(only)), None) if refers_to(&only.ty, "Connection", false) => {
+            Ok(Form::OnConnection)
+        }
+        _ => Err(format!(
+            "`migrate` in the tenant migration `{migration}` must take `&mut Transaction<'_>` or \
+             `&Connection`"
+        )),
+    }
+}
+
+fn refers_to(ty: &Type, name: &str, mutably: bool) -> bool {
+    let Type::Reference(reference) = ty else {
+        return false;
+    };
+
+    reference.mutability.is_some() == mutably
+        && matches!(&*reference.elem, Type::Path(referred) if is_last(&referred.path, name))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use quote::quote;
 
-    use super::{hooks_of, tenant_model_of};
+    use super::{Form, form, hooks_of, migration_files, tenant_migrations_of, tenant_model_of};
 
     fn error(expanded: syn::Result<proc_macro2::TokenStream>) -> String {
         expanded.unwrap_err().to_string()
@@ -648,5 +885,246 @@ mod tests {
 
         assert!(error(two).contains("takes one argument"));
         assert!(error(none).contains("takes one argument"));
+    }
+
+    fn folder(test: &str, files_and_folders_that_end_in_a_slash: &[(&str, &str)]) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!(
+            "laravel-tenantry-macros-{}-{test}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&folder).ok();
+        std::fs::create_dir_all(&folder).unwrap();
+        for (name, text) in files_and_folders_that_end_in_a_slash {
+            match name.strip_suffix('/') {
+                Some(name) => std::fs::create_dir(folder.join(name)).unwrap(),
+                None => std::fs::write(folder.join(name), text).unwrap(),
+            }
+        }
+        folder
+    }
+
+    fn migrations_of(folder: &Path) -> syn::Result<proc_macro2::TokenStream> {
+        let folder = folder.to_str().unwrap();
+        tenant_migrations_of(quote!(pub fn tenant_migrations = #folder))
+    }
+
+    fn form_of(file: &str) -> Result<Form, String> {
+        form("create_notes", &syn::parse_file(file).unwrap().items)
+    }
+
+    const IN_A_TRANSACTION: &str =
+        "pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> { Ok(()) }";
+    const ON_A_CONNECTION: &str =
+        "pub async fn migrate(db: &laravel::db::Connection) -> laravel::Result<()> { Ok(()) }";
+
+    #[test]
+    fn tenant_migrations_mount_the_folder_and_each_file_in_name_order() {
+        let folder = folder(
+            "mounts",
+            &[
+                ("2026_01_02_add_tags.rs", ON_A_CONNECTION),
+                ("2026_01_01_create_notes.rs", IN_A_TRANSACTION),
+            ],
+        );
+        let path = folder.to_str().unwrap();
+        let expanded = text(migrations_of(&folder));
+
+        let migrating = quote! {
+            ::std::pin::Pin<::std::boxed::Box<
+                dyn ::core::future::Future<Output = ::laravel::Result<()>>
+                    + ::core::marker::Send
+                    + 'a,
+            >>
+        };
+        let expected = quote! {
+            #[doc(hidden)]
+            #[path = #path]
+            mod __tenant_migrations_tenant_migrations {
+                #[path = "2026_01_01_create_notes.rs"]
+                mod __0;
+                #[path = "2026_01_02_add_tags.rs"]
+                mod __1;
+
+                pub(super) fn load() -> ::laravel_tenantry::TenantMigrations {
+                    fn __migrate_0<'a>(tx: &'a mut ::laravel::db::Transaction<'_>) -> #migrating {
+                        ::std::boxed::Box::pin(__0::migrate(tx))
+                    }
+                    fn __migrate_1<'a>(connection: &'a ::laravel::db::Connection) -> #migrating {
+                        ::std::boxed::Box::pin(__1::migrate(connection))
+                    }
+                    ::laravel_tenantry::TenantMigrations::default()
+                        .__in_transaction("2026_01_01_create_notes", __migrate_0)
+                        .__on_connection("2026_01_02_add_tags", __migrate_1)
+                }
+            }
+
+            pub fn tenant_migrations() -> ::laravel_tenantry::TenantMigrations {
+                __tenant_migrations_tenant_migrations::load()
+            }
+        };
+        assert_eq!(expanded, expected.to_string());
+    }
+
+    #[test]
+    fn tenant_migrations_read_a_folder_from_the_root_of_the_crate() {
+        let expanded = text(tenant_migrations_of(quote!(
+            fn r#of_tests = "../../tests/migrations/tenant"
+        )));
+
+        let root = env!("CARGO_MANIFEST_DIR");
+        let mounted = format!("# [path = \"{root}/../../tests/migrations/tenant\"]");
+        assert!(expanded.contains(&mounted), "{expanded}");
+        assert!(expanded.contains("mod __of_tests_tenant_migrations {"));
+        assert!(expanded.contains("# [path = \"2026_01_01_000000_create_notes_table.rs\"]"));
+        assert!(expanded.ends_with(
+            "fn r#of_tests () -> :: laravel_tenantry :: TenantMigrations \
+             { __of_tests_tenant_migrations :: load () }"
+        ));
+    }
+
+    #[test]
+    fn tenant_migrations_are_only_the_rust_files_of_the_folder() {
+        let folder = folder(
+            "files",
+            &[
+                ("b.rs", ""),
+                ("a.rs", ""),
+                (".hidden.rs", ""),
+                ("notes.txt", ""),
+                ("README", ""),
+                ("folder.rs/", ""),
+            ],
+        );
+
+        let files = migration_files(&folder).unwrap();
+        let names = |(migration, file): &(String, String)| format!("{migration} in {file}");
+        let files: Vec<_> = files.iter().map(names).collect();
+        assert_eq!(files, ["a in a.rs", "b in b.rs"]);
+    }
+
+    #[test]
+    fn tenant_migrations_of_an_empty_folder_are_none() {
+        let expanded = text(migrations_of(&folder("empty", &[])));
+
+        assert!(expanded.contains(
+            "pub (super) fn load () -> :: laravel_tenantry :: TenantMigrations \
+             { :: laravel_tenantry :: TenantMigrations :: default () }"
+        ));
+    }
+
+    #[test]
+    fn tenant_migrations_without_their_folder_name_it() {
+        let missing = error(tenant_migrations_of(quote!(
+            fn tenant_migrations = "database/migrations/missing"
+        )));
+
+        let root = env!("CARGO_MANIFEST_DIR");
+        assert_eq!(
+            missing,
+            format!("there's no folder of tenant migrations `{root}/database/migrations/missing`")
+        );
+    }
+
+    #[test]
+    fn tenant_migrations_as_an_expression_name_the_declaration() {
+        let expression = error(tenant_migrations_of(quote!("database/migrations/tenant")));
+
+        assert_eq!(
+            expression,
+            "declare tenant migrations at module level, such as \
+             `laravel_tenantry::tenant_migrations!(fn tenant_migrations = \
+             \"database/migrations/tenant\");`"
+        );
+    }
+
+    #[test]
+    fn a_tenant_migration_that_does_not_parse_is_left_to_the_compiler() {
+        let folder = folder(
+            "unparsed",
+            &[
+                ("a.rs", IN_A_TRANSACTION),
+                ("b.rs", "pub async fn migrate("),
+            ],
+        );
+        let expanded = text(migrations_of(&folder));
+
+        assert!(expanded.contains("# [path = \"a.rs\"] mod __0 ;"));
+        assert!(expanded.contains("# [path = \"b.rs\"] mod __1 ;"));
+        assert!(expanded.contains(
+            "pub (super) fn load () -> :: laravel_tenantry :: TenantMigrations \
+             { :: laravel_tenantry :: TenantMigrations :: default () }"
+        ));
+    }
+
+    #[test]
+    fn a_tenant_migration_of_the_wrong_form_names_its_fix() {
+        let folder = folder("fix", &[("create_notes.rs", "pub async fn up() {}")]);
+
+        assert_eq!(
+            error(migrations_of(&folder)),
+            "migrations only run forward, so rename `up` to `migrate` in the tenant migration \
+             `create_notes`"
+        );
+    }
+
+    #[test]
+    fn the_parameter_of_migrate_says_how_a_tenant_migration_runs() {
+        assert_eq!(form_of(IN_A_TRANSACTION), Ok(Form::InTransaction));
+        assert_eq!(form_of(ON_A_CONNECTION), Ok(Form::OnConnection));
+        assert_eq!(
+            form_of("laravel::cache::tables!();"),
+            Ok(Form::InTransaction)
+        );
+
+        let must_take = "`migrate` in the tenant migration `create_notes` must take \
+                         `&mut Transaction<'_>` or `&Connection`";
+        for other in [
+            "pub async fn migrate() {}",
+            "pub async fn migrate(tx: &Transaction<'_>) {}",
+            "pub async fn migrate(tx: Transaction<'_>) {}",
+            "pub async fn migrate(db: &mut Connection) {}",
+            "pub async fn migrate(db: &Pool) {}",
+            "pub async fn migrate(db: &[Connection]) {}",
+            "pub async fn migrate(db: &Connection, tx: &mut Transaction<'_>) {}",
+            "pub async fn migrate(tx: &mut Transaction<'_>, db: &Connection) {}",
+        ] {
+            assert_eq!(form_of(other).unwrap_err(), must_take, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_tenant_migration_without_migrate_names_what_it_needs() {
+        let no_migrate = "the tenant migration `create_notes` has no top-level `pub async fn \
+                          migrate`";
+        assert_eq!(form_of("").unwrap_err(), no_migrate);
+        assert_eq!(form_of("fn other() {}").unwrap_err(), no_migrate);
+        assert_eq!(
+            form_of("macro_rules! tables { () => {}; }").unwrap_err(),
+            no_migrate
+        );
+        assert_eq!(
+            form_of("mod inner { pub async fn migrate(tx: &mut Transaction<'_>) {} }").unwrap_err(),
+            no_migrate
+        );
+    }
+
+    #[test]
+    fn a_tenant_migration_with_up_or_down_names_the_rename() {
+        let forward = |fix: &str| {
+            format!("migrations only run forward, so {fix} in the tenant migration `create_notes`")
+        };
+        assert_eq!(
+            form_of("async fn up() {} async fn down() {} async fn migrate(db: &Connection) {}")
+                .unwrap_err(),
+            forward("rename `up` to `migrate` and delete `down`")
+        );
+        assert_eq!(
+            form_of("async fn up() {}").unwrap_err(),
+            forward("rename `up` to `migrate`")
+        );
+        assert_eq!(
+            form_of("async fn down() {} async fn migrate(db: &Connection) {}").unwrap_err(),
+            forward("delete `down`")
+        );
     }
 }

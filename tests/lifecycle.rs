@@ -50,6 +50,14 @@ const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
         "One SQL statement, in the step that calls it.",
     ),
     (
+        "migrator::ran",
+        "The read of the `migrations` table: the `ReadMigrations` step.",
+    ),
+    (
+        "migrator::run_in_batch",
+        "One migration and its row in the `RunMigrations` step, inside the locks of the database.",
+    ),
+    (
         "registry::delete_files",
         "Deletes the tenant's files, which the model doesn't keep.",
     ),
@@ -127,6 +135,10 @@ const AWAITS: &[(&str, &[&str])] = &[
             "then",
             "in_one_process",
         ],
+    ),
+    (
+        "migrator::migrate",
+        &["has_table", "create", "ran", "run_in_batch"],
     ),
     (
         "registry::Create::run",
@@ -233,9 +245,10 @@ enum Step {
     Recheck,
     /// `database::create`: creates the database when the server doesn't have it.
     CreateDatabase,
-    /// `Migrator::ran`: reads which migrations ran.
+    /// `migrator::migrate`: makes the `migrations` table of a new database, and reads which
+    /// migrations ran.
     ReadMigrations,
-    /// `Migrator::run`: runs the migrations that were pending at the read.
+    /// `migrator::migrate`: runs the migrations that were pending at the read.
     RunMigrations,
     /// `registry::write`: writes the row, which the key refuses for an ID in use.
     Write,

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{Note, Project, assert_stopped};
+use common::{Deployment, Note, Project, assert_stopped, quoted};
 use laravel::config::database::ConnectionConfig;
 #[expect(
     clippy::disallowed_types,
@@ -22,7 +22,6 @@ use laravel::config::database::ConnectionConfig;
 use laravel::db::AssertSqlSafe;
 use laravel::db::{self, Connection, Driver, values};
 use laravel::event::Event;
-use laravel::foundation::ApplicationBuilder;
 use laravel::model::create;
 use laravel::prelude::*;
 use laravel::testing::prelude::*;
@@ -33,65 +32,7 @@ use laravel_tenantry::{
 use serde_json::json;
 use tokio::sync::Notify;
 
-/// The databases of one test. Each test has its own, so the tests run at the same time.
-struct Deployment {
-    /// The start of the name of each database of the test. No test's name starts another's.
-    name: &'static str,
-    /// `TENANTRY_TEST_DATABASE`: a database on the server that the test uses. Without it, the
-    /// test uses SQLite files.
-    server: Option<String>,
-}
-
 impl Deployment {
-    fn new(name: &'static str) -> Self {
-        let server = std::env::var("TENANTRY_TEST_DATABASE").ok();
-
-        Self { name, server }
-    }
-
-    /// The URL of the database with the name `database`.
-    fn url(&self, database: &str) -> String {
-        let Some(url) = &self.server else {
-            // A SQLite file takes one write at a time. Under the load, a request can wait longer
-            // than the usual 5 seconds for its turn.
-            let directory = self.directory();
-            return format!("sqlite://{directory}/{database}.sqlite?mode=rwc&busy_timeout=60000");
-        };
-
-        format!("{}{database}", &url[..=url.rfind('/').unwrap()])
-    }
-
-    fn directory(&self) -> String {
-        format!("{}/production/{}", env!("CARGO_TARGET_TMPDIR"), self.name)
-    }
-
-    /// A tenant's database is this prefix, then the tenant's ID.
-    fn prefix(&self) -> String {
-        format!("tenantry_{}_", self.name)
-    }
-
-    fn central(&self) -> String {
-        format!("tenantry_{}", self.name)
-    }
-
-    fn configure(&self) -> ApplicationBuilder {
-        let central = self.url(&self.central());
-
-        Application::configure()
-            .for_testing(env!("CARGO_MANIFEST_DIR"))
-            .with_env("APP_ENV", "production")
-            .with_env("CENTRAL_DOMAINS", "app.test")
-            .with_env("TENANT_DATABASE_PREFIX", self.prefix())
-            .with_env("TENANT_DATABASE_MAX_CONNECTIONS", "3")
-            .with_migrations(common::app_migrations())
-            .with_config(move |config, _| {
-                config.database.default = "app".into();
-                config
-                    .database
-                    .add_connection("app", ConnectionConfig::new(central.clone()));
-            })
-    }
-
     /// An application in which each tenant has a database of its own.
     fn with_databases(&self) -> Application {
         let provider = TenantryServiceProvider::new().tenant_database(common::tenant_migrations());
@@ -112,71 +53,6 @@ impl Deployment {
                 providers.add(provider);
             })
             .create()
-    }
-
-    /// Runs `test` in `app`, on new databases.
-    async fn run<T>(
-        &self,
-        app: Application,
-        test: impl AsyncFnOnce(Application) -> laravel::Result<T>,
-    ) -> laravel::Result<T> {
-        app.clone()
-            .scope(async || {
-                self.reset().await?;
-                app.command("migrate --force").await.assert_successful();
-                test(app).await
-            })
-            .await
-    }
-
-    /// Removes the databases that an earlier run of the test left.
-    async fn reset(&self) -> laravel::Result<()> {
-        let Some(server) = self.server() else {
-            let _ = std::fs::remove_dir_all(self.directory());
-            std::fs::create_dir_all(self.directory())?;
-            return Ok(());
-        };
-        let left = self.databases(&server).await?;
-        for database in left.iter().chain([&self.central()]) {
-            let force = match server.driver() {
-                Driver::Postgres => " WITH (FORCE)",
-                _ => "",
-            };
-            let drop = format!(
-                "DROP DATABASE IF EXISTS {}{force}",
-                quoted(&server, database)
-            );
-            server.query(AssertSqlSafe(drop)).statement().await?;
-        }
-        let create = format!("CREATE DATABASE {}", self.central());
-        server.query(AssertSqlSafe(create)).statement().await?;
-        server.close().await;
-
-        Ok(())
-    }
-
-    /// A connection to the server, on the database that always exists.
-    fn server(&self) -> Option<Connection> {
-        let mut server = ConnectionConfig::new(self.server.clone()?);
-        server.max_connections = 1;
-
-        Some(db::manager().connect(server).unwrap())
-    }
-
-    /// The databases of the test's tenants that the server has. A set, because the server lists
-    /// them in no fixed order.
-    async fn databases(&self, server: &Connection) -> laravel::Result<BTreeSet<String>> {
-        let names = match server.driver() {
-            Driver::Postgres => "SELECT datname::text FROM pg_database",
-            _ => "SELECT CAST(schema_name AS CHAR) FROM information_schema.schemata",
-        };
-        let names = server.query(names).select_as::<String>().await?;
-        let prefix = self.prefix();
-
-        Ok(names
-            .into_iter()
-            .filter(|name| name.starts_with(&prefix))
-            .collect())
     }
 
     /// The databases of the test's tenants that hold something. A server has a database or not.
@@ -288,14 +164,6 @@ fn another_process(id: &str) -> laravel::Result<Connection> {
     db::manager().connect(connection.configuration().clone())
 }
 
-/// `database` as the server reads a name. A UUID has `-` in it.
-fn quoted(server: &Connection, database: &str) -> String {
-    match server.driver() {
-        Driver::Postgres => format!("\"{database}\""),
-        _ => format!("`{database}`"),
-    }
-}
-
 async fn notes() -> laravel::Result<u64> {
     Note::query().count().await
 }
@@ -346,6 +214,34 @@ async fn delete_drops_the_database_and_a_new_tenant_starts_empty() -> laravel::R
     };
 
     deployment.run(deployment.with_databases(), test).await
+}
+
+laravel_tenantry::tenant_migrations!(fn migrations_with_owners = "tests/migrations/owning");
+
+/// On SQLite, a delete drops each table and view of the tenant's database, and the file stays:
+/// another process still has it open. The database has a row that another row refers to, a view,
+/// and a table whose name needs quotes.
+#[laravel::test]
+async fn delete_empties_a_database_with_references_a_view_and_a_quoted_name() -> laravel::Result<()>
+{
+    let deployment = Deployment::new("owning");
+    let provider = TenantryServiceProvider::new().tenant_database(migrations_with_owners());
+    let app = deployment
+        .configure()
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .create();
+    let test = async |_| {
+        tenants::create().id(tenant_id("acme")).await?;
+        assert!(deployment.left(&tenant_id("acme")).await?);
+
+        tenants::delete(tenant_id("acme")).await?;
+        assert!(!deployment.left(&tenant_id("acme")).await?);
+        Ok(())
+    };
+
+    deployment.run(app, test).await
 }
 
 /// PostgreSQL cuts a name after 63 bytes, so a `DROP DATABASE` with a longer name drops the
