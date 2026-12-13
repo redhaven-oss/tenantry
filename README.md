@@ -16,7 +16,7 @@ It needs `laravel-rust` 0.3. Its tests run on PostgreSQL, MySQL, MariaDB, and SQ
 ```toml
 [dependencies]
 laravel-rust = { version = "0.3", features = ["database-postgres"] }
-laravel-tenantry = "0.4"
+laravel-tenantry = "0.5"
 ```
 
 Your application's `laravel-rust` selects the database driver: `database-postgres`, `database-mysql`, or `database-sqlite`. Tenantry uses that driver. Without one, the framework's database crate doesn't compile, and its errors don't name the cause.
@@ -57,7 +57,11 @@ let projects = run(&acme, || Project::ours().get()).await?;
 let total = central(|| Project::query().count()).await?;
 ```
 
-A tenant ID is a `TenantId`. It has 1 to 63 letters, digits, `-`, or `_`, because it names a database. `parse` checks the text once, and returns `Error::InvalidId` for any other text. An integer is always an ID, so `run(7, ..)` needs no `parse`. Each function that takes an ID takes a `TenantId` or an integer, and `Tenant::id` and the events hold a `TenantId`.
+A tenant ID is a `TenantId`. It has 1 to 63 lower case letters, digits, `-`, or `_`, because it names a database. `parse` checks the text once, and returns `Error::InvalidId` for any other text. An integer is always an ID, so `run(7, ..)` needs no `parse`. Each function that takes an ID takes a `TenantId` or an integer, and `Tenant::id` and the events hold a `TenantId`.
+
+An ID has no upper case letter, on any database. MySQL and MariaDB compare text without case by default, so `ACME` found the tenant `acme` there and read its rows. A tenant's database and its files can ignore case too: MySQL's database names do on Windows and macOS, and so do the file systems there. So no two tenants differ only in case, and a tenant column that compares text without case still reads only its tenant's rows.
+
+0.4 took upper case letters. A row of `tenants` with one now fails each read of it with `Error::InvalidId`, such as `tenants::all()`. Rename the tenant in lower case: its row, its domains, its tenant columns, and its database.
 
 Inside a tenant:
 
@@ -86,6 +90,7 @@ The tenant belongs to the work that you give to `run`, so two requests on one th
 The host resolvers match a domain. The others read a tenant ID.
 
 - A request that names a tenant that doesn't exist gets a 404.
+- An ID with an upper case letter, such as `/ACME/projects`, names no tenant, so it gets a 404.
 - A request that names no tenant runs in `central`.
 - The central domains serve the application itself. They are the host of `APP_URL`, or the hosts in `CENTRAL_DOMAINS`, with commas between them.
 - An entry of `CENTRAL_DOMAINS` is a host, or a host and a port, such as `localhost:8000` or `[::1]:8000`. Tenantry keeps the host only.
@@ -278,6 +283,8 @@ use laravel_tenantry::TenantryServiceProvider;
 TenantryServiceProvider::new().tenant_model::<Project>();
 ```
 
+The guard checks only the tables that the provider names. So each statement on the table of a tenant model that it doesn't name fails with `Error::UnnamedTenantModel`, which names the call, in `central` too. A statement that changes the schema, such as a migration's, still runs.
+
 A model can name its own tenant column with `#[laravel_tenantry::tenant_model(column = team_id)]`. Its key column is the field that the model marks with `#[key]`.
 
 A tenant column is text or an integer:
@@ -330,7 +337,7 @@ let query = run(1, || async { Project::ours() }).await;
 run(2, || query.get()).await?;
 ```
 
-A query built before `run` has no `tenant_id` condition, so the guard stops it with `Error::Unscoped`. The error names that cause, and says to build the query in the closure of `run`.
+Outside both `run` and `central`, `ours` and `scope` write `0 = 1`, and in `central` they write `1 = 1`. So a query built before `run`, or built in `central` and run in a tenant, has no `tenant_id` condition, and the guard stops it with `Error::Unscoped`. The error names the `0 = 1` or the `1 = 1`, and says to build the query in the closure of `run`.
 
 `scope` writes the tenant's ID into the SQL as text, as `tenant_id = '7'` or `tenant_id = 'acme'`. Each database compares the text with a text column as text, and with an integer column as the integer. So a query built in one tenant names that tenant. In another tenant, the guard stops it with `Error::OtherTenant`, which says to build the query in the closure of `run`.
 
@@ -384,11 +391,17 @@ impl Hooks for Project {
 
 ### The guard
 
-`scope` is easy to forget, so Tenantry checks each statement before it reaches the database. A statement on a tenant table must compare `tenant_id` with the current tenant's ID, and an insert must set it. A statement that doesn't fails with a `laravel_tenantry::Error` that names the table and the line of your code.
+`scope` is easy to forget, so Tenantry checks each statement before it reaches the database. A statement on a tenant table must compare `tenant_id` with the current tenant's ID, and an insert must set it. A statement that doesn't fails with a `laravel_tenantry::Error` that names the table, the cause, and its fix.
+
+The error names the line of your code that built the statement, as the framework gives it. Some framework functions don't pass on that line, such as a model's `get`, `first`, `find`, `fresh`, and `refresh`. For them, the error says that a framework function sent the statement.
+
+The guard reads only `tenant_id = <the tenant>` joined to the rest of the conditions with `AND`. Under `OR` or `NOT`, the tenant condition can match the rows of other tenants. So `.filter(scope(Project::tenant_id) | Project::name.eq("Alpha"))` fails with `Error::Unscoped`, and its `condition` is `TenantCondition::Loose`. Join `scope` to the other conditions with `&`, or give it a `filter` of its own.
 
 The guard reads the ID in the SQL. A condition of another tenant, such as `tenant_id = '2'` in tenant 1, fails with `Error::OtherTenant`. So does a number, such as `tenant_id = 1`: MySQL and MariaDB compare a number with a text column as a number, so `1` matches `01` and `1-b` too. The SQL doesn't hold a bound value, so the guard passes a condition with one, such as `Project::tenant_id.eq(id)`. Write the condition with `scope`, which the guard can check.
 
-The guard also passes an update or delete of one row by its `id`, because that is how a model saves and deletes itself. It doesn't check statements in `central`.
+An update can't set `tenant_id`, whatever the value, and neither can the update of an upsert. Such an update can move rows to another tenant, so it fails with `Error::MovesRows`. A model's save writes only the columns that changed. So `update!(project { name: .. })` passes, and so does a form that carries the tenant's own `tenant_id`. To move a row to another tenant, update it in `central`.
+
+The guard also passes an update or delete of one row by its `id`, because that is how a model saves and deletes itself. Such an update still can't set `tenant_id`. The guard doesn't check statements in `central`.
 
 MySQL returns no inserted row, so there the framework reads a new model back by its `id`. The guard passes that read: a read of one row by its `id`, from the place in your code that inserted into the table.
 
@@ -728,11 +741,12 @@ One test waits up to 130 seconds for an unused connection to close. It runs only
 
 ## Limits
 
-- The guard reads the SQL, not the bound values. It checks the ID that `scope` writes into the SQL. A condition with a bound value, such as `Project::tenant_id.eq(id)`, passes whatever tenant it names. So does the `tenant_id` of an insert, which the framework binds.
+- The guard reads the SQL, not the bound values. It checks the ID that `scope` writes into the SQL. A condition with a bound value, such as `Project::tenant_id.eq(id)`, passes whatever tenant it names. So does the `tenant_id` of an insert, which the framework binds. An update can't set `tenant_id` at all, so its bound value moves no row.
 - `scope` writes the tenant's ID into the SQL, so each tenant's query is a statement of its own. A connection keeps 100 prepared statements by default, so with many tenants it prepares a query again more often. On PostgreSQL, MySQL, and MariaDB, that is one more round trip. `statement_cache_capacity` in the connection's URL raises the number, as in `?statement_cache_capacity=500`. A query log shows each tenant's query apart, too.
-- An update or delete by `id` alone passes the guard. Read the model through `scope` first.
+- An update or delete by `id` alone passes the guard. Read the model through `scope` first. Such an update still can't set `tenant_id`.
 - On MySQL, the guard knows the read of a new model only by its place in your code: the line and column of the insert.
 - The guard doesn't see queries that you send through a database driver directly, such as `tokio-postgres`.
+- An application without `TenantryServiceProvider` has no guard. There, a query of a tenant model without `ours` reads each tenant's rows.
 - One-database mode still needs a filter and a `central` wrapper by hand. The framework has no model-wide scopes, so each query names its condition. [`ROADMAP.md`](ROADMAP.md) says which parts Tenantry writes, and which parts stay yours.
 - A deleted tenant's values in a shared cache store or in Redis stay until they expire. See the framework limits.
 - `delete` sends one statement for each tenant table, in one transaction. A tenant with many rows holds the transaction until each statement ends. On MySQL and MariaDB, a statement locks the rows that it reads, so other tenants' writes to the same table can wait for the end.

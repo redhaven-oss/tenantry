@@ -1,10 +1,14 @@
 mod common;
 
 use common::{Project, User, assert_stopped, names, seed};
+use laravel::db::{self, values};
 use laravel::model::{BelongsTo, HasMany, HasManyThrough, HasOne};
 use laravel::model::{Draft, Hooks, create, model, row, update};
 use laravel::testing::prelude::*;
-use laravel_tenantry::{Error, TenantModel, TenantryServiceProvider, central, run, scope};
+use laravel_tenantry::{
+    Error, TenantId, TenantModel, TenantryServiceProvider, by, central, run, scope, tenants,
+};
+use serde_json::json;
 
 #[laravel::test(app = common::create)]
 async fn a_tenant_model_gets_its_tenant_on_create(_app: Application) -> laravel::Result<()> {
@@ -234,6 +238,33 @@ async fn a_tenant_model_names_its_column_and_its_key(_app: Application) -> larav
     .await
 }
 
+/// `with_documents` names `Document` alone, so the tables of the other tenant models are closed.
+#[laravel::test(app = with_documents)]
+async fn the_other_tenant_models_of_a_provider_are_stopped(
+    _app: Application,
+) -> laravel::Result<()> {
+    run(1, || async {
+        assert_stopped!(
+            Error::UnnamedTenantModel { model: "Task", .. },
+            [Task::ours().get()]
+        );
+        // Six tenant models have the table `projects`, and `Board` is the first by name.
+        assert_stopped!(
+            Error::UnnamedTenantModel { model: "Board", .. },
+            [
+                create!(Plan {
+                    user_id: 1,
+                    name: "Plan"
+                }),
+                Project::query().get(),
+            ]
+        );
+        assert_eq!(Document::ours().pluck(Document::title).await?, [""; 0]);
+        Ok(())
+    })
+    .await
+}
+
 /// A tenant model whose tenant column is text. `name` stands in for a `tenant_id` of a `string`
 /// column, such as a foreign key to `tenants.id`.
 #[laravel_tenantry::tenant_model(column = name)]
@@ -273,6 +304,48 @@ async fn a_number_id_on_a_text_column_reads_only_its_rows(
         let names = run(common::tenant_id(id), || Ticket::ours().pluck(Ticket::name)).await?;
         assert_eq!(names, [id]);
     }
+    Ok(())
+}
+
+fn with_tenants_and_tickets() -> Application {
+    common::with_provider(
+        TenantryServiceProvider::new()
+            .identify(by::domain())
+            .tenant_model::<Ticket>(),
+    )
+}
+
+/// MySQL and MariaDB compare text without case by default. So `ACME` found the tenant `acme`,
+/// and read its rows, while it was another tenant on PostgreSQL and SQLite. An ID has no upper
+/// case now, on each database.
+#[laravel::test(app = with_tenants_and_tickets)]
+async fn an_id_in_upper_case_is_no_tenant_on_any_database(
+    _app: Application,
+) -> laravel::Result<()> {
+    let acme = tenants::create().id(common::tenant_id("acme")).await?;
+    let ticket = || {
+        create!(Ticket {
+            tenant_id: 0,
+            user_id: 0
+        })
+    };
+    run(&acme.id, ticket).await?;
+
+    for upper in ["ACME", "Acme", "acmE"] {
+        let parsed = upper.parse::<TenantId>();
+        assert!(matches!(parsed, Err(Error::InvalidId)), "{upper}");
+        let read = serde_json::from_value::<TenantId>(json!(upper));
+        assert!(read.is_err(), "{upper}");
+    }
+    assert_eq!(tenants::find(&acme.id).await?, Some(acme.clone()));
+    assert_stopped!(Error::TenantExists { .. }, [tenants::create().id(&acme.id)]);
+    let names = run(&acme.id, || Ticket::ours().pluck(Ticket::name)).await?;
+    assert_eq!(names, ["acme"]);
+
+    // A row of 0.4 can hold upper case. Each read of it fails, so it joins no other tenant.
+    let stored = values! { id: "GLOBEX", data: &json!({}) };
+    central(|| db::table("tenants").insert(stored)).await?;
+    assert_stopped!(Error::InvalidId, [tenants::all()]);
     Ok(())
 }
 
