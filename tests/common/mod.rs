@@ -17,7 +17,7 @@ use laravel::config::database::ConnectionConfig;
     reason = "the tests create and drop databases by hand, as a person does"
 )]
 use laravel::db::AssertSqlSafe;
-use laravel::db::{self, Connection, Driver};
+use laravel::db::{self, Connection, Driver, values};
 use laravel::foundation::ApplicationBuilder;
 use laravel::model::{HasMany, create, model, row};
 use laravel::testing::prelude::*;
@@ -64,6 +64,32 @@ pub fn configure() -> ApplicationBuilder {
 
 laravel::db::migrations!(pub fn app_migrations = "tests/migrations/app");
 laravel_tenantry::tenant_migrations!(pub fn tenant_migrations = "tests/migrations/tenant");
+laravel::db::migrations!(pub fn ticket_migrations = "tests/migrations/tickets");
+
+/// A tenant model whose tenant column is text, with a foreign key to `tenants.id` that refuses the
+/// delete of a tenant that has tickets. It names the application's connection, as a tenant model
+/// beside a database for each tenant does. `tests/migrations/tickets` has its table, which needs
+/// the `tenants` table.
+#[laravel_tenantry::tenant_model]
+#[model(connection = "app")]
+pub struct Ticket {
+    pub id: i64,
+    pub tenant_id: String,
+    pub subject: String,
+}
+
+/// Writes a ticket and a reply for the current tenant, with its ID as their text. `replies` is a
+/// tenant table without a tenant model.
+pub async fn write_ticket() -> laravel::Result<()> {
+    let name: String = laravel_tenantry::id()?;
+    let ticket = create!(Ticket {
+        subject: name.clone()
+    })
+    .await?;
+    let reply = values! { tenant_id: &name, ticket_id: ticket.id, body: &name };
+    db::table("replies").insert(reply).await?;
+    Ok(())
+}
 
 #[model]
 pub struct Note {

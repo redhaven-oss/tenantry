@@ -5,15 +5,16 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
-use laravel::db::{self, Condition, col, values};
+use laravel::db::{self, Condition, Connection, col, values};
 use laravel::event::Event;
 use laravel::queue::{Next, middleware};
 use laravel::{storage, str};
 use serde_json::Value;
 
+use crate::guard::TenantTable;
 use crate::host::{self, Host};
 use crate::tenant::{self, Scope, Tenant};
-use crate::{Error, TenantId, central, database};
+use crate::{Error, Tenancy, TenantId, central, database};
 
 /// A tenant was [created](create). Its database exists and is migrated.
 #[derive(Event)]
@@ -29,7 +30,8 @@ pub struct TenantUpdated {
     pub tenant: Tenant,
 }
 
-/// A tenant was [deleted](delete), with its database and its files.
+/// A tenant was [deleted](delete), with its database, its files, and its rows in the tenant
+/// tables.
 #[derive(Event)]
 pub struct TenantDeleted {
     /// The tenant before the delete.
@@ -355,8 +357,69 @@ async fn free(tenant: &Tenant) -> laravel::Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
+pub(crate) struct TenantRows {
+    table: String,
+    column: String,
+    connection: Option<&'static str>,
+    takes: Option<fn(&TenantId) -> bool>,
+}
+
+impl TenantRows {
+    pub(crate) fn of(
+        table: &TenantTable,
+        connection: Option<&'static str>,
+        takes: Option<fn(&TenantId) -> bool>,
+    ) -> Self {
+        Self {
+            table: table.name().to_owned(),
+            column: table.tenant_column().to_owned(),
+            connection,
+            takes,
+        }
+    }
+}
+
+async fn delete_rows(id: &TenantId) -> laravel::Result<()> {
+    let config = laravel::config();
+    let tables = config
+        .get::<Tenancy>()
+        .map_or(&[][..], |tenancy| &tenancy.rows);
+    let named_last_refers_to_the_ones_before = tables.iter().rev();
+    for table in named_last_refers_to_the_ones_before {
+        let connection = match table.connection {
+            Some(name) => db::connection(name)?,
+            None => db::default_connection()?,
+        };
+        let takes = match table.takes {
+            Some(takes) => takes(id),
+            None => id.is_a::<i64>() || !integer_column(&connection, table).await?,
+        };
+        if takes {
+            let rows = tenant::rows_of(id, col(&table.column));
+            connection
+                .table(table.table.as_str())
+                .filter(rows)
+                .delete()
+                .await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn integer_column(connection: &Connection, table: &TenantRows) -> laravel::Result<bool> {
+    let columns = connection.schema().columns(table.table.as_str()).await?;
+    let as_sqlite_reads_a_type = |name: &str| name.to_ascii_lowercase().contains("int");
+
+    Ok(columns
+        .iter()
+        .any(|column| column.name == table.column && as_sqlite_reads_a_type(&column.type_name)))
+}
+
 async fn remove(id: &TenantId) -> laravel::Result<bool> {
     db::transaction(async |_| {
+        delete_rows(id).await?;
         for table in ["domains", "tenant_impersonations"] {
             db::table(table)
                 .filter(col("tenant_id").eq(id.as_str()))
@@ -373,13 +436,22 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 }
 
 /// Deletes the tenant with the ID `id`: its database, its directory on each disk, where
-/// [`path`](crate::path) puts its files, its domains, and its row.
+/// [`path`](crate::path) puts its files, its rows in each
+/// [tenant table](crate::TenantryServiceProvider::tenant_table), its domains, and its row.
 ///
 /// It takes the tenant [down](down) first, inside the lock on the tenant's database, so no request
 /// writes to a tenant that loses its database. The row goes last, so no new tenant gets the ID
-/// while the database or a file stays. A [`migrate`] or an [`up`] in any process waits for the
-/// drop and the row, so it doesn't build the database again, or bring up a tenant without one.
-/// Then it dispatches [`TenantDeleted`].
+/// while the database or a file stays. The rows of the tenant tables go in the transaction that
+/// removes the row, so no new tenant reads them. A [`migrate`] or an [`up`] in any process waits
+/// for the drop and the row, so it doesn't build the database again, or bring up a tenant without
+/// one. Then it dispatches [`TenantDeleted`].
+///
+/// A tenant table loses each row whose tenant column holds the ID. The tables go in the reverse
+/// order of the provider's calls, so a table goes after the tables that refer to it. On an integer
+/// column, an ID such as `07` holds no row, so the rows of the tenant `7` stay. A tenant model's
+/// field gives the column's type. For a table without one, the delete reads the type from the
+/// database. A tenant model on a connection of its own loses its rows there, in a statement that
+/// commits outside the transaction.
 ///
 /// In the `testing` environment, the database stays, because tests share it. The directory
 /// doesn't stay, so a test that deletes a tenant needs a `storage::fake` of each disk.

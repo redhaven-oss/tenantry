@@ -192,6 +192,10 @@ impl TenantId {
         (!integer || written_as_an_integer).then_some(value)
     }
 
+    pub(crate) fn is_a<V: FromStr + 'static>(&self) -> bool {
+        self.value::<V>().is_some()
+    }
+
     #[expect(
         clippy::disallowed_types,
         reason = "an ID has only letters, digits, `-`, and `_`, so its literal needs no escape"
@@ -564,10 +568,14 @@ pub(crate) fn current() -> Result<TenantId, Error> {
 /// In [`central`] work, the condition matches every row. Outside both, it matches no row.
 pub fn scope(column: impl IntoExpr) -> Condition {
     match Scope::current() {
-        Some(Scope::Tenant(id, _)) => column.into_expr().eq(id.literal()),
+        Some(Scope::Tenant(id, _)) => rows_of(&id, column),
         Some(Scope::Central) => db::all(None::<Condition>),
         None => db::any(None::<Condition>),
     }
+}
+
+pub(crate) fn rows_of(id: &TenantId, column: impl IntoExpr) -> Condition {
+    column.into_expr().eq(id.literal())
 }
 
 pub(crate) fn scope_of<V: FromStr + 'static>(column: impl IntoExpr) -> Condition {
