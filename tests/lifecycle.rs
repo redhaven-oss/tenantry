@@ -166,7 +166,10 @@ const AWAITS: &[(&str, &[&str])] = &[
             "dispatch",
         ],
     ),
-    ("registry::delete_rows", &["integer_column", "delete"]),
+    (
+        "registry::delete_rows",
+        &["has_table", "integer_column", "delete"],
+    ),
     ("registry::down", &["known", "set_down"]),
     ("registry::free", &["exists", "value"]),
     ("registry::known", &["find"]),
@@ -278,10 +281,12 @@ enum Step {
     Down,
     /// `database::destroy`: drops the database. On SQLite, it drops the tables.
     Drop,
-    /// `registry::remove`: removes the tenant's rows of each tenant table, with
-    /// `registry::delete_rows`, then the row, in one transaction. A tenant table on another
-    /// connection loses its rows in a statement of its own, so the model has the tenant tables of
-    /// the application's connection.
+    /// `registry::remove`: removes the tenant's rows of each tenant table that its connection has,
+    /// with `registry::delete_rows`, then the row, in one transaction. A tenant table that its
+    /// connection doesn't have holds no rows there, and the step skips it: with a database for
+    /// each tenant, such a table is in the tenant's database, and goes with the `Drop` step. A
+    /// tenant table on another connection loses its rows in a statement of its own, so the model
+    /// has the tenant tables of the application's connection.
     Remove,
     /// `database::when_migrated`: inside the lock, an up reads the migrations that ran. A
     /// database without each of them refuses the up.
@@ -317,9 +322,10 @@ struct Task {
 struct Tenant {
     /// The tenant's row in the `tenants` table.
     row: bool,
-    /// Its rows in the tenant tables are whole: a create made them, and no delete removed them.
-    /// Work as the tenant can write rows at any time, because `registry::run_as` doesn't read the
-    /// row in one database, so the model has no step that writes them.
+    /// Its rows in the tenant tables of the application's database are whole: a create made them,
+    /// and no delete removed them. Work as the tenant can write rows at any time, because
+    /// `registry::run_as` doesn't read the row in one database, so the model has no step that
+    /// writes them. The rows of a tenant table in the tenant's own database are in `database`.
     rows: bool,
     down: bool,
     database: Database,
