@@ -65,6 +65,7 @@ use self::identify::{By, Stored};
 pub use self::identify::{Resolver, by, require_central, require_tenant, throttle};
 pub use self::migrator::{TenantMigrations, tenant_migrations};
 pub use self::model::{TenantHooks, TenantModel, TenantScope, hooks, tenant_model};
+use self::registry::TenantRows;
 pub use self::registry::{
     TenantCreated, TenantDeleted, TenantUpdated, in_tenant, migrate, run, tenant,
 };
@@ -110,6 +111,7 @@ pub struct TenantryServiceProvider {
 #[derive(Clone, Default)]
 struct Tenancy {
     tables: Vec<TenantTable>,
+    rows: Vec<TenantRows>,
     database: Option<Database>,
     seeders: commands::Seeders,
     resolvers: Vec<Arc<dyn Stored>>,
@@ -135,6 +137,10 @@ impl TenantryServiceProvider {
     /// The guard reads the ID that [`scope`] writes into the SQL. The SQL doesn't hold a bound
     /// value, so a condition with one passes, whatever tenant it names.
     ///
+    /// [`tenants::delete`] deletes the tenant's rows of the table, on the application's
+    /// connection. It reads the type of the tenant column from the database, and skips a table
+    /// that the connection doesn't have.
+    ///
     /// A [`TenantTable`] names other columns:
     ///
     /// ```
@@ -145,13 +151,15 @@ impl TenantryServiceProvider {
     ///     .tenant_table(TenantTable::new("documents").column("team_id").key("uuid"));
     /// ```
     #[must_use]
-    pub fn tenant_table(mut self, table: impl Into<TenantTable>) -> Self {
-        self.tenancy.tables.push(table.into());
-        self
+    pub fn tenant_table(self, table: impl Into<TenantTable>) -> Self {
+        self.with_rows(table.into(), None, None)
     }
 
     /// Marks the table of the [tenant model](TenantModel) `M` as a tenant table, with the model's
     /// tenant column and key, as [`tenant_table`](Self::tenant_table) does.
+    ///
+    /// [`tenants::delete`] deletes the tenant's rows of the table, on the model's connection. The
+    /// type of the model's tenant column says which IDs have rows.
     ///
     /// ```no_run
     /// use laravel::model::model;
@@ -176,7 +184,20 @@ impl TenantryServiceProvider {
         let table = TenantTable::new(M::META.table)
             .column(M::COLUMN.name())
             .key(M::META.key.name());
-        self.tenant_table(table)
+        self.with_rows(table, M::META.connection, Some(TenantId::is_a::<M::Value>))
+    }
+
+    fn with_rows(
+        mut self,
+        table: TenantTable,
+        connection: Option<&'static str>,
+        takes: Option<fn(&TenantId) -> bool>,
+    ) -> Self {
+        self.tenancy
+            .rows
+            .push(TenantRows::of(&table, connection, takes));
+        self.tenancy.tables.push(table);
+        self
     }
 
     /// Finds the tenant of each request in the `web` and `api` groups, and runs the request as

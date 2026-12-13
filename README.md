@@ -172,6 +172,8 @@ Choose the ID only when you must, such as for the key of a team that your applic
 
 With a tenant database, `create` also creates the database and migrates it. `delete` also drops the database.
 
+`delete` also deletes the tenant's rows from each [tenant table](#one-database), in the transaction that removes the tenant's row. So a new tenant with the same ID reads none of them, and a `delete` that fails keeps each row for the second `delete`. The tables go in the reverse order of the provider's calls, so name a table before the tables that refer to it. A foreign key to `tenants.id` works, with `cascade_on_delete` or without it. On an integer tenant column, an ID such as `07` or `acme` holds no row, so the rows of the tenant `7` stay. A tenant model gives the column's type. For a `tenant_table`, `delete` reads the type from the database. A tenant table that the connection doesn't have holds no rows there, so `delete` skips it. With a database for each tenant, such a table is in the tenant's database, and its rows go with the drop.
+
 `delete` also deletes the tenant's directory, `tenants/<id>`, from each disk. [`path`](#cache-redis-files-and-urls) puts a tenant's files there.
 
 `delete` takes the tenant down first, so no request writes to a tenant that loses its database. It removes the tenant's row last. When the database can't be dropped, or a disk can't delete the directory, `delete` returns the error and the tenant stays, down. So no new tenant gets the ID while the old database or an old file exists. Correct the cause and call `delete` again. When the database couldn't be dropped, nothing is gone yet, and `tenants::up` brings the tenant back. After a disk fails, the database is gone. `tenants:migrate` builds it again, empty, until the second `delete` drops it.
@@ -712,6 +714,11 @@ One test waits up to 130 seconds for an unused connection to close. It runs only
 - An application without `TenantryServiceProvider` has no guard. There, a query of a tenant model without `ours` reads each tenant's rows.
 - One-database mode still needs a filter and a `central` wrapper by hand. The framework has no model-wide scopes, so each query names its condition. [`ROADMAP.md`](ROADMAP.md) says which parts Tenantry writes, and which parts stay yours.
 - A deleted tenant's values in a shared cache store or in Redis stay until they expire. See the framework limits.
+- `delete` sends one statement for each tenant table, in one transaction. A tenant with many rows holds the transaction until each statement ends. On MySQL and MariaDB, a statement locks the rows that it reads, so other tenants' writes to the same table can wait for the end.
+- A tenant model on a connection that isn't the application's loses its rows in a statement on that connection, which commits apart from the transaction. A `delete` that fails after that statement keeps the tenant without those rows.
+- In one database, work as a tenant doesn't read the `tenants` table. So a job, or a request that started before the `delete`, can write a row after the `delete` removes the rows, and a new tenant with the same ID reads it. A foreign key from the tenant column to `tenants.id` refuses such a row.
+- On PostgreSQL, the `delete` of an ID beyond the range of a `tenant_table`'s integer column fails, such as `3000000000` on an `integer` column. Name the table with `tenant_model`, whose field gives the type.
+- `delete` skips a tenant table that isn't there at that moment. On MySQL and MariaDB, a migration that renames a tenant table and creates it again commits each step, so a `delete` between the steps skips the table. Run such a migration while no tenant is deleted.
 - MySQL and MariaDB commit each schema statement on its own. When a tenant migration stops after it made a table, and before Tenantry records the migration, each later run fails with "Table already exists". A `create` without `.id` drops that database, so call `create` again. With `.id`, drop the tenant's database first. For a tenant with data, remove what the migration made, and run `tenants:migrate` again. PostgreSQL and SQLite undo the whole migration.
 
 ### Framework limits

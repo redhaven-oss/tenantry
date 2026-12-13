@@ -13,16 +13,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{Deployment, Note, Project, assert_stopped, quoted};
+use common::{Deployment, Note, Project, Ticket, assert_stopped, quoted};
 use laravel::config::database::ConnectionConfig;
 #[expect(
     clippy::disallowed_types,
     reason = "the tests create and drop databases by hand, as a person does"
 )]
 use laravel::db::AssertSqlSafe;
-use laravel::db::{self, Connection, Driver, values};
+use laravel::db::{self, Connection, Driver, col, values};
 use laravel::event::Event;
-use laravel::model::create;
+use laravel::model::{create, model};
 use laravel::prelude::*;
 use laravel::testing::prelude::*;
 use laravel_tenantry::{
@@ -909,6 +909,199 @@ async fn a_delete_that_loses_the_database_leaves_no_data_for_a_new_tenant() -> l
     };
 
     deployment.run(deployment.with_databases(), test).await
+}
+
+/// How many tickets and replies the tables hold, of every tenant.
+async fn every_ticket() -> laravel::Result<[u64; 2]> {
+    central(|| async {
+        Ok([
+            Ticket::query().count().await?,
+            db::table("replies").count().await?,
+        ])
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_delete_in_one_database_that_loses_the_database_keeps_each_row_or_none()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("lost_rows");
+    let provider = TenantryServiceProvider::new()
+        .identify(by::domain())
+        .tenant_model::<Ticket>()
+        .tenant_table("replies");
+    let app = deployment
+        .configure()
+        .with_migrations(common::ticket_migrations())
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .create();
+    let test = async |_| {
+        let faults = Faults::install();
+        let write = async |id: &TenantId| {
+            tenants::create().id(id).await?;
+            run(id, common::write_ticket).await
+        };
+        write(&tenant_id("whole")).await?;
+        let (deleted, statements) = faults
+            .during(NONE, tenants::delete(tenant_id("whole")))
+            .await;
+        deleted?;
+
+        let check = async |id: TenantId, outage| {
+            write(&id).await?;
+            let (deleted, _) = faults.during(outage, tenants::delete(&id)).await;
+
+            // A tenant that stays keeps each row, and a second delete removes them.
+            if tenants::find(&id).await?.is_some() {
+                expect(deleted.is_err(), "the delete returned no error")?;
+                expect(every_ticket().await? == [1, 1], "the tenant lost rows")?;
+                tenants::delete(&id).await?;
+            }
+            expect(every_ticket().await? == [0, 0], "rows of the tenant stay")?;
+            tenants::create().id(&id).await?;
+            tenants::delete(&id).await
+        };
+        let broken = each_outage(&faults, statements, check).await;
+
+        assert!(broken.is_empty(), "{broken:#?}");
+        Ok(())
+    };
+
+    deployment.run(app, test).await
+}
+
+/// A tenant model on a connection that isn't the application's.
+#[laravel_tenantry::tenant_model]
+#[model(connection = "archive")]
+struct Archived {
+    id: i64,
+    tenant_id: String,
+    body: String,
+}
+
+#[laravel::test]
+async fn a_delete_removes_the_rows_of_a_tenant_model_on_another_connection() -> laravel::Result<()>
+{
+    let deployment = Deployment::new("rows_elsewhere");
+    let archive = format!("{}archive", deployment.prefix());
+    let url = deployment.url(&archive);
+    let provider = TenantryServiceProvider::new()
+        .identify(by::domain())
+        .tenant_model::<Archived>();
+    let app = deployment
+        .configure()
+        .with_config(move |config, _| {
+            let connection = ConnectionConfig::new(url.clone());
+            config.database.add_connection("archive", connection);
+        })
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .create();
+    let test = async |_| {
+        if let Some(server) = deployment.server() {
+            let create = format!("CREATE DATABASE {}", quoted(&server, &archive));
+            server.query(AssertSqlSafe(create)).statement().await?;
+            server.close().await;
+        }
+        db::connection("archive")?
+            .schema()
+            .create("archiveds", |table| {
+                table.id();
+                table.string("tenant_id");
+                table.string("body");
+            })
+            .await?;
+        for id in ["acme", "globex"].map(tenant_id) {
+            tenants::create().id(&id).await?;
+            run(&id, || create!(Archived { body: id.as_str() })).await?;
+        }
+
+        tenants::delete(tenant_id("acme")).await?;
+
+        let left = central(|| Archived::query().pluck(Archived::body)).await?;
+        assert_eq!(left, ["globex"]);
+        Ok(())
+    };
+
+    deployment.run(app, test).await
+}
+
+laravel_tenantry::tenant_migrations!(fn migrations_with_own_rows = "tests/migrations/own_rows");
+
+/// A tenant model whose table only the tenants' databases have. It names no connection, so as a
+/// tenant it reads the tenant's database.
+#[laravel_tenantry::tenant_model]
+#[model]
+struct OwnRow {
+    id: i64,
+    tenant_id: String,
+    body: String,
+}
+
+/// Writes a row of `own_rows` in the tenant's database, with the tenant's ID as its body.
+async fn write_own_row() -> laravel::Result<()> {
+    let body: String = id()?;
+    let row = values! { tenant_id: &body, body: &body };
+    db::table("own_rows").insert(row).await?;
+    Ok(())
+}
+
+async fn own_rows() -> laravel::Result<Vec<String>> {
+    let ours = db::table("own_rows").filter(scope(col("tenant_id")));
+    ours.pluck("body").await
+}
+
+/// Deletes one of two tenants whose tenant table `own_rows` only their own databases have.
+async fn delete_beside_a_tenant_table_in_each_database(
+    deployment: &Deployment,
+    provider: TenantryServiceProvider,
+) -> laravel::Result<()> {
+    let app = deployment
+        .configure()
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .create();
+    let test = async |_| {
+        let [acme, globex] = ["acme", "globex"].map(tenant_id);
+        for id in [&acme, &globex] {
+            tenants::create().id(id).await?;
+            run(id, write_own_row).await?;
+        }
+
+        tenants::delete(&acme).await?;
+
+        assert!(tenants::find(&acme).await?.is_none());
+        assert!(!deployment.left(&acme).await?);
+        assert!(deployment.left(&globex).await?);
+        assert_eq!(run(&globex, own_rows).await?, ["globex"]);
+        Ok(())
+    };
+
+    deployment.run(app, test).await
+}
+
+#[laravel::test]
+async fn a_delete_drops_a_tenant_table_that_only_the_tenants_database_has() -> laravel::Result<()> {
+    let deployment = Deployment::new("own_table");
+    let provider = TenantryServiceProvider::new()
+        .tenant_database(migrations_with_own_rows())
+        .tenant_table("own_rows");
+
+    delete_beside_a_tenant_table_in_each_database(&deployment, provider).await
+}
+
+#[laravel::test]
+async fn a_delete_drops_the_table_of_a_tenant_model_without_a_connection() -> laravel::Result<()> {
+    let deployment = Deployment::new("own_model");
+    let provider = TenantryServiceProvider::new()
+        .tenant_database(migrations_with_own_rows())
+        .tenant_model::<OwnRow>();
+
+    delete_beside_a_tenant_table_in_each_database(&deployment, provider).await
 }
 
 #[laravel::test]

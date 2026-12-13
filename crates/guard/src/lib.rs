@@ -93,6 +93,18 @@ impl TenantTable {
         self.key = key.into();
         self
     }
+
+    /// The name of the table.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The column that holds the tenant's ID.
+    #[must_use]
+    pub fn tenant_column(&self) -> &str {
+        &self.column
+    }
 }
 
 impl From<&str> for TenantTable {
