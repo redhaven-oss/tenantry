@@ -548,6 +548,46 @@ async fn a_migration_cannot_delete_a_tenant(_app: Application) -> laravel::Resul
     Ok(())
 }
 
+laravel_tenantry::tenant_migrations!(fn migrations_that_rebuild = "tests/migrations/rebuilding");
+
+/// An application in which each tenant's database has the tenant table `memos`.
+fn with_a_tenant_table_in_each_database() -> Application {
+    let provider = TenantryServiceProvider::new()
+        .tenant_database(migrations_that_rebuild())
+        .tenant_table("memos");
+    common::with_provider(provider)
+}
+
+#[laravel::test(app = with_a_tenant_table_in_each_database)]
+async fn a_tenant_migration_changes_a_tenant_table_in_central(
+    _app: Application,
+) -> laravel::Result<()> {
+    let id = tenant_id("rebuilt");
+    tenants::create().id(&id).await?;
+
+    // The change and the row are in the tenant's database, which the migration's `tx` holds in
+    // `central` too.
+    let read = async || {
+        let memos = laravel::db::table("memos").filter(scope(laravel::db::col("tenant_id")));
+        let memos = memos.pluck::<String>("body").await?;
+        let columns = laravel::db::default_connection()?
+            .schema()
+            .columns("memos")
+            .await?;
+        let body = columns.iter().find(|column| column.name == "body");
+        Ok::<_, laravel::Error>((memos, body.is_some_and(|body| body.nullable)))
+    };
+    assert_eq!(run(&id, read).await?, (vec!["rebuilt".to_owned()], true));
+    let central_memos = central(|| async {
+        laravel::db::default_connection()?
+            .schema()
+            .has_table("memos")
+            .await
+    });
+    assert!(!central_memos.await?);
+    Ok(())
+}
+
 /// Wakes the test when the listener that never ends starts.
 static LISTENING: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
