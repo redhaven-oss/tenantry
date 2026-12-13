@@ -41,6 +41,10 @@ A push after an approval cancels the approval.
 
 A break of the public API needs a new minor version in `Cargo.toml`. The `semver` job fails until it has one.
 
+## The canary
+
+`.github/workflows/canary.yml` runs `scripts/canary` each Monday. It runs the tests on SQLite with the `0.x` branch of the framework, which becomes its next release. A failure is a break that the next framework release brings. It stops no pull request. Run `scripts/canary` to see the break.
+
 ## Agents
 
 Claude Code reads [`CLAUDE.md`](CLAUDE.md), which loads `AGENTS.md`. A hook in `.claude/settings.json` runs `scripts/check` before the agent stops. Other agents read `AGENTS.md`.
