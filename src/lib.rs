@@ -60,12 +60,12 @@ use laravel::foundation::ServiceProvider;
 
 pub use self::binding::Ours;
 use self::database::Database;
-use self::guard::Guard;
-pub use self::guard::TenantTable;
+pub use self::guard::{TenantCondition, TenantTable};
 use self::identify::{By, Stored};
 pub use self::identify::{Resolver, by, require_central, require_tenant, throttle};
 pub use self::migrator::{TenantMigrations, tenant_migrations};
 pub use self::model::{TenantHooks, TenantModel, TenantScope, hooks, tenant_model};
+use self::registry::TenantRows;
 pub use self::registry::{
     TenantCreated, TenantDeleted, TenantUpdated, in_tenant, migrate, run, tenant,
 };
@@ -80,6 +80,13 @@ pub mod tenants {
         Create, add_domain, all, create, delete, down, find, find_or_fail, for_domain,
         remove_domain, up, update,
     };
+}
+
+#[doc(hidden)]
+pub mod __private {
+    pub use inventory;
+
+    pub use crate::model::TenantModelEntry;
 }
 
 laravel::db::migrations!(fn registry_migrations = "database/migrations");
@@ -104,6 +111,7 @@ pub struct TenantryServiceProvider {
 #[derive(Clone, Default)]
 struct Tenancy {
     tables: Vec<TenantTable>,
+    rows: Vec<TenantRows>,
     database: Option<Database>,
     seeders: commands::Seeders,
     resolvers: Vec<Arc<dyn Stored>>,
@@ -129,6 +137,10 @@ impl TenantryServiceProvider {
     /// The guard reads the ID that [`scope`] writes into the SQL. The SQL doesn't hold a bound
     /// value, so a condition with one passes, whatever tenant it names.
     ///
+    /// [`tenants::delete`] deletes the tenant's rows of the table, on the application's
+    /// connection. It reads the type of the tenant column from the database, and skips a table
+    /// that the connection doesn't have.
+    ///
     /// A [`TenantTable`] names other columns:
     ///
     /// ```
@@ -139,13 +151,15 @@ impl TenantryServiceProvider {
     ///     .tenant_table(TenantTable::new("documents").column("team_id").key("uuid"));
     /// ```
     #[must_use]
-    pub fn tenant_table(mut self, table: impl Into<TenantTable>) -> Self {
-        self.tenancy.tables.push(table.into());
-        self
+    pub fn tenant_table(self, table: impl Into<TenantTable>) -> Self {
+        self.with_rows(table.into(), None, None)
     }
 
     /// Marks the table of the [tenant model](TenantModel) `M` as a tenant table, with the model's
     /// tenant column and key, as [`tenant_table`](Self::tenant_table) does.
+    ///
+    /// [`tenants::delete`] deletes the tenant's rows of the table, on the model's connection. The
+    /// type of the model's tenant column says which IDs have rows.
     ///
     /// ```no_run
     /// use laravel::model::model;
@@ -161,12 +175,29 @@ impl TenantryServiceProvider {
     ///
     /// TenantryServiceProvider::new().tenant_model::<Document>();
     /// ```
+    ///
+    /// The guard checks only the tables that the provider names. Each statement on the table of a
+    /// tenant model that it doesn't name fails with [`Error::UnnamedTenantModel`], in [`central`]
+    /// too. A statement that changes the schema, such as a migration's, still runs.
     #[must_use]
     pub fn tenant_model<M: TenantModel>(self) -> Self {
         let table = TenantTable::new(M::META.table)
             .column(M::COLUMN.name())
             .key(M::META.key.name());
-        self.tenant_table(table)
+        self.with_rows(table, M::META.connection, Some(TenantId::is_a::<M::Value>))
+    }
+
+    fn with_rows(
+        mut self,
+        table: TenantTable,
+        connection: Option<&'static str>,
+        takes: Option<fn(&TenantId) -> bool>,
+    ) -> Self {
+        self.tenancy
+            .rows
+            .push(TenantRows::of(&table, connection, takes));
+        self.tenancy.tables.push(table);
+        self
     }
 
     /// Finds the tenant of each request in the `web` and `api` groups, and runs the request as
@@ -344,8 +375,7 @@ impl ServiceProvider for TenantryServiceProvider {
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
-        if !self.tenancy.tables.is_empty() {
-            let guard = Guard::new(self.tenancy.tables.clone());
+        if let Some(guard) = guard::of(self.tenancy.tables.clone()) {
             app.resolve::<DatabaseManager>()
                 .await?
                 .before_executing(move |query| guard::check(&guard, query));
@@ -392,9 +422,9 @@ pub enum Error {
         /// The tenant's ID.
         id: TenantId,
     },
-    /// A tenant ID can't name a database. The message leaves the ID out, because it can come from
-    /// outside the application.
-    #[error("a tenant ID has 1 to 63 letters, digits, `-`, or `_`")]
+    /// A tenant ID can't name a database, or has an upper case letter. The message leaves the ID
+    /// out, because it can come from outside the application.
+    #[error("a tenant ID has 1 to 63 lower case letters, digits, `-`, or `_`")]
     InvalidId,
     /// No tenant has this ID.
     #[error("the tenant `{id}` doesn't exist")]
@@ -520,67 +550,116 @@ pub enum Error {
     },
     /// A statement used a tenant table outside both [`run`] and [`central`].
     #[error(
-        "the statement at {location} uses the tenant table `{table}`, but no tenant is active; run it in \
-         `laravel_tenantry::run`, or in `laravel_tenantry::central`"
+        "the statement {} uses the tenant table `{table}`, but no tenant is active; run it in \
+         `laravel_tenantry::run`, or in `laravel_tenantry::central`",
+        guard::At(.location)
     )]
     Outside {
         /// The tenant table.
         table: String,
-        /// The place in the application's code that ran the statement.
+        /// Where the statement was built: a line of the application's code, or of the framework for
+        /// a function that doesn't pass on its caller, such as a model's `find`.
         location: &'static Location<'static>,
     },
-    /// A read, update, or delete of a tenant table had no condition on its tenant column.
-    /// A query built before [`run`] has none, because [`scope`] reads the tenant when it is called.
+    /// A read, update, or delete of a tenant table had no condition on its tenant column that
+    /// the guard reads as the tenant. The message names what the query has in its place, and the
+    /// fix for it.
     #[error(
-        "the query at {location} uses the tenant table `{table}` without a `{column}` condition; `scope` reads \
-         the tenant when it is called, so a query built before `run` has none; build the query in the closure \
-         of `laravel_tenantry::run` with `laravel_tenantry::scope`, or run it in `laravel_tenantry::central`"
+        "the query {} uses the tenant table `{table}` {}",
+        guard::At(.location),
+        guard::unscoped(*.condition, .column)
     )]
     Unscoped {
         /// The tenant table.
         table: String,
         /// The tenant column of the table.
         column: String,
-        /// The place in the application's code that ran the statement.
+        /// Where the statement was built: a line of the application's code, or of the framework for
+        /// a function that doesn't pass on its caller, such as a model's `find`.
         location: &'static Location<'static>,
+        /// What the query has in place of the tenant condition.
+        condition: TenantCondition,
     },
     /// A read, update, or delete of a tenant table compared its tenant column with the ID of
     /// another tenant, or with a number. A query built in one tenant and run in another does,
     /// because [`scope`] writes the ID of the tenant that it is called in. [`scope`] writes the ID
     /// as text, such as `tenant_id = '7'`.
     #[error(
-        "the query at {location} compares `{column}` of the tenant table `{table}` with the ID of another tenant, \
+        "the query {} compares `{column}` of the tenant table `{table}` with the ID of another tenant, \
          or with a number; `scope` writes the tenant that it is called in, as text, so a query built in one tenant \
-         and run in another names the first; build the query in the closure of `laravel_tenantry::run`, or run it \
-         in `laravel_tenantry::central`"
+         and run in another names the first; build the query in the closure of `laravel_tenantry::run` with \
+         `laravel_tenantry::scope`, or run it in `laravel_tenantry::central`",
+        guard::At(.location)
     )]
     OtherTenant {
         /// The tenant table.
         table: String,
         /// The tenant column of the table.
         column: String,
-        /// The place in the application's code that ran the statement.
+        /// Where the statement was built: a line of the application's code, or of the framework for
+        /// a function that doesn't pass on its caller, such as a model's `find`.
         location: &'static Location<'static>,
     },
     /// An insert into a tenant table didn't set its tenant column.
-    #[error("the insert at {location} into the tenant table `{table}` sets no `{column}`")]
+    #[error(
+        "the insert {} into the tenant table `{table}` sets no `{column}`; set it to the tenant's ID, which \
+         `laravel_tenantry::id` returns, or create the row with `create!` of a tenant model, which sets it",
+        guard::At(.location)
+    )]
     UnscopedInsert {
         /// The tenant table.
         table: String,
         /// The tenant column of the table.
         column: String,
-        /// The place in the application's code that ran the statement.
+        /// Where the statement was built: a line of the application's code, or of the framework for
+        /// a function that doesn't pass on its caller, such as a model's `find`.
+        location: &'static Location<'static>,
+    },
+    /// An update of a tenant table, or the update of an upsert, set its tenant column. That can
+    /// move rows to another tenant. A model's save writes only the columns that changed, so a save
+    /// that keeps the tenant passes.
+    #[error(
+        "the statement {} sets `{column}` of the tenant table `{table}` in an update, which can move \
+         rows to another tenant; leave `{column}` out of the update, or move the rows in `laravel_tenantry::central`",
+        guard::At(.location)
+    )]
+    MovesRows {
+        /// The tenant table.
+        table: String,
+        /// The tenant column of the table.
+        column: String,
+        /// Where the statement was built: a line of the application's code, or of the framework for
+        /// a function that doesn't pass on its caller, such as a model's `find`.
         location: &'static Location<'static>,
     },
     /// A statement on a tenant table can't be checked for a tenant, such as a `truncate`.
     #[error(
-        "the statement at {location} on the tenant table `{table}` can't be checked for a tenant; run it in \
-         `laravel_tenantry::central`"
+        "the statement {} on the tenant table `{table}` can't be checked for a tenant; run it in \
+         `laravel_tenantry::central`",
+        guard::At(.location)
     )]
     Unchecked {
         /// The tenant table.
         table: String,
-        /// The place in the application's code that ran the statement.
+        /// Where the statement was built: a line of the application's code, or of the framework for
+        /// a function that doesn't pass on its caller, such as a model's `find`.
+        location: &'static Location<'static>,
+    },
+    /// A statement used the table of a [tenant model](TenantModel) that the provider doesn't name
+    /// with [`TenantryServiceProvider::tenant_model`], so no guard checks the table. The statement
+    /// fails in [`run`], in [`central`], and outside both.
+    #[error(
+        "the statement {} uses `{table}`, the table of the tenant model `{model}`, which the provider \
+         doesn't name, so no guard checks it; add `.tenant_model::<{model}>()` to the `TenantryServiceProvider`",
+        guard::At(.location)
+    )]
+    UnnamedTenantModel {
+        /// The tenant model. Of two tenant models of one table, the first by name.
+        model: &'static str,
+        /// The model's table.
+        table: String,
+        /// Where the statement was built: a line of the application's code, or of the framework for
+        /// a function that doesn't pass on its caller, such as a model's `find`.
         location: &'static Location<'static>,
     },
 }

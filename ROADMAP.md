@@ -40,7 +40,7 @@ Done. The application writes no hook for a tenant model.
   - It implements the trait `laravel_tenantry::TenantModel`, which names the tenant column. `column = team_id` names another column.
   - A model without `#[model(hooks)]` gets `hooks`, and an `impl Hooks` whose `creating` sets the tenant column.
   - A model with `#[model(hooks)]` keeps its own `impl Hooks`. The application marks it with `#[laravel_tenantry::hooks]`, which sets the tenant column first in `creating`. Without that mark, the model doesn't compile, and the error names the mark.
-  - `TenantryServiceProvider::tenant_model::<Project>()` registers the tenant table from the model: its table, its tenant column, and its key.
+  - `TenantryServiceProvider::tenant_model::<Project>()` registers the tenant table from the model: its table, its tenant column, and its key. Without the call, each statement on the model's table fails with `Error::UnnamedTenantModel`, which names the call (GAP-39).
   - `TenantModel` gives `Project::ours()`, the model's query with the current tenant's condition, and `Project::scope()`, the condition alone. `scope()` returns a `TenantScope<Project>`, which `filter` and a relationship's `filter` take.
 - **Done when.** `create!(Project { name: "Delta" })` inside `run(2, ..)` saves `tenant_id` 2, and the model has no hook of its own. `tests/model.rs` checks it.
 
@@ -53,7 +53,8 @@ Closed for `scope`. The `Unscoped` error names a query built before `run`, and t
 - **What Tenantry has now.**
   - The `Unscoped` error says that a query built before `run` is one cause, and says to build the query in the closure of `run`. The README's "Queries" says the same.
   - `TenantModel` gives `Project::ours()`, the query of the current tenant. Each call reads the tenant again, so a query made in the closure of `run` is correct. It came with GAP-23.
-  - `scope` writes the tenant's ID into the SQL as a text literal, such as `tenant_id = '7'` or `tenant_id = 'acme'`. An ID has only letters, digits, `-`, and `_`, so the literal needs no escape, and no connection. `ours`, `Project::scope()`, the filters of relationships, and `Ours` all go through `scope`.
+  - `scope` writes the tenant's ID into the SQL as a text literal, such as `tenant_id = '7'` or `tenant_id = 'acme'`. An ID has only lower case letters, digits, `-`, and `_`, so the literal needs no escape, and no connection. `ours`, `Project::scope()`, the filters of relationships, and `Ours` all go through `scope`.
+  - Until 0.5.0, an ID could hold upper case letters. MySQL and MariaDB compare text without case by default, so `ACME` found the tenant `acme`, read its rows, and passed the guard, while it was another tenant on PostgreSQL and SQLite. `TenantId::new` now refuses an upper case letter, on each database.
   - Until 0.4.1, `scope` wrote an ID such as `7` as a number. MySQL and MariaDB compare a number with a text column as a number, so the tenant `7` read the rows of `07`, `7-b`, and `7e0`, and PostgreSQL failed the query. Each database compares a text literal with an integer column as the integer, above 2^53 too.
   - The guard compares each literal on the tenant column with the current tenant's ID as text. A literal of another tenant, or a number, fails with `Error::OtherTenant`, which says to build the query in the closure of `run`.
 - **Stays.** A condition with a bound value, such as `Project::tenant_id.eq(id)`, passes the guard whatever tenant it names. The guard can't read the value, for the reason above. `scope` never binds the ID.

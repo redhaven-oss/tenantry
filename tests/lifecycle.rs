@@ -11,6 +11,9 @@
 //! A tenant has an ID that the application chose, because two creates of a new UUID never meet.
 //! The model is of production: in the `testing` environment, `database::destroy` drops nothing.
 //!
+//! Each scenario runs with a database for each tenant, on SQLite and on a server, and in one
+//! database, where the tenants have only their rows in the tenant tables.
+//!
 //! Most scenarios have one tenant. A second tenant is there for a listener of `TenantEntered`
 //! that migrates it, while its own migrate in the other process waits for the first tenant.
 
@@ -62,6 +65,10 @@ const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
         "Deletes the tenant's files, which the model doesn't keep.",
     ),
     ("registry::find", "The read of the row: the `Known` step."),
+    (
+        "registry::integer_column",
+        "Reads the type of a tenant column in the `Remove` step, and changes nothing.",
+    ),
     (
         "tenant::announce",
         "Dispatches an event. `TenantEntered` is the `Enter` step, and the `Listen` step waits for \
@@ -159,12 +166,19 @@ const AWAITS: &[(&str, &[&str])] = &[
             "dispatch",
         ],
     ),
+    (
+        "registry::delete_rows",
+        &["has_table", "integer_column", "delete"],
+    ),
     ("registry::down", &["known", "set_down"]),
     ("registry::free", &["exists", "value"]),
     ("registry::known", &["find"]),
     ("registry::migrate", &["known", "prepare"]),
     ("registry::prepare", &["known", "prepare"]),
-    ("registry::remove", &["transaction(Ok)", "delete", "delete"]),
+    (
+        "registry::remove",
+        &["transaction(Ok)", "delete_rows", "delete", "delete"],
+    ),
     ("registry::run", &["run_as"]),
     (
         "registry::run_as",
@@ -187,13 +201,17 @@ const AWAITS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// The servers whose databases a tenant can have.
+/// Where a tenant's tables are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Driver {
     /// A file for each tenant. The lock of its database is a file beside it.
     Sqlite,
     /// PostgreSQL, MySQL, and MariaDB: a database for each tenant on a server.
     Server,
+    /// No database for each tenant. The tenant tables of the application's database hold the
+    /// tenants' rows. `database::destroy` and `database::when_migrated` take no lock, and a create
+    /// writes the row alone.
+    OneDatabase,
 }
 
 /// What a tenant's database holds.
@@ -232,7 +250,8 @@ enum Step {
     /// `registry::free`: the ID must have no row. Then `database::register`.
     Free,
     /// `registry::known`: the tenant must have a row. Then `database::register`. A delete's
-    /// `database::destroy` then forgets the process's connection.
+    /// `database::destroy` then forgets the process's connection. In one database, a migrate fails
+    /// here, as `registry::migrate` does before it reads the row.
     Known,
     /// `tenant::within` in `database::prepare`: dispatches `TenantEntered`, whose listener starts
     /// its migrate.
@@ -250,7 +269,8 @@ enum Step {
     ReadMigrations,
     /// `migrator::migrate`: runs the migrations that were pending at the read.
     RunMigrations,
-    /// `registry::write`: writes the row, which the key refuses for an ID in use.
+    /// `registry::write`: writes the row, which the key refuses for an ID in use. In one database,
+    /// a create starts here.
     Write,
     /// `registry::run_as`: checks whether the process has the tenant's connection.
     Start,
@@ -261,7 +281,12 @@ enum Step {
     Down,
     /// `database::destroy`: drops the database. On SQLite, it drops the tables.
     Drop,
-    /// `registry::remove`: removes the row.
+    /// `registry::remove`: removes the tenant's rows of each tenant table that its connection has,
+    /// with `registry::delete_rows`, then the row, in one transaction. A tenant table that its
+    /// connection doesn't have holds no rows there, and the step skips it: with a database for
+    /// each tenant, such a table is in the tenant's database, and goes with the `Drop` step. A
+    /// tenant table on another connection loses its rows in a statement of its own, so the model
+    /// has the tenant tables of the application's connection.
     Remove,
     /// `database::when_migrated`: inside the lock, an up reads the migrations that ran. A
     /// database without each of them refuses the up.
@@ -297,6 +322,11 @@ struct Task {
 struct Tenant {
     /// The tenant's row in the `tenants` table.
     row: bool,
+    /// Its rows in the tenant tables of the application's database are whole: a create made them,
+    /// and no delete removed them. Work as the tenant can write rows at any time, because
+    /// `registry::run_as` doesn't read the row in one database, so the model has no step that
+    /// writes them. The rows of a tenant table in the tenant's own database are in `database`.
+    rows: bool,
     down: bool,
     database: Database,
     /// The task that holds the lock of the database.
@@ -438,18 +468,25 @@ struct Lifecycle {
 }
 
 impl Lifecycle {
-    /// What `database::destroy` leaves.
+    /// What `database::destroy` leaves. In one database, it drops nothing, and the tenant tables
+    /// stay.
     fn dropped(&self) -> Database {
         match self.driver {
             Driver::Sqlite => Database::Empty,
             Driver::Server => Database::Absent,
+            Driver::OneDatabase => Database::Migrated,
         }
     }
 
-    /// The step that builds the database, inside its lock.
+    fn one_database(&self) -> bool {
+        self.driver == Driver::OneDatabase
+    }
+
+    /// The step that builds the database, inside its lock. One database has no such lock, so no
+    /// step leads here.
     fn build(&self) -> Step {
         match self.driver {
-            Driver::Sqlite => Step::ReadMigrations,
+            Driver::Sqlite | Driver::OneDatabase => Step::ReadMigrations,
             Driver::Server => Step::CreateDatabase,
         }
     }
@@ -484,6 +521,7 @@ impl Model for Lifecycle {
                 work.op,
                 work.tenant,
                 match work.op {
+                    Op::Create if self.one_database() => Step::Write,
                     Op::Create => Step::Lock,
                     Op::Run => Step::Start,
                     Op::Migrate | Op::Delete | Op::Down | Op::Up => Step::Known,
@@ -497,14 +535,14 @@ impl Model for Lifecycle {
                 });
             }
         }
-        let database = if self.exists {
+        let database = if self.exists || self.one_database() {
             Database::Migrated
         } else {
             Database::Absent
         };
         // Each process can have each tenant's connection from earlier work, or not.
         let tenants = self.tenants();
-        let assignments = if self.exists {
+        let assignments = if self.exists && !self.one_database() {
             1 << (PROCESSES * tenants)
         } else {
             1
@@ -515,6 +553,7 @@ impl Model for Lifecycle {
                 tenants: (0..tenants)
                     .map(|tenant| Tenant {
                         row: self.exists,
+                        rows: self.exists,
                         down: false,
                         database,
                         database_lock: None,
@@ -587,8 +626,11 @@ impl Model for Lifecycle {
                 next = task.entered();
             }
             Step::Known if !tenant.row && op != Op::Run => state.finish(index, false),
+            Step::Known if op == Op::Migrate && self.one_database() => state.finish(index, false),
             Step::Known => {
                 next = match op {
+                    Op::Delete if self.one_database() => Step::Down,
+                    Op::Up if self.one_database() => Step::SetDown,
                     Op::Delete | Op::Up => Step::LockDatabase,
                     Op::Migrate => Step::Lock,
                     Op::Down => Step::SetDown,
@@ -655,22 +697,31 @@ impl Model for Lifecycle {
             Step::Write => {
                 let ok = !tenant.row;
                 tenant.row = true;
+                if ok {
+                    tenant.rows = true;
+                    tenant.deleted = false;
+                }
                 state.finish(index, ok);
             }
             Step::Start => {
-                next = if tenant.registered[process] {
+                next = if tenant.registered[process] || self.one_database() {
                     Step::Work
                 } else {
                     Step::Known
                 };
             }
             Step::Work => {
-                let ok = tenant.registered[process] && tenant.database == Database::Migrated;
+                let reached = tenant.registered[process] || self.one_database();
+                let ok = reached && tenant.database == Database::Migrated;
                 state.finish(index, ok);
             }
             Step::Down => {
                 tenant.down |= tenant.row;
-                next = Step::Drop;
+                next = if self.one_database() {
+                    Step::Remove
+                } else {
+                    Step::Drop
+                };
             }
             Step::Drop => {
                 tenant.database = tenant.database.min(self.dropped());
@@ -679,6 +730,7 @@ impl Model for Lifecycle {
             Step::Remove => {
                 let ok = tenant.row;
                 tenant.row = false;
+                tenant.rows = false;
                 tenant.down = false;
                 tenant.deleted |= ok;
                 state.finish(index, ok);
@@ -702,18 +754,28 @@ impl Model for Lifecycle {
 
     fn properties(&self) -> Vec<Property<Self>> {
         let mut properties = vec![
-            Property::<Self>::always("a tenant that is up has its tables", |_, state| {
-                let up_without_tables = |tenant: &Tenant| {
-                    tenant.row && !tenant.down && tenant.database != Database::Migrated
-                };
-                !state.tenants.iter().any(up_without_tables)
-            }),
+            Property::<Self>::always(
+                "a tenant that is up has its tables and its rows",
+                |_, state| {
+                    let up_without_tables = |tenant: &Tenant| {
+                        let whole = tenant.database == Database::Migrated && tenant.rows;
+                        tenant.row && !tenant.down && !whole
+                    };
+                    !state.tenants.iter().any(up_without_tables)
+                },
+            ),
             Property::<Self>::always("a migration runs once on a database", |_, state| {
                 !state.tenants.iter().any(|tenant| tenant.migrated_twice)
             }),
             Property::<Self>::always("a deleted tenant keeps no database", |model, state| {
                 let kept = |tenant: &Tenant| tenant.deleted && tenant.database > model.dropped();
                 !state.tenants.iter().any(kept)
+            }),
+            Property::<Self>::always("a deleted tenant keeps no rows", |_, state| {
+                !state
+                    .tenants
+                    .iter()
+                    .any(|tenant| tenant.deleted && tenant.rows)
             }),
             Property::<Self>::always("each task can finish", |_, state| {
                 let can_step = |task: &Task| state.can_step(task);
@@ -733,7 +795,7 @@ impl Model for Lifecycle {
                 |_, state| state.succeeded(Op::Run),
             ));
         }
-        if has(Op::Migrate) {
+        if has(Op::Migrate) && !self.one_database() {
             properties.push(Property::<Self>::sometimes(
                 "a migrate succeeds",
                 |_, state| state.succeeded(Op::Migrate),
@@ -813,6 +875,11 @@ macro_rules! scenario {
             fn on_a_server() {
                 check(Driver::Server, $exists, &$tasks.map(Work::from));
             }
+
+            #[test]
+            fn in_one_database() {
+                check(Driver::OneDatabase, $exists, &$tasks.map(Work::from));
+            }
         }
     };
 }
@@ -835,6 +902,16 @@ macro_rules! fault {
             #[test]
             fn on_a_server() {
                 check_fault(Driver::Server, $exists, &$tasks.map(Work::from), $fault);
+            }
+
+            #[test]
+            fn in_one_database() {
+                check_fault(
+                    Driver::OneDatabase,
+                    $exists,
+                    &$tasks.map(Work::from),
+                    $fault,
+                );
             }
         }
     };

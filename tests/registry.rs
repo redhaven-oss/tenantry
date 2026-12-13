@@ -2,16 +2,21 @@ mod common;
 
 use common::tenant_id;
 
-use common::{Note, assert_stopped, tenant_migrations, with_databases, with_provider};
+use common::{
+    Note, Project, Ticket, assert_stopped, tenant_migrations, ticket_migrations, with_databases,
+    with_provider,
+};
 use laravel::config::database::ConnectionConfig;
 use laravel::config::filesystems::LocalDisk;
+use laravel::db::{self, col, values};
 use laravel::event::Event;
+use laravel::model::create;
 use laravel::str::Uuid;
 use laravel::testing::prelude::*;
 use laravel::{event, storage};
 use laravel_tenantry::{
-    Error, Tenant, TenantCreated, TenantDeleted, TenantEntered, TenantId, TenantUpdated,
-    TenantryServiceProvider, by, central, path, run, tenant, tenants,
+    Error, Tenant, TenantCreated, TenantDeleted, TenantEntered, TenantId, TenantModel, TenantTable,
+    TenantUpdated, TenantryServiceProvider, by, central, path, run, scope, tenant, tenants,
 };
 use serde_json::json;
 
@@ -302,6 +307,129 @@ async fn a_delete_that_fails_keeps_the_tenant_for_a_second_delete(
     assert_eq!(tenants::find(tenant_id("acme")).await?, None);
     events.assert_dispatched_where::<TenantDeleted>(|event| event.tenant.id == "acme");
     local.assert_missing("tenants/acme/photos/old.png").await;
+    Ok(())
+}
+
+/// An application with one database. Its tenant tables have a tenant model or not, and a tenant
+/// column of text or an integer: `projects`, `documents`, `tickets`, and `replies`. A reply refers
+/// to its ticket, so the provider names `tickets` first, as a migration creates it first.
+fn with_tenant_tables() -> Application {
+    let documents = TenantTable::new("documents").column("team_id").key("uuid");
+    let provider = TenantryServiceProvider::new()
+        .identify(by::domain())
+        .tenant_model::<Project>()
+        .tenant_table(documents)
+        .tenant_model::<Ticket>()
+        .tenant_table("replies");
+    common::configure()
+        .with_migrations(ticket_migrations())
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .refresh_database()
+        .create()
+}
+
+/// Writes a row of each tenant table for the current tenant, with its ID as the name. An integer
+/// tenant column takes only an ID that is an integer as Rust writes it.
+async fn write_rows() -> laravel::Result<()> {
+    let name: String = laravel_tenantry::id()?;
+    if let Ok(team_id) = name.parse::<i64>()
+        && team_id.to_string() == name
+    {
+        write_numbered_rows(&name, team_id).await?;
+    }
+    common::write_ticket().await
+}
+
+/// Writes a project and a document, whose tenant columns are integers.
+async fn write_numbered_rows(name: &str, team_id: i64) -> laravel::Result<()> {
+    create!(Project {
+        user_id: 0,
+        name: name.to_owned()
+    })
+    .await?;
+    let document = values! { uuid: name, team_id: team_id, title: name };
+    db::table("documents").insert(document).await?;
+    Ok(())
+}
+
+/// The names in the rows of the current tenant: its projects, documents, tickets, and replies.
+async fn rows() -> laravel::Result<[Vec<String>; 4]> {
+    let documents = db::table("documents").filter(scope(col("team_id")));
+    let replies = db::table("replies").filter(scope(col("tenant_id")));
+    Ok([
+        Project::ours()
+            .order_by(Project::id)
+            .pluck(Project::name)
+            .await?,
+        documents.order_by("uuid").pluck("title").await?,
+        Ticket::ours()
+            .order_by(Ticket::id)
+            .pluck(Ticket::subject)
+            .await?,
+        replies.order_by("id").pluck("body").await?,
+    ])
+}
+
+/// How many rows the four tenant tables hold, of every tenant.
+async fn every_row() -> laravel::Result<[u64; 4]> {
+    central(|| async {
+        Ok([
+            db::table("projects").count().await?,
+            db::table("documents").count().await?,
+            db::table("tickets").count().await?,
+            db::table("replies").count().await?,
+        ])
+    })
+    .await
+}
+
+#[laravel::test(app = with_tenant_tables)]
+async fn a_new_tenant_with_the_id_of_a_deleted_one_reads_none_of_its_rows(
+    _app: Application,
+) -> laravel::Result<()> {
+    storage::fake("local")?;
+    storage::fake("public")?;
+    tenants::create().id(7).await?;
+    run(7, || write_numbered_rows("old", 7)).await?;
+
+    tenants::delete(7).await?;
+    tenants::create().id(7).await?;
+
+    assert_eq!(run(7, rows).await?, <[Vec<String>; 4]>::default());
+    Ok(())
+}
+
+#[laravel::test(app = with_tenant_tables)]
+async fn delete_removes_the_rows_of_the_tenant_alone(_app: Application) -> laravel::Result<()> {
+    storage::fake("local")?;
+    storage::fake("public")?;
+    for id in ["7", "07", "acme"].map(tenant_id) {
+        tenants::create().id(&id).await?;
+        run(&id, write_rows).await?;
+    }
+    let sevens = [(); 4].map(|()| vec!["7".to_owned()]);
+    assert_eq!(every_row().await?, [1, 1, 3, 3]);
+
+    // On an integer column, `07` would be the number 7, and those rows are the tenant `7`'s.
+    tenants::delete(tenant_id("07")).await?;
+    assert_eq!(every_row().await?, [1, 1, 2, 2]);
+    assert_eq!(run(7, rows).await?, sevens);
+
+    // PostgreSQL and MySQL fail a comparison of `acme` with an integer column.
+    tenants::delete(tenant_id("acme")).await?;
+    assert_eq!(every_row().await?, [1, 1, 1, 1]);
+    assert_eq!(run(7, rows).await?, sevens);
+    tenants::create().id(tenant_id("acme")).await?;
+    let replies = || db::table("replies").filter(scope(col("tenant_id"))).count();
+    let read = run(tenant_id("acme"), || async {
+        Ok::<_, laravel::Error>((Ticket::ours().count().await?, replies().await?))
+    });
+    assert_eq!(read.await?, (0, 0));
+
+    tenants::delete(7).await?;
+    assert_eq!(every_row().await?, [0, 0, 0, 0]);
     Ok(())
 }
 
