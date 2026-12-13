@@ -9,14 +9,14 @@ Tenantry finds the tenant of each request and runs the request as that tenant. A
 - **One database.** Tenant rows share tables and carry a `tenant_id`. A query on a tenant table that doesn't filter on its `tenant_id` fails before it reaches the database.
 - **A database for each tenant.** Inside a tenant, the tenant's database is the default connection. Tenantry creates, migrates, and drops the databases.
 
-It needs `laravel-rust` 0.2. Its tests run on PostgreSQL, MySQL, MariaDB, and SQLite.
+It needs `laravel-rust` 0.3. Its tests run on PostgreSQL, MySQL, MariaDB, and SQLite.
 
 ## Installation
 
 ```toml
 [dependencies]
-laravel-rust = { version = "0.2", features = ["database-postgres"] }
-laravel-tenantry = "0.3"
+laravel-rust = { version = "0.3", features = ["database-postgres"] }
+laravel-tenantry = "0.4"
 ```
 
 Your application's `laravel-rust` selects the database driver: `database-postgres`, `database-mysql`, or `database-sqlite`. Tenantry uses that driver. Without one, the framework's database crate doesn't compile, and its errors don't name the cause.
