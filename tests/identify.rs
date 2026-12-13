@@ -3,14 +3,15 @@ mod common;
 use common::tenant_id;
 
 use laravel::cookie::EncryptCookies;
+use laravel::db::{self, values};
 use laravel::http::Request;
 use laravel::http::middleware::Throttle;
 use laravel::prelude::*;
 use laravel::session::StartSession;
 use laravel::testing::prelude::*;
 use laravel_tenantry::{
-    Resolver, Tenant, TenantId, TenantryServiceProvider, by, id, require_central, require_tenant,
-    tenant, tenants, throttle,
+    Resolver, Tenant, TenantId, TenantryServiceProvider, by, central, id, require_central,
+    require_tenant, tenant, tenants, throttle,
 };
 use serde_json::json;
 
@@ -148,6 +149,21 @@ async fn a_domain_names_its_tenant(app: Application) {
         .await
         .assert_ok()
         .assert_see("Acme");
+}
+
+/// A row of 0.4 can hold an ID in upper case. Its domain gets a 500, and not the 404 of text in
+/// a request, because the fix is in the application's database.
+#[laravel::test(app = by_domain)]
+async fn a_row_with_an_id_in_upper_case_is_a_server_error(app: Application) -> laravel::Result<()> {
+    let tenant = values! { id: "GLOBEX", data: &json!({}) };
+    let domain = values! { tenant_id: "GLOBEX", domain: "globex.example.com" };
+    central(|| db::table("tenants").insert(tenant)).await?;
+    central(|| db::table("domains").insert(domain)).await?;
+
+    app.get("http://globex.example.com/whoami")
+        .await
+        .assert_status(500);
+    Ok(())
 }
 
 #[laravel::test(app = by_domain)]
