@@ -428,7 +428,11 @@ pub enum Error {
     },
     /// A tenant ID can't name a database, or has an upper case letter. The message leaves the ID
     /// out, because it can come from outside the application.
+    ///
+    /// Text that is no ID names no tenant, so a request gets a 404, as for a tenant that doesn't
+    /// exist. A row of `tenants` with such an ID fails each read with a 500.
     #[error("a tenant ID has 1 to 63 lower case letters, digits, `-`, or `_`")]
+    #[status(404)]
     InvalidId,
     /// No tenant has this ID.
     #[error("the tenant `{id}` doesn't exist")]

@@ -124,6 +124,8 @@ impl Resolver for ByApiKey {
 }
 ```
 
+Text that is no tenant ID, such as `ACME`, fails `parse` with a 404. An ID that names no tenant fails `find_or_fail` with a 404. So this resolver answers both as the resolvers of `by` do.
+
 Things to know:
 
 - The client chooses a header, a query parameter, a cookie, and the `Origin` header. Check that your user belongs to the tenant.

@@ -40,7 +40,8 @@ pub trait Resolver: Send + Sync + 'static {
     ///
     /// Return an error with the status 404, such as that of
     /// [`tenants::find_or_fail`](crate::tenants::find_or_fail), when `request` names a tenant
-    /// that doesn't exist.
+    /// that doesn't exist. The [`Error::InvalidId`] of `parse`, for text that is no tenant ID,
+    /// has the status 404 too.
     fn resolve(
         &self,
         request: &Request,

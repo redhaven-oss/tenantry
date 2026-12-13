@@ -146,7 +146,7 @@ async fn load(filter: Option<Condition>) -> laravel::Result<Vec<Tenant>> {
     for row in rows {
         if tenants.last().is_none_or(|tenant| tenant.id != *row.id) {
             tenants.push(Tenant {
-                id: TenantId::new(&row.id)?,
+                id: TenantId::new(&row.id).map_err(|error| laravel::Error::new(500, error))?,
                 data: row.data,
                 domains: Vec::new(),
                 down: row.down,
