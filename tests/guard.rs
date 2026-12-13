@@ -240,14 +240,16 @@ async fn the_error_of_an_unscoped_query_names_its_cause_and_its_fix(
         let (condition, at, message) = unscoped_at(Project::query().count().await, line!());
         assert_eq!(condition, TenantCondition::Missing);
         assert_eq!(message, format!("the query at {at} {missing}"));
-        // `find` doesn't pass on its caller, so the framework gives a line of its own.
+        // `find` doesn't pass on its caller, so the framework gives a line of its own. The reload
+        // of a model's `update_values` comes from the same line.
         let (condition, at, found) = unscoped(Project::find(gamma).await);
         assert_eq!(condition, TenantCondition::Missing);
         assert_ne!(at.file(), file!());
         assert_eq!(
             found,
             format!(
-                "the query of a framework function, such as a model's `get` or `find`, {missing}"
+                "the query of a framework function, such as a model's `get` or `find`, {missing}; \
+                 {UPDATE_VALUES}"
             )
         );
         Ok(())
@@ -441,6 +443,44 @@ async fn a_model_read_through_ours_saves_and_deletes_itself(
     .await
 }
 
+/// The fix that the error of a framework function's read names for a model's `update_values`.
+const UPDATE_VALUES: &str = "if a model's `update_values` sent it, its update ran; update the row \
+                             with `ours().filter(..).update_values(..)` in place of the model's \
+                             `update_values`";
+
+/// A model's `update_values` updates its row by its key, then reloads the model by its key alone,
+/// from a line of the framework. The guard passes the update and stops the reload, so the call
+/// fails after its update ran. The update through `ours` is the way, and it reaches no row of
+/// another tenant.
+#[laravel::test(app = common::create)]
+async fn a_models_update_values_fails_after_its_update_and_ours_updates_the_row(
+    _app: Application,
+) -> laravel::Result<()> {
+    seed().await?;
+    let alpha = project("Alpha").await?;
+    let ours = || Project::ours().filter(Project::id.eq(alpha));
+
+    run(1, || async {
+        let mut model = Project::ours().find_or_fail(alpha).await?;
+        let renamed = model.update_values(db::values! { name: "Aleph" }).await;
+        let (condition, at, message) = unscoped(renamed);
+        assert_eq!(condition, TenantCondition::Missing);
+        assert_ne!(at.file(), file!());
+        assert!(message.ends_with(UPDATE_VALUES), "{message}");
+        assert_eq!(model.name, "Alpha");
+        assert_eq!(names().await?, ["Aleph", "Beta", "Gamma"]);
+
+        assert_eq!(ours().update_values(db::values! { name: "Alef" }).await?, 1);
+        assert_eq!(ours().first_or_fail().await?.name, "Alef");
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    let lost = run(2, || ours().update_values(db::values! { name: "Lost" }));
+    assert_eq!(lost.await?, 0);
+    assert_eq!(names().await?, ["Alef", "Beta", "Gamma"]);
+    Ok(())
+}
+
 /// A row stays with its tenant. Outside `central`, an update can't set the tenant column, whatever
 /// the value. Nor can the update of an upsert.
 #[laravel::test(app = common::create)]
@@ -524,6 +564,124 @@ async fn an_update_that_sets_the_tenant_column_is_stopped_before_the_database(
         Project::ours().order_by(Project::id).pluck(Project::name)
     });
     assert_eq!(names.await?, ["Alpha", "Gamma"]);
+    Ok(())
+}
+
+/// Whether the application's database is MySQL or MariaDB, whose upsert updates the row of any
+/// unique key.
+fn any_unique_key() -> laravel::Result<bool> {
+    let driver = db::manager().connection("app")?.driver();
+    Ok(matches!(driver, db::Driver::MySql | db::Driver::MariaDb))
+}
+
+/// An upsert finds the row that it updates by a unique key, and not by the tenant column. So in
+/// tenant 1, an upsert with the key of tenant 2's row must not update that row.
+#[laravel::test(app = common::create)]
+async fn an_upsert_by_the_key_of_another_tenants_row_is_stopped(
+    _app: Application,
+) -> laravel::Result<()> {
+    let taylor = seed().await?.id;
+    let gamma = project("Gamma").await?;
+    let statements = statements();
+
+    let upserted = run(1, || {
+        let row = row!(Project {
+            id: gamma,
+            tenant_id: 1,
+            user_id: taylor,
+            name: "Written by tenant 1"
+        });
+        Project::upsert([row], [Project::id], [Project::name])
+    })
+    .await;
+
+    let reached = statements.lock().unwrap().clone();
+    let names = names().await?;
+    assert!(
+        upserted.is_err(),
+        "the upsert returned {upserted:?}, and the projects are {names:?}"
+    );
+    let (condition, _, message) = unscoped(upserted);
+    let (expected, fix) = if any_unique_key()? {
+        (
+            TenantCondition::AnyUniqueKey,
+            "with any unique key in place of a `tenant_id` condition: an upsert on MySQL or \
+             MariaDB updates the row with the same value of any unique key, whatever its \
+             `unique_by` names, and a replace deletes it, so it can reach the row of another \
+             tenant; update the tenant's rows through `ours()`, and insert the new ones",
+        )
+    } else {
+        (
+            TenantCondition::UniqueKey,
+            "with a unique key in place of a `tenant_id` condition, so the update of the upsert \
+             can reach the row of another tenant; put `tenant_id` in its `unique_by`, with a \
+             unique index on those columns, or update the tenant's rows through `ours()`, and \
+             insert the new ones",
+        )
+    };
+    assert_eq!(condition, expected);
+    let fix = format!("uses the tenant table `projects` {fix}");
+    assert!(message.ends_with(&fix), "{message}");
+    assert_eq!(reached, Vec::<String>::new());
+    assert_eq!(names, ["Alpha", "Beta", "Gamma"]);
+    Ok(())
+}
+
+/// On PostgreSQL and SQLite, an upsert whose `unique_by` holds the tenant column updates only the
+/// rows of the tenant. A row with the name of another tenant's project is a new project of the
+/// tenant. MySQL and MariaDB update the row of any unique key, so there the guard stops it.
+#[laravel::test(app = common::create)]
+async fn an_upsert_by_a_unique_key_with_the_tenant_column_writes_only_the_tenants_rows(
+    _app: Application,
+) -> laravel::Result<()> {
+    let taylor = seed().await?.id;
+    let abigail = User::query().filter(User::name.eq("Abigail")).first();
+    let abigail = abigail.await?.unwrap().id;
+    let any_unique_key = any_unique_key()?;
+    if !any_unique_key {
+        let index =
+            "create unique index projects_tenant_id_name_unique on projects (tenant_id, name)";
+        db::connection("app")?.query(index).statement().await?;
+    }
+
+    let upserted = run(1, || {
+        let row = |name| {
+            row!(Project {
+                tenant_id: 1,
+                user_id: abigail,
+                name
+            })
+        };
+        let unique_by = (Project::tenant_id, Project::name);
+        Project::upsert([row("Alpha"), row("Gamma")], unique_by, [Project::user_id])
+    })
+    .await;
+
+    let projects = central(|| Project::query().order_by(Project::id).get()).await?;
+    let projects: Vec<_> = projects
+        .iter()
+        .map(|project| (project.tenant_id, project.user_id, project.name.as_str()))
+        .collect();
+    if any_unique_key {
+        assert_eq!(unscoped(upserted).0, TenantCondition::AnyUniqueKey);
+        let seeded = [
+            (1, taylor, "Alpha"),
+            (1, taylor, "Beta"),
+            (2, taylor, "Gamma"),
+        ];
+        assert_eq!(projects, seeded);
+    } else {
+        assert_eq!(upserted?, 2);
+        assert_eq!(
+            projects,
+            [
+                (1, abigail, "Alpha"),
+                (1, taylor, "Beta"),
+                (2, taylor, "Gamma"),
+                (1, abigail, "Gamma")
+            ]
+        );
+    }
     Ok(())
 }
 
@@ -826,11 +984,12 @@ async fn a_statement_that_the_guard_passes_touches_only_the_rows_of_its_tenant(
         })])
     })
     .await?;
+    let gamma = project("Gamma").await?;
     let app = db::manager().connection("app")?;
 
     let (mut passed, mut stopped, mut foreign) = (0, 0, 0);
     let mut broken = Vec::new();
-    for (statement, probe) in grammar(taylor) {
+    for (statement, probe) in grammar(taylor, gamma, app.driver()) {
         let count = central(|| app.query(AssertSqlSafe(probe)).scalar::<i64>()).await?;
         let others = count.unwrap_or_default();
         let sent = run(1, || async {
@@ -875,8 +1034,9 @@ async fn a_statement_that_the_guard_passes_touches_only_the_rows_of_its_tenant(
 }
 
 /// Statements on `projects`, each with a query that counts the rows of tenants other than 1 that
-/// it touches.
-fn grammar(user: i64) -> Vec<(String, String)> {
+/// it touches. The upserts and replaces come first, with the `id` of tenant 2's `gamma`, before a
+/// delete gives the projects new IDs.
+fn grammar(user: i64, gamma: i64, driver: db::Driver) -> Vec<(String, String)> {
     let conditions = |on: &str| {
         let atoms = [
             format!("{on}tenant_id = '1'"),
@@ -903,6 +1063,37 @@ fn grammar(user: i64) -> Vec<(String, String)> {
     };
 
     let mut statements = Vec::new();
+    let row = format!(
+        "INTO projects (id, tenant_id, user_id, name) VALUES ({gamma}, 1, {user}, 'Upserted')"
+    );
+    let probe = |condition: &str| {
+        format!(
+            "SELECT COUNT(*) FROM projects WHERE id = {gamma} AND ({condition}) AND tenant_id <> 1"
+        )
+    };
+    let mut by_any_key = Vec::new();
+    if let db::Driver::MySql | db::Driver::MariaDb = driver {
+        by_any_key.push(format!(
+            "INSERT {row} ON DUPLICATE KEY UPDATE name = VALUES(name)"
+        ));
+        by_any_key.push(format!("REPLACE {row}"));
+    } else {
+        let upsert = format!("INSERT {row} ON CONFLICT (id) DO UPDATE SET name = excluded.name");
+        statements.push((upsert.clone(), probe("1 = 1")));
+        for condition in conditions("projects.") {
+            statements.push((format!("{upsert} WHERE {condition}"), probe(&condition)));
+        }
+    }
+    if driver == db::Driver::Sqlite {
+        let alpha = "tenant_id = '1' AND name = 'Alpha'";
+        by_any_key.extend([
+            format!("REPLACE {row}"),
+            format!("INSERT OR REPLACE {row}"),
+            format!("UPDATE OR REPLACE projects SET id = {gamma} WHERE {alpha}"),
+        ]);
+    }
+    let by_any_key = by_any_key.into_iter().map(|sql| (sql, probe("1 = 1")));
+    statements.extend(by_any_key);
     for condition in conditions("") {
         let probe = format!("SELECT COUNT(*) FROM projects WHERE ({condition}) AND tenant_id <> 1");
         for statement in [

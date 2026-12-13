@@ -16,7 +16,7 @@ It needs `laravel-rust` 0.3. Its tests run on PostgreSQL, MySQL, MariaDB, and SQ
 ```toml
 [dependencies]
 laravel-rust = { version = "0.3", features = ["database-postgres"] }
-laravel-tenantry = "0.5"
+laravel-tenantry = "0.6"
 ```
 
 Your application's `laravel-rust` selects the database driver: `database-postgres`, `database-mysql`, or `database-sqlite`. Tenantry uses that driver. Without one, the framework's database crate doesn't compile, and its errors don't name the cause.
@@ -123,6 +123,8 @@ impl Resolver for ByApiKey {
     }
 }
 ```
+
+Text that is no tenant ID, such as `ACME`, fails `parse` with a 404. An ID that names no tenant fails `find_or_fail` with a 404. So this resolver answers both as the resolvers of `by` do.
 
 Things to know:
 
@@ -403,14 +405,19 @@ The guard reads the ID in the SQL. A condition of another tenant, such as `tenan
 
 An update can't set `tenant_id`, whatever the value, and neither can the update of an upsert. Such an update can move rows to another tenant, so it fails with `Error::MovesRows`. A model's save writes only the columns that changed. So `update!(project { name: .. })` passes, and so does a form that carries the tenant's own `tenant_id`. To move a row to another tenant, update it in `central`.
 
+An upsert finds the row that it updates by a unique key, not by `tenant_id`, and that row can be another tenant's. So on PostgreSQL and SQLite, the guard passes an upsert only when its `unique_by` holds `tenant_id`, such as `(Project::tenant_id, Project::slug)` for a `slug` field that is unique in each tenant. That needs a unique index on those columns. On SQLite, the index can't hold the `id` of `table.id()`. A row with another tenant's `slug` is then a new row of the tenant. In SQL of your own, the `where` of `do update` can hold the tenant condition instead, as in `where projects.tenant_id = '7'`.
+
+MySQL and MariaDB update the row of any unique key, whatever `unique_by` names, so there the guard stops each upsert on a tenant table. A replace deletes the row of any unique key, so the guard stops each one on a tenant table: `replace into`, and SQLite's `insert or replace` and `update or replace`. A stopped upsert or replace fails with `Error::Unscoped`, whose `condition` is `TenantCondition::UniqueKey` or `TenantCondition::AnyUniqueKey`. In its place, update the tenant's rows through `ours`, and insert the new ones.
+
 The guard also passes an update or delete of one row by its `id`, because that is how a model saves and deletes itself. Such an update still can't set `tenant_id`. The guard doesn't check statements in `central`.
 
 MySQL returns no inserted row, so there the framework reads a new model back by its `id`. The guard passes that read: a read of one row by its `id`, from the place in your code that inserted into the table.
 
-Some framework features read a tenant table by `id` alone, so the guard stops them: `Project::find`, `find_or_fail`, `fresh`, `refresh`, route model binding of a tenant model, and a tenant model stored in a job. Each has a way through `ours`:
+Some framework features read a tenant table by `id` alone, so the guard stops them: `Project::find`, `find_or_fail`, `fresh`, `refresh`, a model's `update_values`, route model binding of a tenant model, and a tenant model stored in a job. Each has a way through `ours`:
 
 - In place of `Project::find(id)`, call `Project::ours().find(id)`. `find_or_fail` is the same.
 - In place of `fresh` and `refresh`, read the model again: `Project::ours().find(project.id)`.
+- In place of `project.update_values(values)`, update the row through `ours`: `Project::ours().filter(Project::id.eq(project.id)).update_values(values)`. It returns the number of rows that it changed, and doesn't reload the model. A model's `update_values` updates its row by its `id`, then reloads the model as `refresh` does. Its update sends the SQL of a model's save, so the guard can't stop it. The guard stops the reload, after the update ran: the call fails with `Error::Unscoped`, the row has the new values, and the model keeps the old ones. Don't call it again for a value that SQL computes, such as `col("views") + 1`, because the value would change twice.
 - A handler takes `laravel_tenantry::Ours<Project>` in place of `Project`.
 - A job carries the model's ID, and reads the model in `handle`. See "Queued jobs".
 
@@ -512,6 +519,8 @@ TenantryServiceProvider::new()
 Without the connection, each query of the model inside `run` goes to the tenant's database, which has no `tickets` table. It fails with the database's error, such as `relation "tickets" does not exist (Connection: tenant_acme, ...)`. A query of a table without a tenant model names the connection too, as in `db::connection("postgres")?.table("replies")`. In `central`, the default connection is the application's own, so a query there needs no name.
 
 The tables are in the application's database, so their migrations go in the application's migrations, not in the tenant migrations.
+
+The guard knows a tenant table by its name alone, on each connection. So give each table of the tenant migrations a name that no tenant table has. A table of a tenant's database with a tenant table's name is checked as the tenant table: a query of it without `tenant_id` fails with `Error::Unscoped`. With the name of the table of a tenant model that the provider doesn't name, each statement on it fails with `Error::UnnamedTenantModel`. The guard can't go by the connection instead. On MySQL and MariaDB, a tenant's connection reaches the application's database by its name, as in `portal.replies`. And a `tenant_connection` can give a tenant the application's own database.
 
 `delete` drops the tenant's database, and deletes the tenant's rows of the tenant tables in the application's database. Work as a deleted tenant, such as a job that was queued before the `delete`, still reaches the application's database. So a tenant model there can write a row after the `delete`. A foreign key from the tenant column to `tenants.id` refuses such a row:
 
@@ -752,9 +761,10 @@ One test waits up to 130 seconds for an unused connection to close. It runs only
 
 ## Limits
 
-- The guard reads the SQL, not the bound values. It checks the ID that `scope` writes into the SQL. A condition with a bound value, such as `Project::tenant_id.eq(id)`, passes whatever tenant it names. So does the `tenant_id` of an insert, which the framework binds. An update can't set `tenant_id` at all, so its bound value moves no row.
+- The guard reads the SQL, not the bound values. It checks the ID that `scope` writes into the SQL. A condition with a bound value, such as `Project::tenant_id.eq(id)`, passes whatever tenant it names. So does the `tenant_id` of an insert, which the framework binds. An update can't set `tenant_id` at all, so its bound value moves no row. An upsert whose `unique_by` holds `tenant_id` updates the rows of the tenant that its rows name, so give each row the current tenant's ID.
 - `scope` writes the tenant's ID into the SQL, so each tenant's query is a statement of its own. A connection keeps 100 prepared statements by default, so with many tenants it prepares a query again more often. On PostgreSQL, MySQL, and MariaDB, that is one more round trip. `statement_cache_capacity` in the connection's URL raises the number, as in `?statement_cache_capacity=500`. A query log shows each tenant's query apart, too.
-- An update or delete by `id` alone passes the guard. Read the model through `scope` first. Such an update still can't set `tenant_id`.
+- An update or delete by `id` alone passes the guard. Read the model through `scope` first. Such an update still can't set `tenant_id`. An upsert by `id` alone fails.
+- On MySQL and MariaDB, the guard stops each upsert on a tenant table, even when each unique key of the table holds `tenant_id`. The guard reads the SQL, not the table's keys.
 - On MySQL, the guard knows the read of a new model only by its place in your code: the line and column of the insert.
 - The guard doesn't see queries that you send through a database driver directly, such as `tokio-postgres`.
 - An application without `TenantryServiceProvider` has no guard. There, a query of a tenant model without `ours` reads each tenant's rows.

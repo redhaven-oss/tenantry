@@ -122,6 +122,13 @@ async fn migrate_refuses_a_tenant_that_does_not_exist(app: Application) -> larav
         .assert_failed()
         .assert_error_output_contains("the tenant `007` doesn't exist")
         .assert_output_missing("acme");
+    // Text that is no ID has the status 404, which a command doesn't show.
+    app.command("tenants:migrate acme ACME")
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("a tenant ID has 1 to 63 lower case letters")
+        .assert_error_output_missing("404")
+        .assert_output_missing("acme");
 
     assert!(run(tenant_id("acme"), notes).await.is_err());
     Ok(())
