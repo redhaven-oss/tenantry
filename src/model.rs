@@ -101,11 +101,15 @@ pub trait TenantModel: Model + TenantHooks {
     /// }
     /// ```
     ///
+    /// An ID that isn't a [`Value`](Self::Value) matches no row. For an integer column, that is
+    /// an ID other than an integer as Rust writes it, such as `07` or `7e0`. On PostgreSQL, the
+    /// query fails for an ID that isn't an integer, such as `7e0`.
+    ///
     /// In [`central`](crate::central) work, the condition matches every row. Outside both, it
     /// matches no row.
     fn scope() -> TenantScope<Self> {
         TenantScope {
-            condition: tenant::scope(Self::COLUMN),
+            condition: tenant::scope_of::<Self::Value>(Self::COLUMN),
             model: PhantomData,
         }
     }
@@ -117,9 +121,10 @@ pub trait TenantModel: Model + TenantHooks {
     ///
     /// Returns [`Error::NoTenant`](crate::Error::NoTenant) outside [`run`](crate::run), and
     /// [`Error::MismatchedId`](crate::Error::MismatchedId) when the tenant's ID isn't a
-    /// [`Value`](Self::Value).
+    /// [`Value`](Self::Value). For an integer column, `07` and `7e0` aren't, because the row would
+    /// belong to the tenant `7`.
     fn set_tenant(draft: &mut Draft<Self>) -> laravel::Result<()> {
-        draft.set(Self::COLUMN, tenant::id()?);
+        draft.set(Self::COLUMN, tenant::value()?);
         Ok(())
     }
 }

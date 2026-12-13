@@ -109,7 +109,8 @@ impl From<String> for TenantTable {
 pub enum Violation {
     /// It reads or writes rows of a tenant table without the tenant condition.
     Query,
-    /// It compares the tenant column with a literal that isn't the ID of the current tenant.
+    /// It compares the tenant column with a literal that isn't the ID of the current tenant as
+    /// text, such as the ID of another tenant, or a number.
     OtherTenant,
     /// It inserts into a tenant table without the tenant column.
     Insert,
@@ -149,9 +150,10 @@ impl Guard {
     /// Checks `sql`, which the code at `location` sends to a database of `driver`, as the tenant
     /// with the ID `tenant`. `None` is no tenant.
     ///
-    /// A condition that compares the tenant column with a literal, such as `tenant_id = 7` or
-    /// `tenant_id = 'acme'`, must name `tenant`. A condition with a bound value passes, because
-    /// the SQL doesn't hold the value.
+    /// A condition that compares the tenant column with a literal must name `tenant` as text, such
+    /// as `tenant_id = '7'`. A number, such as `tenant_id = 7`, is stopped: MySQL and MariaDB
+    /// compare it with a text column as a number, so it matches `07` and `7-b` too. A condition
+    /// with a bound value passes, because the SQL doesn't hold the value.
     ///
     /// # Errors
     ///
@@ -418,7 +420,7 @@ fn compared<'e>(
 
 enum Compared<'e> {
     Bound,
-    Id { sign: &'static str, text: &'e str },
+    Id(&'e str),
     Other,
 }
 
@@ -427,9 +429,7 @@ impl<'e> Compared<'e> {
         match value {
             Expr::Value(literal) => Some(match &literal.value {
                 Value::Placeholder(_) => Self::Bound,
-                Value::Number(text, _) | Value::SingleQuotedString(text) => {
-                    Self::Id { sign: "", text }
-                }
+                Value::SingleQuotedString(text) => Self::Id(text),
                 _ => Self::Other,
             }),
             Expr::UnaryOp {
@@ -437,9 +437,9 @@ impl<'e> Compared<'e> {
                 expr,
             } => match &**expr {
                 Expr::Value(ValueWithSpan {
-                    value: Value::Number(text, _),
+                    value: Value::Number(..),
                     ..
-                }) => Some(Self::Id { sign: "-", text }),
+                }) => Some(Self::Other),
                 _ => None,
             },
             _ => None,
@@ -449,9 +449,7 @@ impl<'e> Compared<'e> {
     fn names_another_tenant(&self, tenant: Option<&str>) -> bool {
         match self {
             Self::Bound => false,
-            Self::Id { sign, text } => {
-                tenant.and_then(|tenant| tenant.strip_prefix(sign)) != Some(text)
-            }
+            Self::Id(text) => tenant != Some(text),
             Self::Other => true,
         }
     }
@@ -753,15 +751,14 @@ mod tests {
     #[test]
     fn a_literal_of_the_current_tenant_or_a_bound_value_passes() {
         for (tenant, condition) in [
-            (Some("1"), "tenant_id = 1"),
-            (Some("1"), "1 = tenant_id"),
             (Some("1"), "tenant_id = '1'"),
+            (Some("1"), "'1' = tenant_id"),
             (Some("acme"), "tenant_id = 'acme'"),
-            (Some("-5"), "tenant_id = -5"),
             (Some("-5"), "tenant_id = '-5'"),
+            (Some("07"), "tenant_id = '07'"),
             (Some("1"), "tenant_id = ?"),
             (None, "tenant_id = ?"),
-            (Some("1"), "tenant_id = 1 and tenant_id = ?"),
+            (Some("1"), "tenant_id = '1' and tenant_id = ?"),
         ] {
             let sql = format!("select * from projects where {condition}");
             assert_eq!(violation(Driver::Sqlite, tenant, &sql), None, "{sql}");
@@ -773,19 +770,37 @@ mod tests {
     #[test]
     fn a_literal_that_isnt_the_current_tenant_is_stopped() {
         for (driver, tenant, condition) in [
-            (Driver::Sqlite, Some("2"), "tenant_id = 1"),
-            (Driver::Sqlite, None, "tenant_id = 1"),
+            (Driver::Sqlite, Some("1"), "tenant_id = 1"),
+            (Driver::Sqlite, Some("1"), "1 = tenant_id"),
+            (Driver::MySql, Some("7"), "tenant_id = 7"),
+            (Driver::Sqlite, Some("-5"), "tenant_id = -5"),
+            (Driver::Sqlite, Some("2"), "tenant_id = '1'"),
+            (Driver::Sqlite, None, "tenant_id = '1'"),
             (Driver::Sqlite, Some("acme"), "tenant_id = 'globex'"),
             (Driver::Sqlite, Some("acme"), "tenant_id = 1"),
             (Driver::Sqlite, Some("1"), "tenant_id = 'acme'"),
-            (Driver::Sqlite, Some("007"), "tenant_id = 7"),
-            (Driver::Sqlite, Some("5"), "tenant_id = -5"),
-            (Driver::Sqlite, Some("-5"), "tenant_id = 5"),
+            (Driver::Sqlite, Some("007"), "tenant_id = '7'"),
+            (Driver::Sqlite, Some("7"), "tenant_id = '07'"),
+            (Driver::Sqlite, Some("5"), "tenant_id = '-5'"),
+            (Driver::Sqlite, Some("-5"), "tenant_id = '5'"),
             (Driver::Sqlite, Some("1"), "tenant_id = NULL"),
             (Driver::Postgres, Some("1"), "tenant_id = E'1'"),
             (Driver::MySql, Some("1"), r#"tenant_id = "1""#),
-            (Driver::Sqlite, Some("1"), "tenant_id = ? and tenant_id = 2"),
-            (Driver::Sqlite, Some("1"), "2 = tenant_id and tenant_id = 1"),
+            (
+                Driver::Sqlite,
+                Some("1"),
+                "tenant_id = ? and tenant_id = '2'",
+            ),
+            (
+                Driver::Sqlite,
+                Some("1"),
+                "'2' = tenant_id and tenant_id = '1'",
+            ),
+            (
+                Driver::Sqlite,
+                Some("1"),
+                "tenant_id = 1 and tenant_id = '1'",
+            ),
         ] {
             let sql = format!("select * from projects where {condition}");
             let stopped = violation(driver, tenant, &sql);
@@ -846,6 +861,8 @@ mod tests {
             Number,
             Negative,
             Text,
+            NumberText,
+            NegativeText,
             Null,
             Placeholder,
         }
@@ -944,10 +961,10 @@ mod tests {
 
             fn names_another_tenant(&self, value: Value) -> bool {
                 let named = match value {
-                    Value::Number => "1",
-                    Value::Negative => "-1",
                     Value::Text => "acme",
-                    Value::Null => return true,
+                    Value::NumberText => "1",
+                    Value::NegativeText => "-1",
+                    Value::Number | Value::Negative | Value::Null => return true,
                     Value::Placeholder => return false,
                 };
                 self.current != Some(named)
@@ -970,6 +987,8 @@ mod tests {
                     (Value::Number, _) => "1",
                     (Value::Negative, _) => "-1",
                     (Value::Text, _) => "'acme'",
+                    (Value::NumberText, _) => "'1'",
+                    (Value::NegativeText, _) => "'-1'",
                     (Value::Null, _) => "NULL",
                     (Value::Placeholder, Driver::Postgres) => "$1",
                     (Value::Placeholder, _) => "?",
@@ -1071,6 +1090,8 @@ mod tests {
                 Just(Value::Number),
                 Just(Value::Negative),
                 Just(Value::Text),
+                Just(Value::NumberText),
+                Just(Value::NegativeText),
                 Just(Value::Null),
                 Just(Value::Placeholder)
             ]

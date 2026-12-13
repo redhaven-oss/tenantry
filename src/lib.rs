@@ -545,13 +545,14 @@ pub enum Error {
         location: &'static Location<'static>,
     },
     /// A read, update, or delete of a tenant table compared its tenant column with the ID of
-    /// another tenant. A query built in one tenant and run in another does, because [`scope`]
-    /// writes the ID of the tenant that it is called in.
+    /// another tenant, or with a number. A query built in one tenant and run in another does,
+    /// because [`scope`] writes the ID of the tenant that it is called in. [`scope`] writes the ID
+    /// as text, such as `tenant_id = '7'`.
     #[error(
-        "the query at {location} compares `{column}` of the tenant table `{table}` with the ID of another tenant; \
-         `scope` writes the tenant that it is called in, so a query built in one tenant and run in another names \
-         the first; build the query in the closure of `laravel_tenantry::run`, or run it in \
-         `laravel_tenantry::central`"
+        "the query at {location} compares `{column}` of the tenant table `{table}` with the ID of another tenant, \
+         or with a number; `scope` writes the tenant that it is called in, as text, so a query built in one tenant \
+         and run in another names the first; build the query in the closure of `laravel_tenantry::run`, or run it \
+         in `laravel_tenantry::central`"
     )]
     OtherTenant {
         /// The tenant table.

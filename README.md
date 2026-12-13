@@ -278,6 +278,15 @@ TenantryServiceProvider::new().tenant_model::<Project>();
 
 A model can name its own tenant column with `#[laravel_tenantry::tenant_model(column = team_id)]`. Its key column is the field that the model marks with `#[key]`.
 
+A tenant column is text or an integer:
+
+| Column | Field | IDs |
+| --- | --- | --- |
+| Text, such as `table.string("tenant_id")`. A foreign key to `tenants.id` needs one. | `String` | Each ID. |
+| An integer, such as `table.big_integer("tenant_id")`. | `i64`, or another integer type | An integer as Rust writes it, in the range of the type: `7` or `-5`, not `07`, `-0`, or `7e0`. |
+
+On an integer column, a tenant model reads no row for any other ID, and its create fails with `Error::MismatchedId`, because `07` would be the row of the tenant `7`. On PostgreSQL, an ID that isn't an integer, such as `acme` or `7e0`, fails the query instead.
+
 A table without a tenant model takes `tenant_table`, with the same names:
 
 ```rust
@@ -301,7 +310,7 @@ let projects = Project::ours().order_by(Project::id).get().await?;
 let project = Project::ours().find_or_fail(id).await?;
 ```
 
-`Project::scope()` is the condition alone, for another query. `laravel_tenantry::scope(Project::tenant_id)` is the same condition, for a model that isn't a tenant model.
+`Project::scope()` is the condition alone, for another query. `laravel_tenantry::scope(Project::tenant_id)` is the same condition, for a model that isn't a tenant model. It doesn't know the column's type, so on an integer column `07` reads the rows of the tenant `7`. Give such a column only the IDs in the table above.
 
 In `central`, the condition matches every row. Outside both `run` and `central`, it matches no row.
 
@@ -321,7 +330,7 @@ run(2, || query.get()).await?;
 
 A query built before `run` has no `tenant_id` condition, so the guard stops it with `Error::Unscoped`. The error names that cause, and says to build the query in the closure of `run`.
 
-`scope` writes the tenant's ID into the SQL, as `tenant_id = 7` or `tenant_id = 'acme'`. So a query built in one tenant names that tenant. In another tenant, the guard stops it with `Error::OtherTenant`, which says to build the query in the closure of `run`.
+`scope` writes the tenant's ID into the SQL as text, as `tenant_id = '7'` or `tenant_id = 'acme'`. Each database compares the text with a text column as text, and with an integer column as the integer. So a query built in one tenant names that tenant. In another tenant, the guard stops it with `Error::OtherTenant`, which says to build the query in the closure of `run`.
 
 ### Relationships
 
@@ -375,7 +384,7 @@ impl Hooks for Project {
 
 `scope` is easy to forget, so Tenantry checks each statement before it reaches the database. A statement on a tenant table must compare `tenant_id` with the current tenant's ID, and an insert must set it. A statement that doesn't fails with a `laravel_tenantry::Error` that names the table and the line of your code.
 
-The guard reads the ID in the SQL. A condition of another tenant, such as `tenant_id = 2` in tenant 1, fails with `Error::OtherTenant`. The SQL doesn't hold a bound value, so the guard passes a condition with one, such as `Project::tenant_id.eq(id)`. Write the condition with `scope`, which the guard can check.
+The guard reads the ID in the SQL. A condition of another tenant, such as `tenant_id = '2'` in tenant 1, fails with `Error::OtherTenant`. So does a number, such as `tenant_id = 1`: MySQL and MariaDB compare a number with a text column as a number, so `1` matches `01` and `1-b` too. The SQL doesn't hold a bound value, so the guard passes a condition with one, such as `Project::tenant_id.eq(id)`. Write the condition with `scope`, which the guard can check.
 
 The guard also passes an update or delete of one row by its `id`, because that is how a model saves and deletes itself. It doesn't check statements in `central`.
 

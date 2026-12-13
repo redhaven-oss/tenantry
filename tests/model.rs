@@ -234,6 +234,80 @@ async fn a_tenant_model_names_its_column_and_its_key(_app: Application) -> larav
     .await
 }
 
+/// A tenant model whose tenant column is text. `name` stands in for a `tenant_id` of a `string`
+/// column, such as a foreign key to `tenants.id`.
+#[laravel_tenantry::tenant_model(column = name)]
+#[model(table = "projects")]
+struct Ticket {
+    id: i64,
+    tenant_id: i64,
+    user_id: i64,
+    name: String,
+}
+
+fn with_tickets() -> Application {
+    common::configure()
+        .with_providers(|providers| {
+            providers.add(TenantryServiceProvider::new().tenant_model::<Ticket>());
+        })
+        .refresh_database()
+        .create()
+}
+
+#[laravel::test(app = with_tickets)]
+async fn a_number_id_on_a_text_column_reads_only_its_rows(
+    _app: Application,
+) -> laravel::Result<()> {
+    let ids = ["7", "07", "7-b", "7e0"];
+    for id in ids {
+        let ticket = || {
+            create!(Ticket {
+                tenant_id: 0,
+                user_id: 0
+            })
+        };
+        run(common::tenant_id(id), ticket).await?;
+    }
+
+    for id in ids {
+        let names = run(common::tenant_id(id), || Ticket::ours().pluck(Ticket::name)).await?;
+        assert_eq!(names, [id]);
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_number_id_on_an_integer_column_reads_only_its_rows(
+    _app: Application,
+) -> laravel::Result<()> {
+    let above_a_double = 1_i64 << 53;
+    let neighbours = [
+        [i64::MIN, i64::MIN + 1],
+        [0, 7],
+        [above_a_double, above_a_double + 1],
+        [i64::MAX - 1, i64::MAX],
+    ];
+    let project = |name: String| move || create!(Project { user_id: 0, name });
+    for id in neighbours.iter().flatten().copied() {
+        run(id, project(id.to_string())).await?;
+    }
+
+    for id in neighbours.iter().flatten().copied() {
+        let names = run(id, || Project::ours().pluck(Project::name)).await?;
+        assert_eq!(names, [id.to_string()]);
+    }
+    for id in ["07", "-0"].map(common::tenant_id) {
+        assert_eq!(run(&id, || Project::ours().count()).await?, 0);
+    }
+    for id in ["07", "-0", "7e0"].map(common::tenant_id) {
+        assert_stopped!(
+            Error::MismatchedId { .. },
+            [run(&id, project(id.to_string()))]
+        );
+    }
+    Ok(())
+}
+
 #[laravel_tenantry::tenant_model]
 #[model(table = "projects")]
 struct Board {

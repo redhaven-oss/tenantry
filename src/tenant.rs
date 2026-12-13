@@ -1,5 +1,6 @@
 //! The tenant that the current work runs as.
 
+use std::any::TypeId;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -166,9 +167,29 @@ impl TenantId {
         &self.0
     }
 
-    fn as_number(&self) -> Option<i64> {
-        let number: i64 = self.0.parse().ok()?;
-        (number.to_string() == *self.0).then_some(number)
+    fn value<V: FromStr + 'static>(&self) -> Option<V> {
+        let value = self.0.parse().ok()?;
+        let integers = [
+            TypeId::of::<i8>(),
+            TypeId::of::<i16>(),
+            TypeId::of::<i32>(),
+            TypeId::of::<i64>(),
+            TypeId::of::<i128>(),
+            TypeId::of::<isize>(),
+            TypeId::of::<u8>(),
+            TypeId::of::<u16>(),
+            TypeId::of::<u32>(),
+            TypeId::of::<u64>(),
+            TypeId::of::<u128>(),
+            TypeId::of::<usize>(),
+        ];
+        let integer = integers.contains(&TypeId::of::<V>());
+        let written_as_an_integer = self
+            .0
+            .parse::<i128>()
+            .is_ok_and(|number| number.to_string() == *self.0);
+
+        (!integer || written_as_an_integer).then_some(value)
     }
 
     #[expect(
@@ -178,11 +199,7 @@ impl TenantId {
     fn literal(&self) -> db::Raw {
         use laravel::db::AssertSqlSafe;
 
-        let sql = match self.as_number() {
-            Some(number) => number.to_string(),
-            None => format!("'{}'", self.0),
-        };
-        db::raw!(AssertSqlSafe(sql))
+        db::raw!(AssertSqlSafe(format!("'{}'", self.0)))
     }
 }
 
@@ -505,6 +522,12 @@ pub fn id<T: FromStr>() -> laravel::Result<T> {
         .map_err(|_| Error::MismatchedId { id }.into())
 }
 
+pub(crate) fn value<V: FromStr + 'static>() -> laravel::Result<V> {
+    let id = current()?;
+
+    id.value().ok_or_else(|| Error::MismatchedId { id }.into())
+}
+
 pub(crate) fn current() -> Result<TenantId, Error> {
     match Scope::current() {
         Some(Scope::Tenant(id, _)) => Ok(id),
@@ -529,9 +552,14 @@ pub(crate) fn current() -> Result<TenantId, Error> {
 /// # }
 /// ```
 ///
-/// The condition writes the tenant's ID into the SQL, such as `tenant_id = 7` or
-/// `tenant_id = 'acme'`, and not as a bound value. So the guard reads it, and stops the query in
-/// another tenant with [`Error::OtherTenant`].
+/// The condition writes the tenant's ID into the SQL as text, such as `tenant_id = '7'`, and not
+/// as a bound value. So the guard reads it, and stops the query in another tenant with
+/// [`Error::OtherTenant`]. Each database compares the text with a text column as text, and turns
+/// it into a number for an integer column.
+///
+/// On an integer column, an ID such as `07` becomes the number 7, so it matches the rows of the
+/// tenant `7`. [`TenantModel::scope`](crate::TenantModel::scope) knows the column's type, and
+/// matches no row for such an ID.
 ///
 /// In [`central`] work, the condition matches every row. Outside both, it matches no row.
 pub fn scope(column: impl IntoExpr) -> Condition {
@@ -539,5 +567,12 @@ pub fn scope(column: impl IntoExpr) -> Condition {
         Some(Scope::Tenant(id, _)) => column.into_expr().eq(id.literal()),
         Some(Scope::Central) => db::all(None::<Condition>),
         None => db::any(None::<Condition>),
+    }
+}
+
+pub(crate) fn scope_of<V: FromStr + 'static>(column: impl IntoExpr) -> Condition {
+    match current() {
+        Ok(id) if id.value::<V>().is_none() => scope(column) & db::any(None::<Condition>),
+        _ => scope(column),
     }
 }
