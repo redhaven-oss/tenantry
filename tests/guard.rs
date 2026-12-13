@@ -2,7 +2,9 @@ mod common;
 
 use std::panic::Location;
 
-use common::{Project, User, assert_stopped, names, panic_of, project, seed, statements};
+use common::{
+    Deployment, Project, User, assert_stopped, names, panic_of, project, seed, statements,
+};
 use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, col};
 use laravel::model::{Fill, create, model, row, update};
@@ -275,6 +277,65 @@ async fn a_statement_outside_a_tenant_is_stopped(_app: Application) -> laravel::
         ]
     );
     Ok(())
+}
+
+laravel::db::migrations!(fn migrations_that_rebuild = "tests/migrations/rebuild");
+
+#[laravel::test]
+async fn a_migration_that_rebuilds_a_tenant_table_runs_outside_central() -> laravel::Result<()> {
+    let deployment = Deployment::new("rebuild");
+    let app = deployment
+        .configure()
+        .with_migrations(migrations_that_rebuild())
+        .with_providers(|providers| {
+            providers.add(TenantryServiceProvider::new().tenant_model::<Project>());
+        })
+        .create();
+    let test = async |_| {
+        let connection = db::default_connection()?;
+        let schema = || connection.schema();
+        let kept = async || {
+            let projects = central(|| Project::query().order_by(Project::id).get()).await?;
+            let projects = projects
+                .into_iter()
+                .map(|project| (project.tenant_id, project.name));
+            let indexed = schema().has_index("projects", ["tenant_id"]).await?;
+            let keys = schema().foreign_keys("projects").await?;
+            let keys = keys.into_iter().map(|key| (key.columns, key.foreign_table));
+            Ok::<_, laravel::Error>((projects.collect::<Vec<_>>(), indexed, keys.collect()))
+        };
+        let projects = vec![(1, "Alpha".to_owned()), (2, "Gamma".to_owned())];
+        let owner = (vec!["owner_id".to_owned()], "users".to_owned());
+        assert_eq!(kept().await?, (projects.clone(), true, vec![owner.clone()]));
+        if connection.driver() != db::Driver::Sqlite {
+            return Ok(());
+        }
+
+        // SQLite copies each row of `projects` to drop the key too. In a tenant, the copy reads the
+        // rows of every tenant, so the guard stops it. In `central`, it runs.
+        let drop_the_key = || {
+            schema().alter("projects", |table| {
+                table.drop_foreign(["owner_id"]);
+            })
+        };
+        let error = run(1, drop_the_key).await.unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<Error>(),
+                Some(Error::Unscoped {
+                    condition: TenantCondition::Missing,
+                    ..
+                })
+            ),
+            "{error}"
+        );
+        assert_eq!(kept().await?, (projects.clone(), true, vec![owner]));
+        run(1, || central(drop_the_key)).await?;
+        assert_eq!(kept().await?, (projects, true, Vec::new()));
+        Ok(())
+    };
+
+    deployment.run(app, test).await
 }
 
 #[laravel::test(app = common::create)]
