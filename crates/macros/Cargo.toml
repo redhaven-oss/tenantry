@@ -3,7 +3,7 @@ name = "laravel-tenantry-macros"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Internal to laravel-tenantry, and not for direct use: the attributes of tenant models, `#[tenant_model]` and `#[hooks]`."
+description = "Internal to laravel-tenantry, and not for direct use: the attributes of tenant models, `#[tenant_model]` and `#[hooks]`, and `tenant_migrations!`."
 license.workspace = true
 repository.workspace = true
 keywords = ["laravel", "multi-tenancy", "tenant", "model", "macro"]
@@ -13,7 +13,7 @@ categories = ["database", "web-programming"]
 proc-macro = true
 
 # Only Rust syntax. The compiler keeps tenants and the framework out of this crate. The code that
-# its attributes write names them, and compiles in the application.
+# its macros write names them, and compiles in the application.
 [dependencies]
 proc-macro2 = "1"
 quote = "1"

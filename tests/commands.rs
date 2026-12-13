@@ -17,6 +17,20 @@ async fn welcome() -> laravel::Result<()> {
     Ok(())
 }
 
+/// The first seeder of the application, so `tenants:seed` runs it without a name.
+#[seeder]
+async fn database() -> laravel::Result<()> {
+    create!(Note { body: "Database" }).await?;
+    welcome().await?;
+    welcome().await
+}
+
+/// Not a `#[seeder]`: a tenant seeder is any async function of this form.
+async fn broken() -> laravel::Result<()> {
+    create!(Note { body: "Broken" }).await?;
+    Err(laravel::Error::msg("the seeder broke"))
+}
+
 fn app() -> Application {
     configure().refresh_database().create()
 }
@@ -46,15 +60,14 @@ fn configure() -> ApplicationBuilder {
     };
     let provider = TenantryServiceProvider::new()
         .tenant_database(tenant_migrations())
-        .tenant_connection(connection);
+        .tenant_connection(connection)
+        .tenant_seeder("database", database)
+        .tenant_seeder("welcome", welcome)
+        .tenant_seeder("broken", broken);
 
-    common::configure()
-        .with_providers(|providers| {
-            providers.add(provider);
-        })
-        .with_seeders(|seeders, _| {
-            seeders.discover(env!("CARGO_CRATE_NAME"));
-        })
+    common::configure().with_providers(|providers| {
+        providers.add(provider);
+    })
 }
 
 /// A tenant that is in the `tenants` table, and whose database isn't built.
@@ -173,7 +186,70 @@ async fn seed_runs_a_seeder_as_each_tenant(app: Application) -> laravel::Result<
         .await
         .assert_successful();
     assert_eq!(run(tenant_id("initech"), notes).await?, ["Welcome"]);
-    app.command("tenants:seed missing").await.assert_failed();
+    Ok(())
+}
+
+#[laravel::test(app = app)]
+async fn seed_without_a_name_runs_the_first_seeder(app: Application) -> laravel::Result<()> {
+    tenants::create().id(tenant_id("acme")).await?;
+
+    app.command("tenants:seed")
+        .await
+        .assert_successful()
+        .assert_output_contains("Tenant `acme`: seeded.");
+
+    // `db:seed` would run `welcome` once. Here it runs once for each call.
+    assert_eq!(
+        run(tenant_id("acme"), notes).await?,
+        ["Database", "Welcome", "Welcome"]
+    );
+    Ok(())
+}
+
+#[laravel::test(app = app)]
+async fn seed_keeps_no_row_of_a_seeder_that_fails(app: Application) -> laravel::Result<()> {
+    tenants::create().id(tenant_id("acme")).await?;
+
+    app.command("tenants:seed broken")
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("Tenant `acme`: the seeder broke")
+        .assert_error_output_contains("The command failed for: acme.");
+
+    assert_eq!(run(tenant_id("acme"), notes).await?, [""; 0]);
+    Ok(())
+}
+
+#[laravel::test(app = in_production)]
+async fn seed_names_the_seeders_before_it_asks(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    tenants::create().id(tenant_id("acme")).await?;
+
+    // A question here would get its default answer, no, and the command would end before it
+    // names the seeders.
+    app.command("tenants:seed missing")
+        .await
+        .assert_failed()
+        .assert_error_output_contains(
+            "no tenant seeder has the name `missing`; the tenant seeders are `database`, \
+             `welcome`, `broken`",
+        );
+    Ok(())
+}
+
+#[laravel::test(app = common::with_databases)]
+async fn seed_needs_a_tenant_seeder(app: Application) -> laravel::Result<()> {
+    let no_seeder = "the application has no tenant seeder; give it one with \
+                     `TenantryServiceProvider::tenant_seeder`";
+
+    app.command("tenants:seed")
+        .await
+        .assert_failed()
+        .assert_error_output_contains(no_seeder);
+    app.command("tenants:seed welcome")
+        .await
+        .assert_failed()
+        .assert_error_output_contains(no_seeder);
     Ok(())
 }
 

@@ -42,6 +42,7 @@ mod guard;
 mod host;
 mod identify;
 pub mod impersonation;
+mod migrator;
 mod model;
 mod registry;
 mod tenant;
@@ -53,7 +54,7 @@ use std::sync::Arc;
 use laravel::config::database::ConnectionConfig;
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
-use laravel::db::{DatabaseManager, Migrations};
+use laravel::db::DatabaseManager;
 use laravel::errors::Status;
 use laravel::foundation::ServiceProvider;
 
@@ -63,6 +64,7 @@ use self::guard::Guard;
 pub use self::guard::TenantTable;
 use self::identify::{By, Stored};
 pub use self::identify::{Resolver, by, require_central, require_tenant, throttle};
+pub use self::migrator::{TenantMigrations, tenant_migrations};
 pub use self::model::{TenantHooks, TenantModel, TenantScope, hooks, tenant_model};
 pub use self::registry::{
     TenantCreated, TenantDeleted, TenantUpdated, in_tenant, migrate, run, tenant,
@@ -103,6 +105,7 @@ pub struct TenantryServiceProvider {
 struct Tenancy {
     tables: Vec<TenantTable>,
     database: Option<Database>,
+    seeders: commands::Seeders,
     resolvers: Vec<Arc<dyn Stored>>,
     central_domains: Option<Vec<host::Host>>,
 }
@@ -198,10 +201,12 @@ impl TenantryServiceProvider {
     /// ```ignore
     /// use laravel_tenantry::TenantryServiceProvider;
     ///
-    /// laravel::db::migrations!(fn tenant_migrations = "database/migrations/tenant");
+    /// laravel_tenantry::tenant_migrations!(fn tenant_migrations = "database/migrations/tenant");
     ///
     /// TenantryServiceProvider::new().tenant_database(tenant_migrations());
     /// ```
+    ///
+    /// [`tenant_migrations!`] makes the migrations from the files of a folder.
     ///
     /// A tenant uses the application's own connection, with the database `tenant_` and its ID,
     /// such as `tenant_acme`. `TENANT_DATABASE_PREFIX` replaces `tenant_`. One process opens as
@@ -212,7 +217,7 @@ impl TenantryServiceProvider {
     ///
     /// [`tenants::create`] creates and migrates the database of a new tenant.
     #[must_use]
-    pub fn tenant_database(mut self, migrations: Migrations) -> Self {
+    pub fn tenant_database(mut self, migrations: TenantMigrations) -> Self {
         self.tenancy.database = Some(Database {
             migrations,
             connection: self.connection_before_tenant_database.take(),
@@ -246,6 +251,50 @@ impl TenantryServiceProvider {
             Some(database) => database.connection = Some(connection),
             None => self.connection_before_tenant_database = Some(connection),
         }
+        self
+    }
+
+    /// Gives `tenants:seed` a seeder to run as each tenant, under `name`.
+    ///
+    /// ```no_run
+    /// use laravel::db::seeder;
+    /// use laravel_tenantry::TenantryServiceProvider;
+    ///
+    /// #[seeder]
+    /// async fn database() -> laravel::Result<()> {
+    ///     roles().await
+    /// }
+    ///
+    /// #[seeder]
+    /// async fn roles() -> laravel::Result<()> {
+    ///     Ok(())
+    /// }
+    ///
+    /// TenantryServiceProvider::new()
+    ///     .tenant_seeder("database", database)
+    ///     .tenant_seeder("roles", roles);
+    /// ```
+    ///
+    /// `tenants:seed roles` runs `roles` as each tenant. Without a name, `tenants:seed` runs the
+    /// seeder of the first call, which is `database` here. Of two seeders with one name, the
+    /// first runs.
+    ///
+    /// A seeder is an async function without parameters that returns `laravel::Result<()>`, such
+    /// as a function with `#[seeder]`. Each tenant gets one transaction, so a seeder that fails
+    /// leaves no row in that tenant.
+    ///
+    /// `db:seed` runs a seeder once, however many seeders call it. `tenants:seed` runs it once
+    /// for each call.
+    #[must_use]
+    pub fn tenant_seeder<S>(
+        mut self,
+        name: impl Into<String>,
+        seeder: impl Fn() -> S + Send + Sync + 'static,
+    ) -> Self
+    where
+        S: Future<Output = laravel::Result<()>> + Send + 'static,
+    {
+        self.tenancy.seeders.add(name.into(), seeder);
         self
     }
 }
@@ -421,6 +470,21 @@ pub enum Error {
         "the application has no tenant database; call `TenantryServiceProvider::tenant_database`"
     )]
     NoTenantDatabase,
+    /// `tenants:seed` ran in an application without a
+    /// [tenant seeder](TenantryServiceProvider::tenant_seeder).
+    #[error(
+        "the application has no tenant seeder; give it one with `TenantryServiceProvider::tenant_seeder`"
+    )]
+    NoTenantSeeder,
+    /// `tenants:seed` got a name that no [tenant seeder](TenantryServiceProvider::tenant_seeder)
+    /// has.
+    #[error("no tenant seeder has the name `{name}`; the tenant seeders are {seeders}")]
+    UnknownTenantSeeder {
+        /// The name that no tenant seeder has.
+        name: String,
+        /// The names of the tenant seeders, each in backticks, with commas between them.
+        seeders: String,
+    },
     /// A tenant migration called [`migrate`], [`tenants::create`], [`tenants::delete`], or
     /// [`tenants::up`]. The migrations hold the lock on their tenant's database, and work that
     /// holds one tenant's lock and waits for another could wait for a process that waits for it.
