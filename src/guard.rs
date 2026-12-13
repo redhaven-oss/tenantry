@@ -77,6 +77,7 @@ pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
 
     let location = query.location;
     Err(match (violation, scope) {
+        (Violation::Unchecked, _) => Error::Unchecked { table, location },
         (_, None) => Error::Outside { table, location },
         (Violation::Query(unscoped), _) => Error::Unscoped {
             table,
@@ -106,7 +107,6 @@ pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
             column,
             location,
         },
-        (Violation::Unchecked, _) => Error::Unchecked { table, location },
     }
     .into())
 }

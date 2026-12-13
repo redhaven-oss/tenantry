@@ -275,9 +275,15 @@ async fn a_statement_outside_a_tenant_is_stopped(_app: Application) -> laravel::
             Project::query()
                 .filter(laravel_tenantry::scope(Project::tenant_id))
                 .get(),
-            Project::query().truncate(),
         ]
     );
+    // SQLite has no `truncate` statement, so there it is a `delete` of each row. The guard can't
+    // check a `truncate` for a tenant, so it stops it in `run` too, and names `central`.
+    if db::default_connection()?.driver() == db::Driver::Sqlite {
+        assert_stopped!(Error::Outside { .. }, [Project::query().truncate()]);
+    } else {
+        assert_stopped!(Error::Unchecked { .. }, [Project::query().truncate()]);
+    }
     Ok(())
 }
 
