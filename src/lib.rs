@@ -60,7 +60,6 @@ use laravel::foundation::ServiceProvider;
 
 pub use self::binding::Ours;
 use self::database::Database;
-use self::guard::Guard;
 pub use self::guard::{TenantCondition, TenantTable};
 use self::identify::{By, Stored};
 pub use self::identify::{Resolver, by, require_central, require_tenant, throttle};
@@ -80,6 +79,13 @@ pub mod tenants {
         Create, add_domain, all, create, delete, down, find, find_or_fail, for_domain,
         remove_domain, up, update,
     };
+}
+
+#[doc(hidden)]
+pub mod __private {
+    pub use inventory;
+
+    pub use crate::model::TenantModelEntry;
 }
 
 laravel::db::migrations!(fn registry_migrations = "database/migrations");
@@ -161,6 +167,10 @@ impl TenantryServiceProvider {
     ///
     /// TenantryServiceProvider::new().tenant_model::<Document>();
     /// ```
+    ///
+    /// The guard checks only the tables that the provider names. Each statement on the table of a
+    /// tenant model that it doesn't name fails with [`Error::UnnamedTenantModel`], in [`central`]
+    /// too. A statement that changes the schema, such as a migration's, still runs.
     #[must_use]
     pub fn tenant_model<M: TenantModel>(self) -> Self {
         let table = TenantTable::new(M::META.table)
@@ -344,8 +354,7 @@ impl ServiceProvider for TenantryServiceProvider {
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
-        if !self.tenancy.tables.is_empty() {
-            let guard = Guard::new(self.tenancy.tables.clone());
+        if let Some(guard) = guard::of(self.tenancy.tables.clone()) {
             app.resolve::<DatabaseManager>()
                 .await?
                 .before_executing(move |query| guard::check(&guard, query));
@@ -610,6 +619,23 @@ pub enum Error {
     )]
     Unchecked {
         /// The tenant table.
+        table: String,
+        /// Where the statement was built: a line of the application's code, or of the framework for
+        /// a function that doesn't pass on its caller, such as a model's `find`.
+        location: &'static Location<'static>,
+    },
+    /// A statement used the table of a [tenant model](TenantModel) that the provider doesn't name
+    /// with [`TenantryServiceProvider::tenant_model`], so no guard checks the table. The statement
+    /// fails in [`run`], in [`central`], and outside both.
+    #[error(
+        "the statement {} uses `{table}`, the table of the tenant model `{model}`, which the provider \
+         doesn't name, so no guard checks it; add `.tenant_model::<{model}>()` to the `TenantryServiceProvider`",
+        guard::At(.location)
+    )]
+    UnnamedTenantModel {
+        /// The tenant model. Of two tenant models of one table, the first by name.
+        model: &'static str,
+        /// The model's table.
         table: String,
         /// Where the statement was built: a line of the application's code, or of the framework for
         /// a function that doesn't pass on its caller, such as a model's `find`.

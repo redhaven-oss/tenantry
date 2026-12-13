@@ -2296,6 +2296,7 @@ name = "laravel-tenantry"
 version = "0.5.0"
 dependencies = [
  "form_urlencoded",
+ "inventory",
  "laravel-rust",
  "laravel-rust-database",
  "laravel-tenantry-database-url",

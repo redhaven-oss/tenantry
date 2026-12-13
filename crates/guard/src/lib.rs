@@ -156,6 +156,7 @@ type Stop<'a> = (Violation, &'a TenantTable);
 /// Checks each statement against the tenant tables.
 pub struct Guard {
     tables: Vec<TenantTable>,
+    closed: Vec<String>,
     mysql_inserts: Mutex<HashMap<&'static Location<'static>, usize>>,
 }
 
@@ -165,8 +166,39 @@ impl Guard {
     pub fn new(tables: Vec<TenantTable>) -> Self {
         Self {
             tables,
+            closed: Vec::new(),
             mysql_inserts: Mutex::default(),
         }
+    }
+
+    /// Closes the table `name`, which [`closed`](Self::closed) then finds in each statement that
+    /// reads or writes it. A tenant table stays a tenant table, and isn't closed.
+    #[must_use]
+    pub fn close(mut self, name: &str) -> Self {
+        if !self.tables.iter().any(|table| is(name)(&table.name)) {
+            self.closed.push(name.to_owned());
+        }
+        self
+    }
+
+    /// Returns the closed table that `sql` reads or writes, for any tenant and for none. A
+    /// statement that changes the schema, such as `create table`, passes. So does a statement
+    /// that the guard can't parse, unless its text names a closed table.
+    #[must_use]
+    pub fn closed(&self, driver: Driver, sql: &str) -> Option<&str> {
+        let lowercase = sql.to_ascii_lowercase();
+        let named = self
+            .closed
+            .iter()
+            .find(|table| lowercase.contains(&table.to_ascii_lowercase()))?;
+        let Ok(statements) = Parser::parse_sql(dialect(driver).as_ref(), sql) else {
+            return Some(named);
+        };
+        let mut uses = Uses(&self.closed);
+        statements
+            .iter()
+            .filter(|statement| !changes_the_schema(statement))
+            .find_map(|statement| statement.visit(&mut uses).break_value())
     }
 
     /// Checks `sql`, which the code at `location` sends to a database of `driver`, as the tenant
@@ -230,12 +262,7 @@ impl Guard {
         else {
             return Ok(None);
         };
-        let dialect: Box<dyn Dialect> = match driver {
-            Driver::Postgres => Box::new(PostgreSqlDialect {}),
-            Driver::MySql | Driver::MariaDb => Box::new(MySqlDialect {}),
-            Driver::Sqlite => Box::new(SQLiteDialect {}),
-        };
-        let Ok(statements) = Parser::parse_sql(dialect.as_ref(), sql) else {
+        let Ok(statements) = Parser::parse_sql(dialect(driver).as_ref(), sql) else {
             return Err((Violation::Unchecked, named));
         };
         let mut checker = Checker {
@@ -414,6 +441,38 @@ impl<'a> Checker<'a, '_> {
         self.tables
             .iter()
             .find(|table| table.name.eq_ignore_ascii_case(name))
+    }
+}
+
+fn dialect(driver: Driver) -> Box<dyn Dialect> {
+    match driver {
+        Driver::Postgres => Box::new(PostgreSqlDialect {}),
+        Driver::MySql | Driver::MariaDb => Box::new(MySqlDialect {}),
+        Driver::Sqlite => Box::new(SQLiteDialect {}),
+    }
+}
+
+fn changes_the_schema(statement: &Statement) -> bool {
+    matches!(
+        statement,
+        Statement::CreateTable(_)
+            | Statement::CreateIndex(_)
+            | Statement::AlterTable(_)
+            | Statement::Drop { .. }
+    )
+}
+
+struct Uses<'a>(&'a [String]);
+
+impl<'a> Visitor for Uses<'a> {
+    type Break = &'a str;
+
+    fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<&'a str> {
+        let used = last(relation).and_then(|name| self.0.iter().find(|table| is(name)(table)));
+        match used {
+            Some(table) => ControlFlow::Break(table),
+            None => ControlFlow::Continue(()),
+        }
     }
 }
 
@@ -916,6 +975,73 @@ mod tests {
             assert!(!stopped(Driver::Sqlite, sql), "{sql}");
         }
     }
+
+    #[test]
+    fn each_statement_that_reads_or_writes_a_closed_table_finds_it() {
+        let guard = Guard::new(vec!["tasks".into()]).close("Projects");
+        for (driver, sql) in [
+            (Driver::Sqlite, "select * from `projects`"),
+            (
+                Driver::Sqlite,
+                "select * from projects where tenant_id = '1' and id = 1",
+            ),
+            (
+                Driver::Postgres,
+                r#"select * from "public"."projects" where "tenant_id" = $1"#,
+            ),
+            (
+                Driver::MySql,
+                "update `projects` set `name` = ? where `id` = ?",
+            ),
+            (Driver::MariaDb, "delete from `PROJECTS` where `id` = ?"),
+            (
+                Driver::Postgres,
+                r#"insert into "projects" ("tenant_id", "name") values ($1, $2)"#,
+            ),
+            (Driver::Postgres, r#"truncate table "projects""#),
+            (
+                Driver::Sqlite,
+                "select * from users where exists (select * from projects where projects.user_id = users.id)",
+            ),
+            (
+                Driver::Sqlite,
+                "select * from tasks where tenant_id = '1'; select * from projects",
+            ),
+            (Driver::Sqlite, "this is not sql about projects"),
+        ] {
+            assert_eq!(guard.closed(driver, sql), Some("Projects"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn schema_changes_and_other_tables_pass_a_closed_table() {
+        let guard = Guard::new(Vec::new()).close("projects");
+        for sql in [
+            "select * from users",
+            "select * from users where name = 'projects'",
+            "select * from projects_archive",
+            "not sql at all",
+            "create table projects (id integer primary key, tenant_id integer not null)",
+            "alter table projects add column archived_at text",
+            "create index projects_tenant_id_index on projects (tenant_id)",
+            "drop table projects",
+        ] {
+            assert_eq!(guard.closed(Driver::Sqlite, sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_tenant_table_isnt_closed() {
+        let guard = Guard::new(vec!["projects".into()]).close("PROJECTS");
+
+        assert_eq!(guard.closed(Driver::Sqlite, "select * from projects"), None);
+        assert!(
+            guard
+                .inspect(Driver::Sqlite, "select * from projects", Some("1"), None)
+                .is_err()
+        );
+    }
+
     #[test]
     fn a_subquery_in_from_is_checked_as_a_query_of_its_own() {
         assert!(!stopped(
