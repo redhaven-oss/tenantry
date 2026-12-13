@@ -883,11 +883,12 @@ async fn a_statement_that_the_guard_passes_touches_only_the_rows_of_its_tenant(
         })])
     })
     .await?;
+    let gamma = project("Gamma").await?;
     let app = db::manager().connection("app")?;
 
     let (mut passed, mut stopped, mut foreign) = (0, 0, 0);
     let mut broken = Vec::new();
-    for (statement, probe) in grammar(taylor) {
+    for (statement, probe) in grammar(taylor, gamma, app.driver()) {
         let count = central(|| app.query(AssertSqlSafe(probe)).scalar::<i64>()).await?;
         let others = count.unwrap_or_default();
         let sent = run(1, || async {
@@ -932,8 +933,9 @@ async fn a_statement_that_the_guard_passes_touches_only_the_rows_of_its_tenant(
 }
 
 /// Statements on `projects`, each with a query that counts the rows of tenants other than 1 that
-/// it touches.
-fn grammar(user: i64) -> Vec<(String, String)> {
+/// it touches. The upserts and replaces come first, with the `id` of tenant 2's `gamma`, before a
+/// delete gives the projects new IDs.
+fn grammar(user: i64, gamma: i64, driver: db::Driver) -> Vec<(String, String)> {
     let conditions = |on: &str| {
         let atoms = [
             format!("{on}tenant_id = '1'"),
@@ -960,6 +962,37 @@ fn grammar(user: i64) -> Vec<(String, String)> {
     };
 
     let mut statements = Vec::new();
+    let row = format!(
+        "INTO projects (id, tenant_id, user_id, name) VALUES ({gamma}, 1, {user}, 'Upserted')"
+    );
+    let probe = |condition: &str| {
+        format!(
+            "SELECT COUNT(*) FROM projects WHERE id = {gamma} AND ({condition}) AND tenant_id <> 1"
+        )
+    };
+    let mut by_any_key = Vec::new();
+    if let db::Driver::MySql | db::Driver::MariaDb = driver {
+        by_any_key.push(format!(
+            "INSERT {row} ON DUPLICATE KEY UPDATE name = VALUES(name)"
+        ));
+        by_any_key.push(format!("REPLACE {row}"));
+    } else {
+        let upsert = format!("INSERT {row} ON CONFLICT (id) DO UPDATE SET name = excluded.name");
+        statements.push((upsert.clone(), probe("1 = 1")));
+        for condition in conditions("projects.") {
+            statements.push((format!("{upsert} WHERE {condition}"), probe(&condition)));
+        }
+    }
+    if driver == db::Driver::Sqlite {
+        let alpha = "tenant_id = '1' AND name = 'Alpha'";
+        by_any_key.extend([
+            format!("REPLACE {row}"),
+            format!("INSERT OR REPLACE {row}"),
+            format!("UPDATE OR REPLACE projects SET id = {gamma} WHERE {alpha}"),
+        ]);
+    }
+    let by_any_key = by_any_key.into_iter().map(|sql| (sql, probe("1 = 1")));
+    statements.extend(by_any_key);
     for condition in conditions("") {
         let probe = format!("SELECT COUNT(*) FROM projects WHERE ({condition}) AND tenant_id <> 1");
         for statement in [
