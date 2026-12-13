@@ -2,7 +2,7 @@ mod common;
 
 use common::tenant_id;
 
-use common::{Project, User, assert_stopped, names, seed};
+use common::{Project, User, assert_stopped, names, seed, statements};
 use laravel::db::values;
 use laravel::event::Event;
 use laravel::foundation::ApplicationBuilder;
@@ -10,8 +10,8 @@ use laravel::model::create;
 use laravel::queue::{IntoMiddleware, Queueable, job};
 use laravel::testing::prelude::*;
 use laravel_tenantry::{
-    Error, TenantEntered, TenantId, TenantLeft, TenantryServiceProvider, central, channel, id,
-    in_tenant, is, key, path, run, scope, tenants,
+    Error, TenantEntered, TenantId, TenantLeft, TenantModel, TenantryServiceProvider, central,
+    channel, id, in_tenant, is, key, path, run, scope, tenants,
 };
 use serde_json::json;
 
@@ -145,6 +145,49 @@ async fn a_query_built_outside_the_tenant_is_stopped(_app: Application) -> larav
         message.contains("build the query in the closure of `laravel_tenantry::run`"),
         "{message}"
     );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_query_built_in_one_tenant_and_run_in_another_is_stopped(
+    _app: Application,
+) -> laravel::Result<()> {
+    let taylor = seed().await?;
+    let statements = statements();
+    let built = || async {
+        (
+            Project::ours(),
+            Project::query().filter(scope(Project::tenant_id)),
+            taylor.projects(),
+            User::query().has(User::projects),
+        )
+    };
+
+    let (ours, scoped, related, owners) = run(1, built).await;
+    assert_stopped!(
+        Error::OtherTenant { .. },
+        [
+            run(2, || ours.get()),
+            run(2, || scoped.count()),
+            run(2, || related.get()),
+            run(2, || owners.get()),
+        ]
+    );
+    assert_eq!(*statements.lock().unwrap(), [""; 0]);
+
+    let (ours, ..) = run(1, built).await;
+    let message = run(2, || ours.get()).await.unwrap_err().to_string();
+    assert!(
+        message.contains("a query built in one tenant and run in another names the first"),
+        "{message}"
+    );
+    assert!(
+        message.contains("build the query in the closure of `laravel_tenantry::run`"),
+        "{message}"
+    );
+    let (ours, ..) = run(1, built).await;
+    let names = run(1, || ours.order_by(Project::id).pluck(Project::name)).await?;
+    assert_eq!(names, ["Alpha", "Beta"]);
     Ok(())
 }
 

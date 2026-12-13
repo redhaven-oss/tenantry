@@ -313,11 +313,15 @@ run(&tenant.id, || Project::ours().get()).await?;
 // This query was built before `run`, so `ours` saw no tenant, and the query fails.
 let query = Project::ours();
 run(&tenant.id, || query.get()).await?;
+
+// This query was built in tenant 1, so it names tenant 1, and it fails in tenant 2.
+let query = run(1, || async { Project::ours() }).await;
+run(2, || query.get()).await?;
 ```
 
 A query built before `run` has no `tenant_id` condition, so the guard stops it with `Error::Unscoped`. The error names that cause, and says to build the query in the closure of `run`.
 
-A query built in one tenant and run in another reads the rows of the first tenant. The guard can't see it. See the framework limits.
+`scope` writes the tenant's ID into the SQL, as `tenant_id = 7` or `tenant_id = 'acme'`. So a query built in one tenant names that tenant. In another tenant, the guard stops it with `Error::OtherTenant`, which says to build the query in the closure of `run`.
 
 ### Relationships
 
@@ -369,7 +373,9 @@ impl Hooks for Project {
 
 ### The guard
 
-`scope` is easy to forget, so Tenantry checks each statement before it reaches the database. A statement on a tenant table must compare `tenant_id` with a value, and an insert must set it. A statement that doesn't fails with a `laravel_tenantry::Error` that names the table and the line of your code.
+`scope` is easy to forget, so Tenantry checks each statement before it reaches the database. A statement on a tenant table must compare `tenant_id` with the current tenant's ID, and an insert must set it. A statement that doesn't fails with a `laravel_tenantry::Error` that names the table and the line of your code.
+
+The guard reads the ID in the SQL. A condition of another tenant, such as `tenant_id = 2` in tenant 1, fails with `Error::OtherTenant`. The SQL doesn't hold a bound value, so the guard passes a condition with one, such as `Project::tenant_id.eq(id)`. Write the condition with `scope`, which the guard can check.
 
 The guard also passes an update or delete of one row by its `id`, because that is how a model saves and deletes itself. It doesn't check statements in `central`.
 
@@ -676,7 +682,8 @@ One test waits up to 130 seconds for an unused connection to close. It runs only
 
 ## Limits
 
-- The guard reads the SQL, not the bound values. It proves that a statement has a `tenant_id` condition, not that the value is the current tenant's. `scope` supplies the right value.
+- The guard reads the SQL, not the bound values. It checks the ID that `scope` writes into the SQL. A condition with a bound value, such as `Project::tenant_id.eq(id)`, passes whatever tenant it names. So does the `tenant_id` of an insert, which the framework binds.
+- `scope` writes the tenant's ID into the SQL, so each tenant's query is a statement of its own. A connection keeps 100 prepared statements by default, so with many tenants it prepares a query again more often. On PostgreSQL, MySQL, and MariaDB, that is one more round trip. `statement_cache_capacity` in the connection's URL raises the number, as in `?statement_cache_capacity=500`. A query log shows each tenant's query apart, too.
 - An update or delete by `id` alone passes the guard. Read the model through `scope` first.
 - On MySQL, the guard knows the read of a new model only by its place in your code: the line and column of the insert.
 - The guard doesn't see queries that you send through a database driver directly, such as `tokio-postgres`.
@@ -705,6 +712,6 @@ Tenantry can't close these gaps. Each one needs a change in the framework.
 | A `refresh_database` that works with MariaDB's `innodb_snapshot_isolation`, which is on from MariaDB 11.6.2. MariaDB stops the delete in the framework's `refreshed_database` table with error 1020. | Some tests fail when the application boots. Turn the setting off on the test server: `SET GLOBAL innodb_snapshot_isolation = OFF`. |
 | The name of a test's copy of the database. | Tenantry asks the database for its name, with one query for each tenant in each test. |
 | A host of `None` for a `Host` header that isn't a host. `Request::host` gives `localhost` then. | Such a request equals a request for `localhost`. Keep `localhost` a central domain, or give it to no tenant. |
-| The bound values of a builder query in the statement hook. `QueryInfo` shows a value only when the query binds it with `bind_visible`. | The guard can't tell which tenant a condition names. A query built in one tenant and run in another reads the rows of the first tenant. |
+| The bound values of a builder query in the statement hook. `QueryInfo` shows a value only when the query binds it with `bind_visible`, which the builder doesn't have. | `scope` writes the tenant's ID into the SQL, so that the guard can read it. So each tenant's query is a prepared statement of its own. The guard can't read a bound value, so it passes a condition with one, whatever tenant it names. |
 | A `--path` for `make:migration`. | Move a new tenant migration into the tenant folder by hand. |
 | A public migrator, and a public seeder registry. The framework's `Migrator` and the seeders of `db:seed` are outside its public API. | Tenantry has a migrator of its own, and takes the tenant seeders from `tenant_seeder`. It uses only the framework's public API. `tests/migrator.rs` alone runs the framework's `Migrator`, to check that both write the same `migrations` table. A seeder that two seeders call runs twice in `tenants:seed`. |

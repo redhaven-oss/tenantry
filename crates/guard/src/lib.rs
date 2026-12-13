@@ -2,10 +2,10 @@
 //! and it brings this crate with it.
 //!
 //! The SQL check of `laravel-tenantry`. It stops a statement on a tenant table unless the
-//! statement filters on the tenant.
+//! statement filters on the tenant, and a statement that names another tenant.
 //!
-//! The crate knows SQL and the tenant tables, and nothing of tenants or of the framework. So the
-//! compiler keeps the rest of `laravel-tenantry` out of it.
+//! The crate knows SQL, the tenant tables, and the ID of the current tenant, and nothing else of
+//! tenants or of the framework. So the compiler keeps the rest of `laravel-tenantry` out of it.
 
 #![warn(
     missing_docs,
@@ -31,7 +31,7 @@ use std::sync::{Mutex, PoisonError};
 use sqlparser::ast::{
     BinaryOperator, Delete, Expr, FromTable, Ident, Insert, JoinConstraint, JoinOperator,
     ObjectName, ObjectNamePart, Select, Statement, TableFactor, TableObject, TableWithJoins,
-    Update, UpdateTableFromKind, Visit, Visitor,
+    UnaryOperator, Update, UpdateTableFromKind, Value, ValueWithSpan, Visit, Visitor,
 };
 use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
@@ -109,6 +109,8 @@ impl From<String> for TenantTable {
 pub enum Violation {
     /// It reads or writes rows of a tenant table without the tenant condition.
     Query,
+    /// It compares the tenant column with a literal that isn't the ID of the current tenant.
+    OtherTenant,
     /// It inserts into a tenant table without the tenant column.
     Insert,
     /// It names a tenant table, and the guard can't parse it.
@@ -144,7 +146,12 @@ impl Guard {
         }
     }
 
-    /// Checks `sql`, which the code at `location` sends to a database of `driver`.
+    /// Checks `sql`, which the code at `location` sends to a database of `driver`, as the tenant
+    /// with the ID `tenant`. `None` is no tenant.
+    ///
+    /// A condition that compares the tenant column with a literal, such as `tenant_id = 7` or
+    /// `tenant_id = 'acme'`, must name `tenant`. A condition with a bound value passes, because
+    /// the SQL doesn't hold the value.
     ///
     /// # Errors
     ///
@@ -154,6 +161,7 @@ impl Guard {
         driver: Driver,
         sql: &str,
         location: &'static Location<'static>,
+        tenant: Option<&str>,
     ) -> Result<(), Stopped> {
         let inserts = || {
             self.mysql_inserts
@@ -166,7 +174,7 @@ impl Guard {
                 .and_then(|&table| self.tables.get(table)),
             _ => None,
         };
-        match self.inspect(driver, sql, created) {
+        match self.inspect(driver, sql, tenant, created) {
             Ok(Some(table)) if driver == Driver::MySql => {
                 inserts().insert(location, table);
                 Ok(())
@@ -184,6 +192,7 @@ impl Guard {
         &'a self,
         driver: Driver,
         sql: &str,
+        tenant: Option<&str>,
         created: Option<&'a TenantTable>,
     ) -> Result<Option<usize>, Stop<'a>> {
         let lowercase = sql.to_ascii_lowercase();
@@ -206,6 +215,7 @@ impl Guard {
             tables: &self.tables,
             named,
             created,
+            tenant,
             inserted: None,
         };
         match statements.visit(&mut checker) {
@@ -215,10 +225,11 @@ impl Guard {
     }
 }
 
-struct Checker<'a> {
+struct Checker<'a, 't> {
     tables: &'a [TenantTable],
     named: &'a TenantTable,
     created: Option<&'a TenantTable>,
+    tenant: Option<&'t str>,
     inserted: Option<usize>,
 }
 
@@ -228,7 +239,7 @@ struct Source<'a> {
     on: Option<&'a Expr>,
 }
 
-impl<'a> Visitor for Checker<'a> {
+impl<'a> Visitor for Checker<'a, '_> {
     type Break = Stop<'a>;
 
     fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<Stop<'a>> {
@@ -251,7 +262,7 @@ impl<'a> Visitor for Checker<'a> {
     }
 }
 
-impl<'a> Checker<'a> {
+impl<'a> Checker<'a, '_> {
     fn insert(&mut self, insert: &Insert) -> ControlFlow<Stop<'a>> {
         let TableObject::TableName(name) = &insert.table else {
             return ControlFlow::Continue(());
@@ -313,16 +324,25 @@ impl<'a> Checker<'a> {
             let Some(table) = self.tenant_table(source.name) else {
                 continue;
             };
-            let pinned = |column: &str| {
+            let values = |column: &str| -> Vec<Compared<'_>> {
                 conjuncts(selection)
                     .chain(conjuncts(source.on))
-                    .any(|condition| pins(condition, column, source, sole))
+                    .filter_map(|condition| compared(condition, column, source, sole))
+                    .collect()
             };
+            let tenants = values(&table.column);
+            if tenants
+                .iter()
+                .any(|value| value.names_another_tenant(self.tenant))
+            {
+                return ControlFlow::Break((Violation::OtherTenant, table));
+            }
             let by_key = write
                 || self
                     .created
                     .is_some_and(|created| std::ptr::eq(created, table));
-            if !(pinned(&table.column) || (by_key && pinned(&table.key))) {
+            let keyed = by_key && !values(&table.key).is_empty();
+            if tenants.is_empty() && !keyed {
                 return ControlFlow::Break((Violation::Query, table));
             }
         }
@@ -376,20 +396,65 @@ fn conjuncts<'a>(expr: Option<&'a Expr>) -> Box<dyn Iterator<Item = &'a Expr> + 
     }
 }
 
-fn pins(condition: &Expr, column: &str, source: &Source<'_>, sole: bool) -> bool {
+fn compared<'e>(
+    condition: &'e Expr,
+    column: &str,
+    source: &Source<'_>,
+    sole: bool,
+) -> Option<Compared<'e>> {
     let Expr::BinaryOp {
         left,
         op: BinaryOperator::Eq,
         right,
     } = condition
     else {
-        return false;
+        return None;
     };
     [(left, right), (right, left)]
         .into_iter()
-        .any(|(side, value)| {
-            matches!(**value, Expr::Value(_)) && refers(side, column, source, sole)
-        })
+        .filter(|(side, _)| refers(side, column, source, sole))
+        .find_map(|(_, value)| Compared::new(value))
+}
+
+enum Compared<'e> {
+    Bound,
+    Id { sign: &'static str, text: &'e str },
+    Other,
+}
+
+impl<'e> Compared<'e> {
+    fn new(value: &'e Expr) -> Option<Self> {
+        match value {
+            Expr::Value(literal) => Some(match &literal.value {
+                Value::Placeholder(_) => Self::Bound,
+                Value::Number(text, _) | Value::SingleQuotedString(text) => {
+                    Self::Id { sign: "", text }
+                }
+                _ => Self::Other,
+            }),
+            Expr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr,
+            } => match &**expr {
+                Expr::Value(ValueWithSpan {
+                    value: Value::Number(text, _),
+                    ..
+                }) => Some(Self::Id { sign: "-", text }),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn names_another_tenant(&self, tenant: Option<&str>) -> bool {
+        match self {
+            Self::Bound => false,
+            Self::Id { sign, text } => {
+                tenant.and_then(|tenant| tenant.strip_prefix(sign)) != Some(text)
+            }
+            Self::Other => true,
+        }
+    }
 }
 
 fn refers(expr: &Expr, column: &str, source: &Source<'_>, sole: bool) -> bool {
@@ -447,14 +512,14 @@ mod tests {
 
     fn stopped(driver: Driver, sql: &str) -> bool {
         let stopped = Guard::new(vec!["projects".into()])
-            .inspect(driver, sql, None)
+            .inspect(driver, sql, Some("1"), None)
             .is_err();
         let sql = sql
             .replace("tenant_id", "team_id")
             .replace("`id`", "`uuid`")
             .replace(r#""id""#, r#""uuid""#);
         assert_eq!(
-            renamed().inspect(driver, &sql, None).is_err(),
+            renamed().inspect(driver, &sql, Some("1"), None).is_err(),
             stopped,
             "{sql}"
         );
@@ -568,16 +633,17 @@ mod tests {
     #[test]
     fn only_the_row_that_was_created_is_read_back_by_its_key() {
         let guard = Guard::new(vec!["projects".into(), "tasks".into()]);
-        let created =
-            |table: usize, sql| guard.inspect(Driver::MySql, sql, Some(&guard.tables[table]));
+        let created = |table: usize, sql| {
+            guard.inspect(Driver::MySql, sql, Some("1"), Some(&guard.tables[table]))
+        };
         let insert = "insert into `tasks` (`tenant_id`, `name`) values (?, ?)";
         let read = "select `projects`.* from `projects` where `projects`.`id` = ? limit 1";
 
         assert!(matches!(
-            guard.inspect(Driver::MySql, insert, None),
+            guard.inspect(Driver::MySql, insert, Some("1"), None),
             Ok(Some(1))
         ));
-        assert!(guard.inspect(Driver::MySql, read, None).is_err());
+        assert!(guard.inspect(Driver::MySql, read, Some("1"), None).is_err());
         assert!(matches!(created(0, read), Ok(None)));
         assert!(created(1, read).is_err());
         for sql in [
@@ -598,7 +664,9 @@ mod tests {
             "insert into projects (tenant_id, name) values (?, ?)",
         ] {
             assert!(
-                renamed().inspect(Driver::Sqlite, sql, None).is_err(),
+                renamed()
+                    .inspect(Driver::Sqlite, sql, Some("1"), None)
+                    .is_err(),
                 "{sql}"
             );
         }
@@ -674,6 +742,74 @@ mod tests {
         ));
     }
 
+    fn violation(driver: Driver, tenant: Option<&str>, sql: &str) -> Option<Violation> {
+        let guard = Guard::new(vec!["projects".into()]);
+        guard
+            .inspect(driver, sql, tenant, None)
+            .err()
+            .map(|(violation, _)| violation)
+    }
+
+    #[test]
+    fn a_literal_of_the_current_tenant_or_a_bound_value_passes() {
+        for (tenant, condition) in [
+            (Some("1"), "tenant_id = 1"),
+            (Some("1"), "1 = tenant_id"),
+            (Some("1"), "tenant_id = '1'"),
+            (Some("acme"), "tenant_id = 'acme'"),
+            (Some("-5"), "tenant_id = -5"),
+            (Some("-5"), "tenant_id = '-5'"),
+            (Some("1"), "tenant_id = ?"),
+            (None, "tenant_id = ?"),
+            (Some("1"), "tenant_id = 1 and tenant_id = ?"),
+        ] {
+            let sql = format!("select * from projects where {condition}");
+            assert_eq!(violation(Driver::Sqlite, tenant, &sql), None, "{sql}");
+        }
+        let other_table = "select * from users where tenant_id = 2";
+        assert_eq!(violation(Driver::Sqlite, Some("1"), other_table), None);
+    }
+
+    #[test]
+    fn a_literal_that_isnt_the_current_tenant_is_stopped() {
+        for (driver, tenant, condition) in [
+            (Driver::Sqlite, Some("2"), "tenant_id = 1"),
+            (Driver::Sqlite, None, "tenant_id = 1"),
+            (Driver::Sqlite, Some("acme"), "tenant_id = 'globex'"),
+            (Driver::Sqlite, Some("acme"), "tenant_id = 1"),
+            (Driver::Sqlite, Some("1"), "tenant_id = 'acme'"),
+            (Driver::Sqlite, Some("007"), "tenant_id = 7"),
+            (Driver::Sqlite, Some("5"), "tenant_id = -5"),
+            (Driver::Sqlite, Some("-5"), "tenant_id = 5"),
+            (Driver::Sqlite, Some("1"), "tenant_id = NULL"),
+            (Driver::Postgres, Some("1"), "tenant_id = E'1'"),
+            (Driver::MySql, Some("1"), r#"tenant_id = "1""#),
+            (Driver::Sqlite, Some("1"), "tenant_id = ? and tenant_id = 2"),
+            (Driver::Sqlite, Some("1"), "2 = tenant_id and tenant_id = 1"),
+        ] {
+            let sql = format!("select * from projects where {condition}");
+            let stopped = violation(driver, tenant, &sql);
+            assert_eq!(stopped, Some(Violation::OtherTenant), "{sql}");
+        }
+        for sql in [
+            "update projects set name = ? where id = ? and tenant_id = 2",
+            "select * from users inner join projects on projects.user_id = users.id and projects.tenant_id = 2",
+            "select * from users where exists (select * from projects where projects.user_id = users.id and projects.tenant_id = 2)",
+        ] {
+            let stopped = violation(Driver::Sqlite, Some("1"), sql);
+            assert_eq!(stopped, Some(Violation::OtherTenant), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_signed_text_or_a_plus_is_no_tenant_condition() {
+        for condition in ["tenant_id = -'1'", "tenant_id = +1"] {
+            let sql = format!("select * from projects where {condition}");
+            let stopped = violation(Driver::Sqlite, Some("1"), &sql);
+            assert_eq!(stopped, Some(Violation::Query), "{sql}");
+        }
+    }
+
     mod generated {
         use proptest::prelude::*;
 
@@ -708,9 +844,13 @@ mod tests {
         #[derive(Clone, Copy, Debug)]
         enum Value {
             Number,
+            Negative,
             Text,
+            Null,
             Placeholder,
         }
+
+        const TENANTS: [Option<&str>; 5] = [Some("1"), Some("-1"), Some("acme"), Some("2"), None];
 
         const LOOSE: [&str; 10] = [
             "{q}tenant_id <> {v}",
@@ -764,6 +904,7 @@ mod tests {
             driver: Driver,
             quoted: bool,
             tenant: bool,
+            current: Option<&'static str>,
             kind: Kind,
             condition: Option<Condition>,
         }
@@ -776,15 +917,40 @@ mod tests {
                     Kind::Select { alias } => (false, *alias),
                     Kind::Update | Kind::Delete => (true, false),
                 };
-                let pins = |condition: &&Condition| match condition {
-                    Condition::Atom(Atom::Tenant(qualifier, ..)) => qualifier.refers(alias),
-                    Condition::Atom(Atom::Key(qualifier, ..)) => write && qualifier.refers(alias),
-                    _ => false,
-                };
+                let conjuncts = self.condition.as_ref().map_or_default(Condition::conjuncts);
+                let tenants: Vec<Value> = conjuncts
+                    .iter()
+                    .filter_map(|condition| match condition {
+                        Condition::Atom(Atom::Tenant(qualifier, value, _))
+                            if qualifier.refers(alias) =>
+                        {
+                            Some(*value)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let keyed = conjuncts.iter().any(|condition| {
+                    matches!(condition, Condition::Atom(Atom::Key(qualifier, ..)) if qualifier.refers(alias))
+                });
+                if tenants
+                    .iter()
+                    .any(|value| self.names_another_tenant(*value))
+                {
+                    return false;
+                }
 
-                self.condition
-                    .as_ref()
-                    .is_some_and(|condition| condition.conjuncts().iter().any(pins))
+                !tenants.is_empty() || (write && keyed)
+            }
+
+            fn names_another_tenant(&self, value: Value) -> bool {
+                let named = match value {
+                    Value::Number => "1",
+                    Value::Negative => "-1",
+                    Value::Text => "acme",
+                    Value::Null => return true,
+                    Value::Placeholder => return false,
+                };
+                self.current != Some(named)
             }
 
             fn ident(&self, name: &str) -> String {
@@ -802,7 +968,9 @@ mod tests {
             fn value(&self, value: Value) -> &'static str {
                 match (value, self.driver) {
                     (Value::Number, _) => "1",
+                    (Value::Negative, _) => "-1",
                     (Value::Text, _) => "'acme'",
+                    (Value::Null, _) => "NULL",
                     (Value::Placeholder, Driver::Postgres) => "$1",
                     (Value::Placeholder, _) => "?",
                 }
@@ -901,7 +1069,9 @@ mod tests {
         fn value() -> impl Strategy<Value = Value> {
             prop_oneof![
                 Just(Value::Number),
+                Just(Value::Negative),
                 Just(Value::Text),
+                Just(Value::Null),
                 Just(Value::Placeholder)
             ]
         }
@@ -941,15 +1111,19 @@ mod tests {
                 prop::sample::select(DRIVERS.to_vec()),
                 any::<bool>(),
                 prop::bool::weighted(0.8),
+                prop::sample::select(TENANTS.to_vec()),
                 kind,
                 prop::option::weighted(0.9, condition()),
             )
-                .prop_map(|(driver, quoted, tenant, kind, condition)| Statement {
-                    driver,
-                    quoted,
-                    tenant,
-                    kind,
-                    condition,
+                .prop_map(|(driver, quoted, tenant, current, kind, condition)| {
+                    Statement {
+                        driver,
+                        quoted,
+                        tenant,
+                        current,
+                        kind,
+                        condition,
+                    }
                 })
         }
 
@@ -957,7 +1131,7 @@ mod tests {
             let guard = Guard::new(vec!["projects".into()]);
             let named = sql.to_ascii_lowercase().contains("projects");
             for driver in DRIVERS {
-                let stopped = guard.inspect(driver, sql, None).is_err();
+                let stopped = guard.inspect(driver, sql, Some("1"), None).is_err();
                 prop_assert!(named || !stopped, "{:?} stops {}", driver, sql);
             }
             Ok(())
@@ -1017,7 +1191,7 @@ mod tests {
             fn the_guard_agrees_with_the_grammar(statement in statement()) {
                 let sql = statement.sql();
                 let guard = Guard::new(vec!["projects".into()]);
-                let inspected = guard.inspect(statement.driver, &sql, None);
+                let inspected = guard.inspect(statement.driver, &sql, statement.current, None);
 
                 let parsed = !matches!(inspected, Err((Violation::Unchecked, _)));
                 prop_assert!(parsed, "the parser refuses {}", sql);
