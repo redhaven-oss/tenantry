@@ -293,6 +293,27 @@ fn private_items_have_no_docs() {
 }
 
 #[test]
+fn a_function_that_cargo_mutants_skips_holds_no_logic() {
+    let mut found = Vec::new();
+    for (file, text) in library_files() {
+        let mut unmutated = Unmutated::default();
+        unmutated.visit_file(&syn::parse_file(&text).expect("a file of the library parses"));
+        found.extend(unmutated.found.into_iter().map(|((line, function), code)| {
+            format!("{file}:{line} `{function}` holds {}", code.join(", "))
+        }));
+    }
+
+    assert!(
+        found.is_empty(),
+        "\ncargo-mutants makes no mutant in a function named `new`, or in an `impl Default`. So \
+         `scripts/mutants-in-diff` asks for no test of these lines:\n{}\nMove the logic into a \
+         function with another name, and call that, as `TenantId::new` calls `TenantId::can_be`. \
+         cargo-mutants mutates it there, and a missed mutant names each line that no test checks.\n",
+        found.join("\n"),
+    );
+}
+
+#[test]
 fn the_lifecycle_model_names_functions_that_src_has() {
     let functions = functions();
     let missing: Vec<_> = Model::read()
@@ -1371,6 +1392,152 @@ impl Visit<'_> for PrivateDocs {
             _ => {}
         }
         visit::visit_item(self, item);
+    }
+}
+
+/// The code of the functions that cargo-mutants skips, which it mutates in other functions, by
+/// line and function. cargo-mutants 27.1 skips each function named `new` of an `impl` or a trait,
+/// and each `impl Default`: see `visit_impl_item_fn`, `visit_trait_item_fn`, and `visit_item_impl`
+/// in its `src/visit.rs`. In other functions it mutates each binary operator, each `!` and `-`,
+/// each arm of a `match` with a `_` arm, each match guard, and each field of a struct literal
+/// with `..`. Like cargo-mutants, the visit skips tests.
+#[derive(Default)]
+struct Unmutated {
+    /// The type of the `impl`, or the trait, that the visit is in.
+    of_type: String,
+    /// The visit is in an `impl Default`.
+    in_default: bool,
+    /// The function that cargo-mutants skips, and that the visit is in.
+    within: Option<String>,
+    found: BTreeMap<(usize, String), Vec<String>>,
+}
+
+impl Unmutated {
+    fn function(
+        &mut self,
+        name: &syn::Ident,
+        attributes: &[syn::Attribute],
+        visit: impl FnOnce(&mut Self),
+    ) {
+        if is_a_test(attributes) {
+            return;
+        }
+        let skipped = self.within.is_none() && (name == "new" || self.in_default);
+        if skipped {
+            self.within = Some(format!("{}::{name}", self.of_type));
+        }
+        visit(self);
+        if skipped {
+            self.within = None;
+        }
+    }
+
+    fn add(&mut self, at: proc_macro2::Span, code: String) {
+        if let Some(function) = &self.within {
+            let line = (at.start().line, function.clone());
+            self.found.entry(line).or_default().push(code);
+        }
+    }
+
+    fn add_operator(&mut self, operator: &impl Spanned) {
+        let span = operator.span();
+        let text = span.source_text().unwrap_or_default();
+        self.add(span, format!("`{text}`"));
+    }
+}
+
+/// `#[cfg(test)]`, or an attribute whose path ends in `test`, such as `#[tokio::test]`.
+fn is_a_test(attributes: &[syn::Attribute]) -> bool {
+    attributes.iter().any(|attribute| {
+        let cfg_test = attribute.path().is_ident("cfg")
+            && attribute
+                .parse_args::<syn::Ident>()
+                .is_ok_and(|ident| ident == "test");
+        cfg_test || last(attribute.path()) == "test"
+    })
+}
+
+impl Visit<'_> for Unmutated {
+    fn visit_item_mod(&mut self, item: &syn::ItemMod) {
+        if !is_a_test(&item.attrs) {
+            visit::visit_item_mod(self, item);
+        }
+    }
+
+    fn visit_item_impl(&mut self, item: &syn::ItemImpl) {
+        if is_a_test(&item.attrs) {
+            return;
+        }
+        let of_type = match &*item.self_ty {
+            syn::Type::Path(path) => last(&path.path),
+            _ => "_".to_owned(),
+        };
+        let default = item
+            .trait_
+            .as_ref()
+            .is_some_and(|(_, path, _)| last(path) == "Default");
+        let outer_type = std::mem::replace(&mut self.of_type, of_type);
+        let outer_default = std::mem::replace(&mut self.in_default, default);
+        visit::visit_item_impl(self, item);
+        self.of_type = outer_type;
+        self.in_default = outer_default;
+    }
+
+    fn visit_item_trait(&mut self, item: &syn::ItemTrait) {
+        if is_a_test(&item.attrs) {
+            return;
+        }
+        let outer = std::mem::replace(&mut self.of_type, item.ident.to_string());
+        visit::visit_item_trait(self, item);
+        self.of_type = outer;
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &syn::ImplItemFn) {
+        self.function(&item.sig.ident, &item.attrs, |this| {
+            visit::visit_impl_item_fn(this, item);
+        });
+    }
+
+    fn visit_trait_item_fn(&mut self, item: &syn::TraitItemFn) {
+        self.function(&item.sig.ident, &item.attrs, |this| {
+            visit::visit_trait_item_fn(this, item);
+        });
+    }
+
+    fn visit_expr_binary(&mut self, expr: &syn::ExprBinary) {
+        self.add_operator(&expr.op);
+        visit::visit_expr_binary(self, expr);
+    }
+
+    fn visit_expr_unary(&mut self, expr: &syn::ExprUnary) {
+        if matches!(expr.op, syn::UnOp::Not(_) | syn::UnOp::Neg(_)) {
+            self.add_operator(&expr.op);
+        }
+        visit::visit_expr_unary(self, expr);
+    }
+
+    fn visit_expr_match(&mut self, expr: &syn::ExprMatch) {
+        let wild = |arm: &syn::Arm| matches!(arm.pat, syn::Pat::Wild(_));
+        let has_wild = expr.arms.iter().any(wild);
+        for arm in &expr.arms {
+            if let Some((if_token, _)) = &arm.guard {
+                self.add(if_token.span, "a match guard".to_owned());
+            } else if has_wild && !wild(arm) {
+                self.add(arm.pat.span(), "an arm of a `match` with `_`".to_owned());
+            }
+        }
+        visit::visit_expr_match(self, expr);
+    }
+
+    fn visit_expr_struct(&mut self, expr: &syn::ExprStruct) {
+        if expr.rest.is_some() {
+            for field in &expr.fields {
+                if let syn::Member::Named(name) = &field.member {
+                    self.add(name.span(), format!("the field `{name}` beside `..`"));
+                }
+            }
+        }
+        visit::visit_expr_struct(self, expr);
     }
 }
 
