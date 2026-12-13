@@ -310,6 +310,8 @@ TenantryServiceProvider::new()
 
 The rest of this section uses `tenant_id` and `id`. For such a table, read them as the names that it gave.
 
+A migration that changes a tenant table runs outside both `run` and `central`. SQLite can't make some changes in place, such as `foreign`, `drop_foreign`, and `change`. For them, the framework copies each row into a new table, `__temp__projects`, drops `projects`, and gives the new table its name. The guard passes that copy outside `run`, because it keeps each column of each row, `tenant_id` too. In `run`, the guard can't tell the copy from a statement that reads the rows of every tenant, so it stops it with `Error::Unscoped`. A tenant migration runs as its tenant, so it makes such a change of a tenant table in `central`, as in `central(async || tx.schema().alter(..).await)`. Its `tx` is still the tenant's database there.
+
 ### Queries
 
 `Project::ours()` is the model's query, with the condition of the current tenant. It comes from the trait `laravel_tenantry::TenantModel`, so `use` it:

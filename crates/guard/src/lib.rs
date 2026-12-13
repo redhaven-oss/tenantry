@@ -234,6 +234,11 @@ impl Guard {
     /// column, or the `where` of its `do update` has the tenant condition. An upsert on MySQL or
     /// MariaDB is stopped, because it can update the row of any unique key, and so is a replace.
     ///
+    /// On SQLite with no tenant, the copy of a rebuild passes: `insert into __temp__t (..) select
+    /// .. from t`, with each column from itself, the tenant column among them, and nothing else.
+    /// The framework sends it to change the tenant table `t` in a way that SQLite can't make in
+    /// place, and then renames `__temp__t` to `t`.
+    ///
     /// # Errors
     ///
     /// Returns what the statement did wrong, and the tenant table that it did it to.
@@ -287,6 +292,9 @@ impl Guard {
         let Ok(statements) = Parser::parse_sql(dialect(driver).as_ref(), sql) else {
             return Err((Violation::Unchecked, named));
         };
+        if driver == Driver::Sqlite && tenant.is_none() && rebuilds(&self.tables, &statements) {
+            return Ok(None);
+        }
         let mut checker = Checker {
             tables: &self.tables,
             named,
@@ -535,6 +543,48 @@ fn changes_the_schema(statement: &Statement) -> bool {
             | Statement::AlterTable(_)
             | Statement::Drop { .. }
     )
+}
+
+fn rebuilds(tables: &[TenantTable], statements: &[Statement]) -> bool {
+    use sqlparser::ast::{SelectItem, SetExpr};
+
+    let [statement @ Statement::Insert(insert)] = statements else {
+        return false;
+    };
+    let Some(SetExpr::Select(select)) = insert.source.as_deref().map(|source| &*source.body) else {
+        return false;
+    };
+    let [
+        TableWithJoins {
+            relation: TableFactor::Table { name, .. },
+            ..
+        },
+    ] = select.from.as_slice()
+    else {
+        return false;
+    };
+    let mut temporary = name.clone();
+    let Some(ObjectNamePart::Identifier(rebuilt)) = temporary.0.last_mut() else {
+        return false;
+    };
+    let Some(table) = tables.iter().find(|table| is(&table.name)(&rebuilt.value)) else {
+        return false;
+    };
+    rebuilt.value.insert_str(0, "__temp__");
+    let each_column_from_itself = insert.columns.iter().zip(&select.projection).all(|pair| {
+        matches!(pair, (column, SelectItem::UnnamedExpr(Expr::Identifier(copied)))
+            if column.0 == [ObjectNamePart::Identifier(copied.clone())])
+    });
+    let columns: Vec<String> = insert.columns.iter().map(ToString::to_string).collect();
+    let columns = columns.join(", ");
+    let copy = format!("INSERT INTO {temporary} ({columns}) SELECT {columns} FROM {name}");
+
+    each_column_from_itself
+        && insert
+            .columns
+            .iter()
+            .any(|column| last(column).is_some_and(is(&table.column)))
+        && statement.to_string() == copy
 }
 
 struct Uses<'a>(&'a [String]);
@@ -1183,6 +1233,89 @@ mod tests {
             "drop table projects",
         ] {
             assert!(!stopped(Driver::Sqlite, sql), "{sql}");
+        }
+    }
+
+    const REBUILD: &str = "insert into `main`.`__temp__projects` (`id`, `tenant_id`, `name`) \
+                           select `id`, `tenant_id`, `name` from `main`.`projects`";
+
+    fn rebuilt() -> Guard {
+        let documents = TenantTable::new("documents").column("team_id").key("uuid");
+        Guard::new(vec!["projects".into(), documents])
+    }
+
+    #[test]
+    fn the_copy_of_a_sqlite_rebuild_passes_with_no_tenant() {
+        for sql in [
+            REBUILD,
+            "insert into __temp__projects (tenant_id) select tenant_id from projects",
+            r#"INSERT INTO "__temp__Projects" ("tenant_id") SELECT "tenant_id" FROM "Projects""#,
+            "insert into __temp__documents (uuid, team_id) select uuid, team_id from documents",
+        ] {
+            let passed = rebuilt()
+                .inspect(Driver::Sqlite, sql, None, None)
+                .is_ok_and(|inserted| inserted.is_none());
+            assert!(passed, "{sql}");
+        }
+
+        let in_a_tenant = violation(Driver::Sqlite, Some("1"), REBUILD);
+        assert_eq!(in_a_tenant, Some(Violation::Query(Unscoped::Missing)));
+        let unquoted = REBUILD.replace('`', "");
+        for driver in [Driver::Postgres, Driver::MySql, Driver::MariaDb] {
+            let stopped = violation(driver, None, &unquoted);
+            assert_eq!(
+                stopped,
+                Some(Violation::Query(Unscoped::Missing)),
+                "{driver:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_copy_that_isnt_the_copy_of_a_rebuild_is_stopped_with_no_tenant() {
+        let copy = |target: &str, columns: &str, rest: &str| {
+            format!("insert into {target} ({columns}) select {columns} from projects{rest}")
+        };
+        let into = |target| copy(target, "id, tenant_id", "");
+        let then = |rest| copy("__temp__projects", "id, tenant_id", rest);
+        let copies = [
+            into("archive"),
+            into("__temp__tasks"),
+            into("__temp__projects_archive"),
+            into("__TEMP__projects"),
+            into("other.__temp__projects"),
+            into("main.__temp__projects"),
+            copy("__temp__projects", "id, name", ""),
+            copy("__temp__projects", "id, tenant_id, CURRENT_TIMESTAMP", ""),
+            then(" where name = 'a'"),
+            then(" as p"),
+            then(", users"),
+            then(" inner join users on users.id = 1"),
+            then(" group by id, tenant_id"),
+            then(" order by id limit 1"),
+            then(" returning *"),
+            then(" union select id, tenant_id from projects"),
+            then("; delete from projects"),
+            format!("with t as (select 1) {}", into("__temp__projects")),
+        ];
+        let others = [
+            "insert or replace into __temp__projects (id, tenant_id) select id, tenant_id from projects",
+            "insert into __temp__projects (id, tenant_id) select distinct id, tenant_id from projects",
+            "insert into __temp__projects (id, tenant_id) select tenant_id, id from projects",
+            "insert into __temp__projects (id, tenant_id) select id, name from projects",
+            "insert into __temp__projects (id, tenant_id) select id, '2' from projects",
+            "insert into __temp__projects (id, tenant_id, name) select id, tenant_id from projects",
+            "insert into __temp__projects (id, tenant_id) select id, tenant_id, name from projects",
+            "insert into __temp__projects (id, tenant_id) select id, tenant_id as tenant_id from projects",
+            "insert into __temp__projects (id, tenant_id) select projects.id, projects.tenant_id from projects",
+            "insert into __temp__projects (id, tenant_id) select id, tenant_id from (select * from projects)",
+            "insert into __temp__projects select * from projects",
+            "insert into __temp__documents (uuid, tenant_id) select uuid, tenant_id from documents",
+            "insert into `main`.`__temp__projects` (`id`, `tenant_id`) select `id`, `tenant_id` from `projects`",
+        ];
+        for sql in copies.iter().map(String::as_str).chain(others) {
+            let stopped = rebuilt().inspect(Driver::Sqlite, sql, None, None).is_err();
+            assert!(stopped, "{sql}");
         }
     }
 
