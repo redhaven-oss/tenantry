@@ -31,12 +31,12 @@ fn web(route: &mut Router) {
     route.get("/plain/{project}", plain);
     route.get("/shared/{project}", shared);
     route.get("/named/{project:name}", show);
-    route
-        .get("/users/{user}/projects/{project}", show)
-        .scope_bindings();
-    route
-        .get("/users/{user}/owned/{project}", plain)
-        .scope_bindings();
+    route.scope_bindings().group(|route| {
+        route
+            .get("/users/{user}/projects/{project}", show)
+            .without_scoped_bindings();
+        route.get("/users/{user}/owned/{project}", plain);
+    });
     route.get("/users/{user}/named/{project:name}", plain);
 }
 
@@ -149,19 +149,38 @@ async fn ours_fails_on_a_parameter_that_names_a_field(app: Application) -> larav
 }
 
 #[laravel::test(app = app)]
-async fn ours_finds_a_project_by_its_own_parameter_with_scope_bindings(
+async fn ours_finds_a_project_of_its_tenant_under_a_parent(
+    app: Application,
+) -> laravel::Result<()> {
+    let taylor = seed().await?.id;
+    let abigail = user("Abigail").await?;
+    let alpha = project("Alpha").await?;
+    let gamma = project("Gamma").await?;
+    let get = async |tenant: &str, url: String| app.get(url).header("X-Tenant", tenant).await;
+
+    let found = get("1", format!("/users/{taylor}/projects/{alpha}")).await;
+    assert_eq!(found.assert_ok().text(), "Alpha");
+    let found = get("1", format!("/users/{abigail}/projects/{alpha}")).await;
+    assert_eq!(found.assert_ok().text(), "Alpha");
+    get("2", format!("/users/{taylor}/projects/{alpha}"))
+        .await
+        .assert_not_found()
+        .assert_dont_see("Alpha");
+    get("1", format!("/users/{taylor}/projects/{gamma}"))
+        .await
+        .assert_not_found()
+        .assert_dont_see("Gamma");
+    Ok(())
+}
+
+#[laravel::test(app = app)]
+async fn the_model_under_a_parent_is_found_among_the_parents_projects(
     app: Application,
 ) -> laravel::Result<()> {
     let taylor = seed().await?.id;
     let abigail = user("Abigail").await?;
     let alpha = project("Alpha").await?;
     let get = async |tenant: &str, url: String| app.get(url).header("X-Tenant", tenant).await;
-
-    let found = get("1", format!("/users/{abigail}/projects/{alpha}")).await;
-    assert_eq!(found.assert_ok().text(), "Alpha");
-    get("2", format!("/users/{taylor}/projects/{alpha}"))
-        .await
-        .assert_not_found();
 
     let owned = get("1", format!("/users/{taylor}/owned/{alpha}")).await;
     assert_eq!(owned.assert_ok().text(), "Alpha");
