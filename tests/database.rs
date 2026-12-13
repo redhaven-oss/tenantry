@@ -259,9 +259,7 @@ fn jobs_follow_the_default_connection_without_a_tenant_database(_app: Applicatio
 
 /// Each tenant uses typed options for the application's own database, not a URL.
 fn with_typed_options() -> Application {
-    use laravel::config::database::Source;
-    use laravel::db::sqlx::{mysql, postgres, sqlite};
-    use std::str::FromStr;
+    use laravel::config::database::{MySqlOptions, PostgresOptions, Source, SqliteOptions};
 
     let typed = |_: &laravel_tenantry::Tenant| {
         let mut connection = db::manager()
@@ -270,16 +268,38 @@ fn with_typed_options() -> Application {
         let Source::Url(url) = connection.source.clone() else {
             return connection;
         };
-        let mysql = |url: &str| mysql::MySqlConnectOptions::from_str(url).expect("a MySQL URL");
-        connection.source = match url.split_once(':').map(|(scheme, _)| scheme) {
-            Some("postgres" | "postgresql") => Source::Postgres(
-                postgres::PgConnectOptions::from_str(&url).expect("a PostgreSQL URL"),
+        if let Some(file) = url.strip_prefix("sqlite:") {
+            let file = file.split('?').next().unwrap_or_default();
+            let file = file.strip_prefix("//").unwrap_or(file);
+            connection.source = Source::Sqlite(match file {
+                "" | ":memory:" => SqliteOptions::new().in_memory(true),
+                file => SqliteOptions::new().filename(file),
+            });
+            return connection;
+        }
+        let server = url::Url::parse(&url).expect("a database URL");
+        let host = server.host_str().expect("a host");
+        let database = server.path().trim_start_matches('/');
+        let password = server.password().unwrap_or_default();
+        let mysql = |port| {
+            MySqlOptions::new()
+                .host(host)
+                .port(server.port().unwrap_or(port))
+                .username(server.username())
+                .password(password)
+                .database(database)
+        };
+        connection.source = match server.scheme() {
+            "postgres" | "postgresql" => Source::Postgres(
+                PostgresOptions::new()
+                    .host(host)
+                    .port(server.port().unwrap_or(5432))
+                    .username(server.username())
+                    .password(password)
+                    .database(database),
             ),
-            Some("mysql") => Source::MySql(mysql(&url)),
-            Some("mariadb") => Source::MariaDb(mysql(&url.replacen("mariadb", "mysql", 1))),
-            _ => {
-                Source::Sqlite(sqlite::SqliteConnectOptions::from_str(&url).expect("a SQLite URL"))
-            }
+            "mysql" => Source::MySql(mysql(3306)),
+            _ => Source::MariaDb(mysql(3306)),
         };
         connection
     };

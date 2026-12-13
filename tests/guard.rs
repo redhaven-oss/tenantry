@@ -61,7 +61,7 @@ async fn a_query_without_the_tenant_is_stopped_before_the_database(
         .iter()
         .filter(|sql| !["BEGIN", "ROLLBACK"].contains(&sql.as_str()));
     let reached: Vec<_> = reached.map(|sql| sql.replace(['`', '"'], "")).collect();
-    assert_eq!(reached, ["select users.* from users limit 1"]);
+    assert_eq!(reached, ["select users.id, users.name from users limit 1"]);
     assert_eq!(names().await?, ["Alpha", "Beta", "Gamma"]);
     Ok(())
 }
@@ -326,7 +326,7 @@ async fn a_table_names_its_tenant_column_and_its_key(_app: Application) -> larav
 async fn a_statement_that_the_guard_passes_touches_one_tenant_at_most(
     _app: Application,
 ) -> laravel::Result<()> {
-    use laravel::db::sqlx::AssertSqlSafe;
+    use laravel::db::AssertSqlSafe;
 
     let taylor = seed().await?.id;
     central(|| {

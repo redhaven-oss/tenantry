@@ -3,7 +3,7 @@ members = ["crates/database-url", "crates/guard", "crates/host", "crates/macros"
 default-members = [".", "crates/database-url", "crates/guard", "crates/host", "crates/macros"]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -45,15 +45,15 @@ exclude = [
 ]
 
 [dependencies]
-laravel-rust = { version = "0.2", default-features = false, features = ["database"] }
-laravel-tenantry-database-url = { version = "0.3.1", path = "crates/database-url" }
-laravel-tenantry-guard = { version = "0.3.1", path = "crates/guard" }
-laravel-tenantry-host = { version = "0.3.1", path = "crates/host" }
-laravel-tenantry-macros = { version = "0.3.1", path = "crates/macros" }
+laravel-rust = { version = "0.3", default-features = false, features = ["database"] }
+laravel-tenantry-database-url = { version = "0.4.0", path = "crates/database-url" }
+laravel-tenantry-guard = { version = "0.4.0", path = "crates/guard" }
+laravel-tenantry-host = { version = "0.4.0", path = "crates/host" }
+laravel-tenantry-macros = { version = "0.4.0", path = "crates/macros" }
 # The framework has no public API that runs migrations on a chosen connection, so
 # `src/database.rs` uses this crate's migrator. `laravel-rust` pins the same version.
 form_urlencoded = "1"
-laravel_database = { package = "laravel-rust-database", version = "0.2", default-features = false }
+laravel_database = { package = "laravel-rust-database", version = "0.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -71,7 +71,7 @@ database-sqlite = ["laravel-rust/database-sqlite"]
 features = ["database-sqlite"]
 
 [dev-dependencies]
-laravel-rust = { version = "0.2", default-features = false, features = [
+laravel-rust = { version = "0.3", default-features = false, features = [
     "database-mysql",
     "database-postgres",
     "database-sqlite",
@@ -81,6 +81,8 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 stateright = "0.31"
 syn = { version = "2", features = ["full", "visit"] }
 tokio = { version = "1", features = ["macros", "time"] }
+tokio-postgres = "0.7"
+url = "2"
 
 # Each target: the library, the tests, and `build.rs`. The rules for the library alone are at the
 # top of `src/lib.rs`. `clippy.toml` holds the banned functions and types.
