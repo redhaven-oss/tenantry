@@ -346,6 +346,74 @@ async fn a_migration_that_rebuilds_a_tenant_table_runs_outside_central() -> lara
     deployment.run(app, test).await
 }
 
+laravel::db::migrations!(fn migrations_that_change = "tests/migrations/change");
+
+#[laravel::test]
+async fn a_migration_that_changes_a_column_of_a_tenant_table_runs_outside_central()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("comment");
+    let app = deployment
+        .configure()
+        .with_migrations(migrations_that_change())
+        .with_providers(|providers| {
+            providers.add(TenantryServiceProvider::new().tenant_model::<Project>());
+        })
+        .create();
+    let test = async |_| {
+        let connection = db::default_connection()?;
+        let driver = connection.driver();
+        let schema = || connection.schema();
+        let columns = schema().columns("projects").await?;
+        let column = |name: &str| columns.iter().find(|column| column.name == name).unwrap();
+        assert!(column("name").nullable);
+        let code = (driver != db::Driver::Sqlite).then(|| "Each project's code".to_owned());
+        assert_eq!(column("code").comment, code);
+
+        // The guard can't read two statements, so they run in `central`: a table's comment in
+        // `alter table` on MySQL and MariaDB, and on PostgreSQL the `alter sequence` that a change
+        // of `id` sends. PostgreSQL writes a table's comment with `comment on table`.
+        let describe = || {
+            schema().alter("projects", |table| {
+                table.comment("The projects of each tenant");
+            })
+        };
+        if matches!(driver, db::Driver::MySql | db::Driver::MariaDb) {
+            assert_stopped!(Error::Unchecked { .. }, [describe()]);
+            central(describe).await?;
+        } else {
+            describe().await?;
+        }
+        let change_the_key = || {
+            schema().alter("projects", |table| {
+                table.id().change();
+            })
+        };
+        if driver == db::Driver::Postgres {
+            assert_stopped!(Error::Unchecked { .. }, [change_the_key()]);
+            central(change_the_key).await?;
+        }
+
+        // In a tenant, a comment passes as the rest of the change does. SQLite copies each row of
+        // `projects` to change the column, and the guard stops that copy in a tenant.
+        let comment = || {
+            schema().alter("projects", |table| {
+                table.string("code").nullable().comment("The code").change();
+            })
+        };
+        if driver == db::Driver::Sqlite {
+            assert_stopped!(Error::Unscoped { .. }, [run(1, comment)]);
+        } else {
+            run(1, comment).await?;
+            let columns = schema().columns("projects").await?;
+            let code = columns.iter().find(|column| column.name == "code").unwrap();
+            assert_eq!(code.comment.as_deref(), Some("The code"));
+        }
+        Ok(())
+    };
+
+    deployment.run(app, test).await
+}
+
 #[laravel::test(app = common::create)]
 async fn a_query_with_the_tenant_runs(_app: Application) -> laravel::Result<()> {
     seed().await?;

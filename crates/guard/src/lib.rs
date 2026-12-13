@@ -222,6 +222,9 @@ impl Guard {
     /// Checks `sql`, which the code at `location` sends to a database of `driver`, as the tenant
     /// with the ID `tenant`. `None` is no tenant.
     ///
+    /// A statement that changes the schema passes, such as `alter table`, or `comment on` on
+    /// PostgreSQL.
+    ///
     /// A condition that compares the tenant column with a literal must name `tenant` as text, such
     /// as `tenant_id = '7'`. A number, such as `tenant_id = 7`, is stopped: MySQL and MariaDB
     /// compare it with a text column as a number, so it matches `07` and `7-b` too. A condition
@@ -328,15 +331,11 @@ impl<'a> Visitor for Checker<'a, '_> {
 
     fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<Stop<'a>> {
         match statement {
-            Statement::Query(_)
-            | Statement::CreateTable(_)
-            | Statement::CreateIndex(_)
-            | Statement::AlterTable(_)
-            | Statement::Drop { .. }
-            | Statement::Pragma { .. } => ControlFlow::Continue(()),
+            Statement::Query(_) | Statement::Pragma { .. } => ControlFlow::Continue(()),
             Statement::Insert(insert) => self.insert(insert),
             Statement::Update(update) => self.update(update),
             Statement::Delete(delete) => self.delete(delete),
+            _ if changes_the_schema(statement) => ControlFlow::Continue(()),
             _ => ControlFlow::Break((Violation::Unchecked, self.named)),
         }
     }
@@ -542,6 +541,7 @@ fn changes_the_schema(statement: &Statement) -> bool {
             | Statement::CreateIndex(_)
             | Statement::AlterTable(_)
             | Statement::Drop { .. }
+            | Statement::Comment { .. }
     )
 }
 
@@ -1233,6 +1233,52 @@ mod tests {
             "drop table projects",
         ] {
             assert!(!stopped(Driver::Sqlite, sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_comment_on_postgres_passes_as_a_schema_change() {
+        let closed = Guard::new(Vec::new()).close("projects");
+        for sql in [
+            r#"comment on column "projects"."name" is null"#,
+            r#"comment on column "public"."projects"."code" is E'Each project''s \\ code'"#,
+            r#"comment on table "projects" is E'The projects of each tenant'"#,
+        ] {
+            for tenant in [Some("1"), None] {
+                assert_eq!(violation(Driver::Postgres, tenant, sql), None, "{sql}");
+            }
+            assert_eq!(closed.closed(Driver::Postgres, sql), None, "{sql}");
+        }
+
+        let then = r#"comment on table "projects" is null; delete from "projects""#;
+        let stopped = violation(Driver::Postgres, None, then);
+        assert_eq!(stopped, Some(Violation::Query(Unscoped::Missing)));
+    }
+
+    #[test]
+    fn a_statement_that_the_guard_cant_read_stays_unchecked() {
+        for (driver, sql) in [
+            (Driver::Sqlite, "comment on table projects is 'x'"),
+            (Driver::MySql, "comment on table `projects` is 'x'"),
+            (Driver::MariaDb, "comment on table `projects` is 'x'"),
+            (
+                Driver::MySql,
+                "alter table `projects` comment = 'The projects of each tenant'",
+            ),
+            (
+                Driver::Postgres,
+                r#"alter sequence "projects_id_seq" as bigint"#,
+            ),
+            (
+                Driver::Postgres,
+                r#"alter sequence "projects_id_seq" restart with 100"#,
+            ),
+            (Driver::Postgres, r#"truncate table "projects""#),
+        ] {
+            for tenant in [Some("1"), None] {
+                let stopped = violation(driver, tenant, sql);
+                assert_eq!(stopped, Some(Violation::Unchecked), "{sql}");
+            }
         }
     }
 
