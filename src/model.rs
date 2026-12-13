@@ -40,6 +40,10 @@ use crate::tenant;
 /// The tenant column is `tenant_id`. `#[laravel_tenantry::tenant_model(column = team_id)]` names
 /// another field.
 ///
+/// Name the model with [`tenant_model`](crate::TenantryServiceProvider::tenant_model), so that the
+/// guard checks its table. Without the call, each statement on the table fails with
+/// [`Error::UnnamedTenantModel`](crate::Error::UnnamedTenantModel), in `central` too.
+///
 /// A model without `#[model(hooks)]` gets `hooks`, and a `creating` hook that sets the tenant
 /// column to the current tenant's ID. A value for the tenant column in the create's input doesn't
 /// override it. In [`central`](crate::central), and outside a tenant, the create fails with
@@ -301,4 +305,38 @@ impl<M, C: Into<Condition>> BitAnd<C> for TenantScope<M> {
             model: PhantomData,
         }
     }
+}
+
+#[doc(hidden)]
+pub struct TenantModelEntry {
+    model: &'static str,
+    table: &'static str,
+}
+
+impl TenantModelEntry {
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn of<M: TenantModel>() -> Self {
+        Self {
+            model: M::META.name,
+            table: M::META.table,
+        }
+    }
+}
+
+inventory::collect!(TenantModelEntry);
+
+pub(crate) fn tables() -> impl Iterator<Item = &'static str> {
+    inventory::iter::<TenantModelEntry>
+        .into_iter()
+        .map(|entry| entry.table)
+}
+
+pub(crate) fn of_table(table: &str) -> &'static str {
+    inventory::iter::<TenantModelEntry>
+        .into_iter()
+        .filter(|entry| entry.table.eq_ignore_ascii_case(table))
+        .map(|entry| entry.model)
+        .min()
+        .unwrap_or_default()
 }

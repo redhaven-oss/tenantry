@@ -1,11 +1,17 @@
 mod common;
 
+use std::panic::Location;
+
 use common::{Project, User, assert_stopped, names, panic_of, project, seed, statements};
 use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, col};
-use laravel::model::{create, model, row, update};
+use laravel::model::{Fill, create, model, row, update};
+use laravel::routing::RouteModel;
 use laravel::testing::prelude::*;
-use laravel_tenantry::{Error, TenantTable, TenantryServiceProvider, central, run, scope};
+use laravel_tenantry::{
+    Error, Ours, TenantCondition, TenantModel, TenantTable, TenantryServiceProvider, central, run,
+    scope,
+};
 use serde_json::json;
 
 fn tenant(id: i64) -> db::Condition {
@@ -66,10 +72,198 @@ async fn a_query_without_the_tenant_is_stopped_before_the_database(
     Ok(())
 }
 
+/// An application whose provider names no tenant table, so the guard knows `Project` only from its
+/// attribute.
+fn unnamed() -> Application {
+    common::with_provider(TenantryServiceProvider::new())
+}
+
+#[laravel::test(app = unnamed)]
+async fn a_tenant_model_that_the_provider_doesnt_name_is_stopped_before_the_database(
+    _app: Application,
+) -> laravel::Result<()> {
+    let taylor = create!(User { name: "Taylor" }).await?;
+    let statements = statements();
+    let each_use = async || {
+        assert_stopped!(
+            Error::UnnamedTenantModel {
+                model: "Project",
+                ..
+            },
+            [
+                Project::query().get(),
+                Project::find(3),
+                Project::query().update().name("Lost"),
+                Project::query().delete(),
+                Project::query().truncate(),
+                Project::ours().get(),
+                Project::query().filter(Project::scope()).count(),
+                taylor.projects().get(),
+                User::query().has(User::projects).get(),
+                Project::insert([row!(Project {
+                    tenant_id: 1,
+                    user_id: taylor.id,
+                    name: "Delta"
+                })]),
+                db::table("projects").get::<(i64,)>(),
+                db::query!("select * from projects").select(),
+            ]
+        );
+    };
+
+    run(1, &each_use).await;
+    central(&each_use).await;
+    each_use().await;
+    run(1, || async {
+        assert_stopped!(
+            Error::UnnamedTenantModel { .. },
+            [
+                create!(Project {
+                    user_id: taylor.id,
+                    name: "Delta"
+                }),
+                <Ours<Project> as RouteModel>::find(3),
+            ]
+        );
+    })
+    .await;
+
+    // On SQLite, `truncate` opens a transaction first.
+    let reached: Vec<_> = statements.lock().unwrap().drain(..).collect();
+    let reached = reached
+        .iter()
+        .filter(|sql| !["BEGIN", "ROLLBACK"].contains(&sql.as_str()));
+    assert_eq!(reached.count(), 0);
+    let error = Project::query().get().await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("add `.tenant_model::<Project>()` to the `TenantryServiceProvider`"),
+        "{error}"
+    );
+    // `get` doesn't pass on its caller, so the error names no line of the framework. `count` does.
+    let of_the_framework = "the statement of a framework function, such as a model's `get` or \
+                            `find`, uses `projects`";
+    assert!(error.to_string().starts_with(of_the_framework), "{error}");
+    let counted = Project::query().count().await.unwrap_err().to_string();
+    let here = format!("the statement at {}:", file!());
+    assert!(counted.starts_with(&here), "{counted}");
+    Ok(())
+}
+
+/// The error of a query that the guard stopped without a tenant condition: what the query has in
+/// its place, the place that the error names, and its message.
+fn unscoped<T: std::fmt::Debug>(
+    result: laravel::Result<T>,
+) -> (TenantCondition, &'static Location<'static>, String) {
+    let error = result.expect_err("the guard stops the query");
+    let Some(&Error::Unscoped {
+        condition,
+        location,
+        ..
+    }) = error.downcast_ref::<Error>()
+    else {
+        panic!("{error}");
+    };
+    (condition, location, error.to_string())
+}
+
+/// [`unscoped`], for a query at the line `line` of this file.
+fn unscoped_at<T: std::fmt::Debug>(
+    result: laravel::Result<T>,
+    line: u32,
+) -> (TenantCondition, &'static Location<'static>, String) {
+    let (condition, location, message) = unscoped(result);
+    assert_eq!((location.file(), location.line()), (file!(), line));
+    (condition, location, message)
+}
+
+/// Each way to leave out the tenant condition gets a message that names what the query has in
+/// its place, and the fix for it.
+#[laravel::test(app = common::create)]
+async fn the_error_of_an_unscoped_query_names_its_cause_and_its_fix(
+    _app: Application,
+) -> laravel::Result<()> {
+    seed().await?;
+    let gamma = project("Gamma").await?;
+    let before = Project::ours();
+    let in_central = central(|| async { Project::ours() }).await;
+    let in_run = "build the query in the closure of `laravel_tenantry::run`";
+    let loose = "with its `tenant_id` condition under `OR` or `NOT`, or other than \
+                 `tenant_id = <the tenant>`, so it can reach the rows of other tenants; join \
+                 `laravel_tenantry::scope` to the other conditions with `&`, or give it a \
+                 `filter` of its own";
+
+    run(1, || async {
+        let either = Project::query().filter(scope(Project::tenant_id) | Project::name.eq("Gamma"));
+        let (condition, at, message) = unscoped_at(either.count().await, line!());
+        assert_eq!(condition, TenantCondition::Loose);
+        assert_eq!(
+            message,
+            format!("the query at {at} uses the tenant table `projects` {loose}")
+        );
+        let neither = Project::query().filter(!scope(Project::tenant_id));
+        let (condition, at, message) = unscoped_at(neither.count().await, line!());
+        assert_eq!(condition, TenantCondition::Loose);
+        assert_eq!(
+            message,
+            format!("the query at {at} uses the tenant table `projects` {loose}")
+        );
+
+        let (condition, at, message) = unscoped_at(in_central.count().await, line!());
+        assert_eq!(condition, TenantCondition::EachRow);
+        assert_eq!(
+            message,
+            format!(
+                "the query at {at} uses the tenant table `projects` with `1 = 1` in place of a \
+                 `tenant_id` condition; `ours` and `scope` write `1 = 1` in `central`, so a query \
+                 built in `central` has it; {in_run}"
+            )
+        );
+        let (condition, at, message) = unscoped_at(before.count().await, line!());
+        assert_eq!(condition, TenantCondition::NoRow);
+        assert_eq!(
+            message,
+            format!(
+                "the query at {at} uses the tenant table `projects` with `0 = 1` in place of a \
+                 `tenant_id` condition; `ours` and `scope` write `0 = 1` outside both `run` and \
+                 `central`, so a query built before `run` has it; {in_run}"
+            )
+        );
+
+        let missing = "uses the tenant table `projects` without a `tenant_id` condition; start it \
+                       from the tenant model's `ours()`, such as `ours().find(id)` in place of \
+                       `find(id)`, or filter it with `laravel_tenantry::scope`, or run it in \
+                       `laravel_tenantry::central`";
+        let (condition, at, message) = unscoped_at(Project::query().count().await, line!());
+        assert_eq!(condition, TenantCondition::Missing);
+        assert_eq!(message, format!("the query at {at} {missing}"));
+        // `find` doesn't pass on its caller, so the framework gives a line of its own.
+        let (condition, at, found) = unscoped(Project::find(gamma).await);
+        assert_eq!(condition, TenantCondition::Missing);
+        assert_ne!(at.file(), file!());
+        assert_eq!(
+            found,
+            format!(
+                "the query of a framework function, such as a model's `get` or `find`, {missing}"
+            )
+        );
+        Ok(())
+    })
+    .await
+}
+
 #[laravel::test(app = common::create)]
 async fn a_statement_outside_a_tenant_is_stopped(_app: Application) -> laravel::Result<()> {
     seed().await?;
 
+    let read = Project::query().get().await.unwrap_err().to_string();
+    assert_eq!(
+        read,
+        "the statement of a framework function, such as a model's `get` or `find`, uses the \
+         tenant table `projects`, but no tenant is active; run it in `laravel_tenantry::run`, \
+         or in `laravel_tenantry::central`"
+    );
     assert_stopped!(
         Error::Outside { .. },
         [
@@ -141,6 +335,135 @@ async fn a_model_that_was_read_saves_and_deletes_itself(_app: Application) -> la
         Ok(())
     })
     .await
+}
+
+/// A form that fills a project, such as the input of a request.
+#[derive(Fill)]
+#[fills(Project)]
+struct ProjectForm {
+    tenant_id: i64,
+    name: String,
+}
+
+/// The guard stops each update that sets the tenant column, so it relies on a save that writes
+/// only the columns that changed.
+#[laravel::test(app = common::create)]
+async fn a_model_read_through_ours_saves_and_deletes_itself(
+    _app: Application,
+) -> laravel::Result<()> {
+    seed().await?;
+    let alpha = project("Alpha").await?;
+    let unchanged = "\nA save of a model whose tenant column didn't change was stopped. The framework \
+                     now writes a column that didn't change, so the guard can't tell a save from an \
+                     update that moves a row. Change the rule of `sets` in crates/guard/src/lib.rs, \
+                     and the README's section on the guard.\n";
+
+    run(1, || async {
+        let mut alpha = Project::ours().find_or_fail(alpha).await?;
+        update!(alpha { name: "Aleph" }).await?;
+        update!(alpha {
+            tenant_id: 1,
+            name: "Alef"
+        })
+        .await
+        .expect(unchanged);
+        let form = ProjectForm {
+            tenant_id: 1,
+            name: "Alpha".into(),
+        };
+        alpha.update().fill(form).await.expect(unchanged);
+        assert_eq!(names().await?, ["Alpha", "Beta", "Gamma"]);
+        alpha.delete().await?;
+        assert_eq!(names().await?, ["Beta", "Gamma"]);
+        Ok(())
+    })
+    .await
+}
+
+/// A row stays with its tenant. Outside `central`, an update can't set the tenant column, whatever
+/// the value. Nor can the update of an upsert.
+#[laravel::test(app = common::create)]
+async fn an_update_that_sets_the_tenant_column_is_stopped_before_the_database(
+    _app: Application,
+) -> laravel::Result<()> {
+    let taylor = seed().await?.id;
+    let (alpha, gamma) = (project("Alpha").await?, project("Gamma").await?);
+    let to_tenant_2 = || {
+        Project::query()
+            .filter(Project::id.eq(alpha))
+            .update()
+            .tenant_id(2)
+    };
+    let tenants = || {
+        central(|| {
+            Project::query()
+                .order_by(Project::id)
+                .pluck(Project::tenant_id)
+        })
+    };
+
+    run(1, || async {
+        let mut model = Project::ours().find_or_fail(alpha).await?;
+        let statements = statements();
+        let row = |name| {
+            row!(Project {
+                id: alpha,
+                tenant_id: 2,
+                user_id: taylor,
+                name
+            })
+        };
+        let form = ProjectForm {
+            tenant_id: 2,
+            name: "Alpha".into(),
+        };
+        assert_stopped!(
+            Error::MovesRows { .. },
+            [
+                Project::ours().update().tenant_id(2),
+                Project::ours().update_values(db::values! { tenant_id: 2 }),
+                to_tenant_2(),
+                Project::query()
+                    .filter(Project::id.eq(gamma))
+                    .update()
+                    .tenant_id(1),
+                update!(model { tenant_id: 2 }),
+                model.update().fill(form),
+                Project::upsert([row("Alpha")], [Project::id], [Project::tenant_id]),
+                Project::upsert(
+                    [row("Alpha")],
+                    [Project::id],
+                    (Project::name, Project::tenant_id)
+                ),
+            ]
+        );
+        let error = Project::ours().update().tenant_id(2).await.unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("sets `tenant_id` of the tenant table `projects` in an update")
+                && message.contains("move the rows in `laravel_tenantry::central`"),
+            "{message}"
+        );
+        let reached = statements.lock().unwrap().clone();
+        let transaction = ["BEGIN", "ROLLBACK", "COMMIT"];
+        assert!(
+            reached
+                .iter()
+                .all(|sql| transaction.contains(&sql.as_str())),
+            "{reached:?}"
+        );
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    assert_eq!(tenants().await?, [1, 1, 2]);
+
+    assert_eq!(central(to_tenant_2).await?, 1);
+    assert_eq!(tenants().await?, [2, 1, 2]);
+    let names = run(2, || {
+        Project::ours().order_by(Project::id).pluck(Project::name)
+    });
+    assert_eq!(names.await?, ["Alpha", "Gamma"]);
+    Ok(())
 }
 
 #[laravel::test(app = common::create)]
@@ -303,8 +626,15 @@ async fn a_table_names_its_tenant_column_and_its_key(_app: Application) -> larav
         let error = Document::query().get().await.unwrap_err();
         assert!(error.to_string().contains("without a `team_id` condition"));
         let stray = db::table("documents").insert(db::values! { uuid: "b", title: "Stray" });
-        let error = stray.await.unwrap_err();
-        assert!(error.to_string().contains("sets no `team_id`"));
+        let error = stray.await.unwrap_err().to_string();
+        assert!(
+            error.ends_with(
+                "into the tenant table `documents` sets no `team_id`; set it to the tenant's ID, \
+                 which `laravel_tenantry::id` returns, or create the row with `create!` of a tenant \
+                 model, which sets it"
+            ),
+            "{error}"
+        );
 
         update!(plan { title: "Final" }).await?;
         assert_eq!(ours().pluck(Document::title).await?, ["Final"]);
@@ -356,8 +686,8 @@ async fn a_query_of_another_tenant_is_stopped_for_a_text_id(
     _app: Application,
 ) -> laravel::Result<()> {
     let taylor = seed().await?;
-    let ids = ["Gamma", "a-b_C9", "-", "--", "007", "7", "07", "7-b", "7e0"];
-    let rows = ids[1..].iter().map(|&name| {
+    let ids = ["delta", "a-b_c9", "-", "--", "007", "7", "07", "7-b", "7e0"];
+    let rows = ids.iter().map(|&name| {
         row!(Project {
             tenant_id: 3,
             user_id: taylor.id,
@@ -371,10 +701,10 @@ async fn a_query_of_another_tenant_is_stopped_for_a_text_id(
         let names = run(common::tenant_id(id), || ours().pluck(Project::name)).await?;
         assert_eq!(names, [id]);
     }
-    let built = run(common::tenant_id("Gamma"), || async { ours() }).await;
+    let built = run(common::tenant_id("delta"), || async { ours() }).await;
     assert_stopped!(
         Error::OtherTenant { .. },
-        [run(common::tenant_id("Alpha"), || built.get())]
+        [run(common::tenant_id("epsilon"), || built.get())]
     );
     Ok(())
 }
@@ -390,10 +720,11 @@ async fn each_character_of_an_id_reads_back_from_the_sql(_app: Application) -> l
         .collect();
     assert_eq!(
         characters.len(),
-        64,
+        38,
         "\nAn ID can hold a new character. `TenantId::literal` in src/tenant.rs writes an ID into \
          the SQL with no escape. Check that the new character needs none in a quoted literal on \
-         each database, then change this number.\n"
+         each database, and that the default collations of MySQL and MariaDB compare it equal to \
+         no other character, as they do `A` and `a`. Then change this number.\n"
     );
     let rows = characters.iter().map(|name| {
         row!(Project {
@@ -407,11 +738,7 @@ async fn each_character_of_an_id_reads_back_from_the_sql(_app: Application) -> l
 
     for id in &characters {
         let names = run(common::tenant_id(id), || ours().pluck(Project::name)).await?;
-        // MySQL and MariaDB compare text without its case.
-        assert!(
-            !names.is_empty() && names.iter().all(|name| name.eq_ignore_ascii_case(id)),
-            "the ID {id:?} read {names:?}"
-        );
+        assert_eq!(names, [id.as_str()], "the ID {id:?}");
     }
     Ok(())
 }

@@ -62,6 +62,9 @@ const CHECKED: [&str; 8] = [
 /// It implements `laravel_tenantry::TenantModel` for the model. The tenant column is `tenant_id`,
 /// and `#[laravel_tenantry::tenant_model(column = team_id)]` names another field.
 ///
+/// It adds the model to the tenant models of the application. When the application boots, the
+/// provider closes the table of each one that it doesn't name.
+///
 /// A model without `#[model(hooks)]` gets `hooks`, and an `impl Hooks` whose `creating` sets the
 /// tenant column to the current tenant's ID. A model with `#[model(hooks)]` keeps its own
 /// `impl Hooks`, and marks it with `#[laravel_tenantry::hooks]`.
@@ -176,6 +179,10 @@ fn tenant_model_of(args: Tokens, item: Tokens) -> syn::Result<Tokens> {
             fn ours() -> ::laravel::db::Builder<Self> {
                 Self::query().filter(<Self as ::laravel_tenantry::TenantModel>::scope())
             }
+        }
+
+        ::laravel_tenantry::__private::inventory::submit! {
+            ::laravel_tenantry::__private::TenantModelEntry::of::<#name>()
         }
 
         #hooks

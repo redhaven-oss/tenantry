@@ -121,8 +121,13 @@ pub struct TenantLeft {
     pub id: TenantId,
 }
 
-/// A tenant's ID: 1 to 63 letters, digits, `-`, or `_`. It is text that can name a database, so
-/// `007` and `7` are two tenants.
+/// A tenant's ID: 1 to 63 lower case letters, digits, `-`, or `_`. It is text that can name a
+/// database, so `007` and `7` are two tenants.
+///
+/// An ID has no upper case letter. MySQL and MariaDB compare text without case by default. So do
+/// their database names on some systems, and the file systems of macOS and Windows. So no two
+/// tenants differ only in case, and a tenant column that compares text without case still reads
+/// only its tenant's rows.
 ///
 /// Each function that takes a tenant's ID takes a `TenantId` or an integer. Text becomes a
 /// `TenantId` with `parse`, which checks it once:
@@ -150,15 +155,18 @@ impl TenantId {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidId`] when `text` isn't 1 to 63 letters, digits, `-`, or `_`.
+    /// Returns [`Error::InvalidId`] when `text` isn't 1 to 63 lower case letters, digits, `-`, or
+    /// `_`.
     pub fn new(text: &str) -> Result<Self, Error> {
-        let names_a_database =
-            |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_';
-        if text.is_empty() || text.len() > Self::MAX_LENGTH || !text.bytes().all(names_a_database) {
+        if text.is_empty() || text.len() > Self::MAX_LENGTH || !text.bytes().all(Self::can_hold) {
             return Err(Error::InvalidId);
         }
 
         Ok(Self(text.into()))
+    }
+
+    fn can_hold(byte: u8) -> bool {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
     }
 
     /// Returns the ID as text.
@@ -198,7 +206,7 @@ impl TenantId {
 
     #[expect(
         clippy::disallowed_types,
-        reason = "an ID has only letters, digits, `-`, and `_`, so its literal needs no escape"
+        reason = "an ID has only lower case letters, digits, `-`, and `_`, so its literal needs no escape"
     )]
     fn literal(&self) -> db::Raw {
         use laravel::db::AssertSqlSafe;
