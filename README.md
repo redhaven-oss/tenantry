@@ -382,7 +382,9 @@ impl Hooks for Project {
 
 ### The guard
 
-`scope` is easy to forget, so Tenantry checks each statement before it reaches the database. A statement on a tenant table must compare `tenant_id` with the current tenant's ID, and an insert must set it. A statement that doesn't fails with a `laravel_tenantry::Error` that names the table and the line of your code.
+`scope` is easy to forget, so Tenantry checks each statement before it reaches the database. A statement on a tenant table must compare `tenant_id` with the current tenant's ID, and an insert must set it. A statement that doesn't fails with a `laravel_tenantry::Error` that names the table.
+
+The error names the line of your code that built the statement, as the framework gives it. Some framework functions don't pass on that line, such as a model's `get`, `first`, `find`, `fresh`, and `refresh`. For them, the error says that a framework function sent the statement.
 
 The guard reads only `tenant_id = <the tenant>` joined to the rest of the conditions with `AND`. Under `OR` or `NOT`, the tenant condition can match the rows of other tenants. So `.filter(scope(Project::tenant_id) | Project::name.eq("Alpha"))` fails with `Error::Unscoped`, and its `condition` is `TenantCondition::Loose`. Join `scope` to the other conditions with `&`, or give it a `filter` of its own.
 

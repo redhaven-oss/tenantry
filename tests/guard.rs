@@ -104,6 +104,7 @@ async fn the_error_of_an_unscoped_query_names_its_cause_and_its_fix(
     _app: Application,
 ) -> laravel::Result<()> {
     seed().await?;
+    let gamma = project("Gamma").await?;
     let before = Project::ours();
     let in_central = central(|| async { Project::ours() }).await;
     let in_run = "build the query in the closure of `laravel_tenantry::run`";
@@ -156,6 +157,16 @@ async fn the_error_of_an_unscoped_query_names_its_cause_and_its_fix(
         let (condition, at, message) = unscoped_at(Project::query().count().await, line!());
         assert_eq!(condition, TenantCondition::Missing);
         assert_eq!(message, format!("the query at {at} {missing}"));
+        // `find` doesn't pass on its caller, so the framework gives a line of its own.
+        let (condition, at, found) = unscoped(Project::find(gamma).await);
+        assert_eq!(condition, TenantCondition::Missing);
+        assert_ne!(at.file(), file!());
+        assert_eq!(
+            found,
+            format!(
+                "the query of a framework function, such as a model's `get` or `find`, {missing}"
+            )
+        );
         Ok(())
     })
     .await
@@ -165,6 +176,13 @@ async fn the_error_of_an_unscoped_query_names_its_cause_and_its_fix(
 async fn a_statement_outside_a_tenant_is_stopped(_app: Application) -> laravel::Result<()> {
     seed().await?;
 
+    let read = Project::query().get().await.unwrap_err().to_string();
+    assert_eq!(
+        read,
+        "the statement of a framework function, such as a model's `get` or `find`, uses the \
+         tenant table `projects`, but no tenant is active; run it in `laravel_tenantry::run`, \
+         or in `laravel_tenantry::central`"
+    );
     assert_stopped!(
         Error::Outside { .. },
         [
