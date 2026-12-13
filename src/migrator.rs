@@ -142,8 +142,8 @@ async fn run_in_batch(
                 record(tx, name, batch).await
             };
             if connection.driver() == Driver::Sqlite {
-                let as_the_framework_rebuilds_a_table_of_sqlite = connection.schema();
-                as_the_framework_rebuilds_a_table_of_sqlite
+                let a_rebuilt_table_keeps_the_rows_that_refer_to_it = connection.schema();
+                a_rebuilt_table_keeps_the_rows_that_refer_to_it
                     .without_foreign_key_constraints(both_commit_together)
                     .await
             } else {
