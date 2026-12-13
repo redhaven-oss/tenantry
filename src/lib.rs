@@ -556,7 +556,8 @@ pub enum Error {
         /// The length of the longest name that the server keeps.
         limit: usize,
     },
-    /// A statement used a tenant table outside both [`run`] and [`central`].
+    /// A statement used a tenant table outside both [`run`] and [`central`]. A statement that the
+    /// guard can't check fails with [`Error::Unchecked`] instead.
     #[error(
         "the statement {} uses the tenant table `{table}`, but no tenant is active; run it in \
          `laravel_tenantry::run`, or in `laravel_tenantry::central`",
@@ -640,7 +641,8 @@ pub enum Error {
         /// a function that doesn't pass on its caller, such as a model's `find`.
         location: &'static Location<'static>,
     },
-    /// A statement on a tenant table can't be checked for a tenant, such as a `truncate`.
+    /// A statement on a tenant table can't be checked for a tenant, such as a `truncate`. It fails
+    /// in [`run`], and outside both [`run`] and [`central`].
     #[error(
         "the statement {} on the tenant table `{table}` can't be checked for a tenant; run it in \
          `laravel_tenantry::central`",
