@@ -566,8 +566,8 @@ pub enum Error {
         location: &'static Location<'static>,
     },
     /// A read, update, or delete of a tenant table had no condition on its tenant column that
-    /// the guard reads as the tenant. The message names what the query has in its place, and the
-    /// fix for it.
+    /// the guard reads as the tenant. So did an upsert or a replace that finds its row by a unique
+    /// key. The message names what the query has in its place, and the fix for it.
     #[error(
         "the query {} uses the tenant table `{table}` {}",
         guard::At(.location),
