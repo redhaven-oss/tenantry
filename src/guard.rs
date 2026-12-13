@@ -1,12 +1,32 @@
 //! The guard on each statement: the check of `laravel_tenantry_guard`, in the scope of the work
 //! that sends the statement.
 
+use std::fmt;
+use std::panic::Location;
+
 use laravel::db::{self, QueryInfo};
-use laravel_tenantry_guard::{Driver, Stopped, Violation};
+use laravel_tenantry_guard::{Driver, Stopped, Unscoped, Violation};
 pub use laravel_tenantry_guard::{Guard, TenantTable};
 
 use crate::Error;
 use crate::tenant::Scope;
+
+/// What a query of a tenant table has in place of the tenant condition. [`Error::Unscoped`]
+/// names it, with its fix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TenantCondition {
+    /// No condition on the tenant column, as in `Project::query()` and `Project::find(id)`.
+    Missing,
+    /// A condition on the tenant column under `OR` or `NOT`, or other than
+    /// `tenant_id = <the tenant>`. It can match the rows of other tenants.
+    Loose,
+    /// `1 = 1`, which [`scope`](crate::scope) writes in [`central`](crate::central). A query built
+    /// in `central` has it.
+    EachRow,
+    /// `0 = 1`, which [`scope`](crate::scope) writes outside both [`run`](crate::run) and
+    /// [`central`](crate::central). A query built before `run` has it.
+    NoRow,
+}
 
 pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
     let scope = Scope::current();
@@ -33,10 +53,16 @@ pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
     let location = query.location;
     Err(match (violation, scope) {
         (_, None) => Error::Outside { table, location },
-        (Violation::Query, _) => Error::Unscoped {
+        (Violation::Query(unscoped), _) => Error::Unscoped {
             table,
             column,
             location,
+            condition: match unscoped {
+                Unscoped::Missing => TenantCondition::Missing,
+                Unscoped::Loose => TenantCondition::Loose,
+                Unscoped::EachRow => TenantCondition::EachRow,
+                Unscoped::NoRow => TenantCondition::NoRow,
+            },
         },
         (Violation::OtherTenant, _) => Error::OtherTenant {
             table,
@@ -56,4 +82,95 @@ pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
         (Violation::Unchecked, _) => Error::Unchecked { table, location },
     }
     .into())
+}
+
+pub(crate) fn unscoped(condition: TenantCondition, column: &str) -> String {
+    let in_run = "build the query in the closure of `laravel_tenantry::run`";
+    match condition {
+        TenantCondition::Missing => format!(
+            "without a `{column}` condition; start it from the tenant model's `ours()`, such as \
+             `ours().find(id)` in place of `find(id)`, or filter it with `laravel_tenantry::scope`, \
+             or run it in `laravel_tenantry::central`"
+        ),
+        TenantCondition::Loose => format!(
+            "with its `{column}` condition under `OR` or `NOT`, or other than \
+             `{column} = <the tenant>`, so it can reach the rows of other tenants; join \
+             `laravel_tenantry::scope` to the other conditions with `&`, or give it a `filter` of \
+             its own"
+        ),
+        TenantCondition::EachRow => format!(
+            "with `1 = 1` in place of a `{column}` condition; `ours` and `scope` write `1 = 1` in \
+             `central`, so a query built in `central` has it; {in_run}"
+        ),
+        TenantCondition::NoRow => format!(
+            "with `0 = 1` in place of a `{column}` condition; `ours` and `scope` write `0 = 1` \
+             outside both `run` and `central`, so a query built before `run` has it; {in_run}"
+        ),
+    }
+}
+
+pub(crate) struct At(pub(crate) &'static Location<'static>);
+
+impl fmt::Display for At {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if in_the_framework(self.0.file()) {
+            formatter.write_str("of a framework function, such as a model's `get` or `find`,")
+        } else {
+            write!(formatter, "at {}", self.0)
+        }
+    }
+}
+
+fn in_the_framework(file: &str) -> bool {
+    let folders: Vec<&str> = file.split(['/', '\\']).collect();
+    let package = folders
+        .iter()
+        .rposition(|folder| *folder == "src")
+        .and_then(|src| folders.get(src.checked_sub(1)?));
+    package.is_some_and(|package| named(package, "laravel-rust"))
+        || folders.iter().any(|folder| named(folder, "rust-framework"))
+}
+
+fn named(folder: &str, name: &str) -> bool {
+    folder
+        .strip_prefix(name)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::in_the_framework;
+
+    #[test]
+    fn a_file_of_a_package_of_the_framework_is_in_the_framework() {
+        for file in [
+            "/home/a/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/laravel-rust-database-0.3.0/src/model/query.rs",
+            "/home/a/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/laravel-rust-0.3.0/src/testing/database.rs",
+            r"C:\Users\a\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\laravel-rust-database-0.3.0\src\model\query.rs",
+            "laravel-rust-database-0.3.0/src/model/query.rs",
+            "vendor/laravel-rust-database/src/model/query.rs",
+            "vendor/laravel-rust/src/testing/database.rs",
+            "/home/a/.cargo/git/checkouts/rust-framework-5f1c2a9b3d4e6f70/6b8dcc1/crates/database/src/model/query.rs",
+            "target/canary/rust-framework/crates/database/src/model/query.rs",
+            "target/canary/rust-framework/src/testing/database.rs",
+        ] {
+            assert!(in_the_framework(file), "{file}");
+        }
+    }
+
+    #[test]
+    fn a_file_of_the_application_or_of_another_package_isnt_in_the_framework() {
+        for file in [
+            "tests/guard.rs",
+            "src/http/handlers.rs",
+            "crates/billing/src/lib.rs",
+            "/home/a/Code/laravel-rust/shared/src/lib.rs",
+            "/home/a/laravel-rustacean/src/lib.rs",
+            "/home/a/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/laravel-tenantry-0.5.0/src/binding.rs",
+            "/home/a/Code/rust-frameworks/app/src/main.rs",
+            "src",
+        ] {
+            assert!(!in_the_framework(file), "{file}");
+        }
+    }
 }

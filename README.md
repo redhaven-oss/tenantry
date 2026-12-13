@@ -328,7 +328,7 @@ let query = run(1, || async { Project::ours() }).await;
 run(2, || query.get()).await?;
 ```
 
-A query built before `run` has no `tenant_id` condition, so the guard stops it with `Error::Unscoped`. The error names that cause, and says to build the query in the closure of `run`.
+Outside both `run` and `central`, `ours` and `scope` write `0 = 1`, and in `central` they write `1 = 1`. So a query built before `run`, or built in `central` and run in a tenant, has no `tenant_id` condition, and the guard stops it with `Error::Unscoped`. The error names the `0 = 1` or the `1 = 1`, and says to build the query in the closure of `run`.
 
 `scope` writes the tenant's ID into the SQL as text, as `tenant_id = '7'` or `tenant_id = 'acme'`. Each database compares the text with a text column as text, and with an integer column as the integer. So a query built in one tenant names that tenant. In another tenant, the guard stops it with `Error::OtherTenant`, which says to build the query in the closure of `run`.
 
@@ -382,7 +382,11 @@ impl Hooks for Project {
 
 ### The guard
 
-`scope` is easy to forget, so Tenantry checks each statement before it reaches the database. A statement on a tenant table must compare `tenant_id` with the current tenant's ID, and an insert must set it. A statement that doesn't fails with a `laravel_tenantry::Error` that names the table and the line of your code.
+`scope` is easy to forget, so Tenantry checks each statement before it reaches the database. A statement on a tenant table must compare `tenant_id` with the current tenant's ID, and an insert must set it. A statement that doesn't fails with a `laravel_tenantry::Error` that names the table, the cause, and its fix.
+
+The error names the line of your code that built the statement, as the framework gives it. Some framework functions don't pass on that line, such as a model's `get`, `first`, `find`, `fresh`, and `refresh`. For them, the error says that a framework function sent the statement.
+
+The guard reads only `tenant_id = <the tenant>` joined to the rest of the conditions with `AND`. Under `OR` or `NOT`, the tenant condition can match the rows of other tenants. So `.filter(scope(Project::tenant_id) | Project::name.eq("Alpha"))` fails with `Error::Unscoped`, and its `condition` is `TenantCondition::Loose`. Join `scope` to the other conditions with `&`, or give it a `filter` of its own.
 
 The guard reads the ID in the SQL. A condition of another tenant, such as `tenant_id = '2'` in tenant 1, fails with `Error::OtherTenant`. So does a number, such as `tenant_id = 1`: MySQL and MariaDB compare a number with a text column as a number, so `1` matches `01` and `1-b` too. The SQL doesn't hold a bound value, so the guard passes a condition with one, such as `Project::tenant_id.eq(id)`. Write the condition with `scope`, which the guard can check.
 

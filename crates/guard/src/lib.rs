@@ -25,6 +25,7 @@
 )]
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::ops::ControlFlow;
 use std::panic::Location;
 use std::sync::{Mutex, PoisonError};
@@ -32,8 +33,8 @@ use std::sync::{Mutex, PoisonError};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, Delete, Expr, FromTable, Ident, Insert,
     JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OnConflict, OnConflictAction,
-    OnInsert, Select, Statement, TableFactor, TableObject, TableWithJoins, UnaryOperator, Update,
-    UpdateTableFromKind, Value, ValueWithSpan, Visit, Visitor,
+    OnInsert, Query, Select, Statement, TableFactor, TableObject, TableWithJoins, UnaryOperator,
+    Update, UpdateTableFromKind, Value, ValueWithSpan, Visit, Visitor,
 };
 use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
@@ -109,8 +110,9 @@ impl From<String> for TenantTable {
 /// What a statement did wrong.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Violation {
-    /// It reads or writes rows of a tenant table without the tenant condition.
-    Query,
+    /// It reads or writes rows of a tenant table without the tenant condition. [`Unscoped`] says
+    /// what it has in its place.
+    Query(Unscoped),
     /// It compares the tenant column with a literal that isn't the ID of the current tenant as
     /// text, such as the ID of another tenant, or a number.
     OtherTenant,
@@ -121,6 +123,21 @@ pub enum Violation {
     Move,
     /// It names a tenant table, and the guard can't parse it.
     Unchecked,
+}
+
+/// What a statement has in place of the tenant condition of a tenant table. The guard reads it in
+/// the conditions of the table's own query, and not in a query inside them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unscoped {
+    /// No condition on the tenant column.
+    Missing,
+    /// A condition on the tenant column, but not `column = value` joined to the rest with `AND`,
+    /// such as one under `OR` or `NOT`.
+    Loose,
+    /// `1 = 1`, which each row meets.
+    EachRow,
+    /// `0 = 1`, which no row meets. It comes before `1 = 1`.
+    NoRow,
 }
 
 /// A statement that the guard stopped: what it did wrong, and to which tenant table.
@@ -374,7 +391,18 @@ impl<'a> Checker<'a, '_> {
                     .is_some_and(|created| std::ptr::eq(created, table));
             let keyed = by_key && !values(&table.key).is_empty();
             if tenants.is_empty() && !keyed {
-                return ControlFlow::Break((Violation::Query, table));
+                let mut found = Found {
+                    column: &table.column,
+                    source,
+                    sole,
+                    nested: 0,
+                    named: false,
+                    constant: None,
+                };
+                for condition in [selection, source.on].into_iter().flatten() {
+                    let ControlFlow::Continue(()) = condition.visit(&mut found);
+                }
+                return ControlFlow::Break((Violation::Query(found.unscoped()), table));
             }
         }
 
@@ -386,6 +414,74 @@ impl<'a> Checker<'a, '_> {
         self.tables
             .iter()
             .find(|table| table.name.eq_ignore_ascii_case(name))
+    }
+}
+
+struct Found<'s> {
+    column: &'s str,
+    source: &'s Source<'s>,
+    sole: bool,
+    nested: usize,
+    named: bool,
+    constant: Option<Unscoped>,
+}
+
+impl Found<'_> {
+    fn unscoped(&self) -> Unscoped {
+        let named = if self.named {
+            Unscoped::Loose
+        } else {
+            Unscoped::Missing
+        };
+        self.constant.unwrap_or(named)
+    }
+}
+
+impl Visitor for Found<'_> {
+    type Break = Infallible;
+
+    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<Infallible> {
+        self.nested += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<Infallible> {
+        self.nested -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Infallible> {
+        if self.nested == 0 {
+            self.named |= refers(expr, self.column, self.source, self.sole);
+            match numbers(expr) {
+                Some(("1", "1")) => self.constant = self.constant.or(Some(Unscoped::EachRow)),
+                Some(("0", "1")) => self.constant = Some(Unscoped::NoRow),
+                _ => {}
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn numbers(expr: &Expr) -> Option<(&str, &str)> {
+    let Expr::BinaryOp {
+        left,
+        op: BinaryOperator::Eq,
+        right,
+    } = expr
+    else {
+        return None;
+    };
+    Some((number(left)?, number(right)?))
+}
+
+fn number(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Value(ValueWithSpan {
+            value: Value::Number(number, _),
+            ..
+        }) => Some(number),
+        _ => None,
     }
 }
 
@@ -957,7 +1053,87 @@ mod tests {
         for condition in ["tenant_id = -'1'", "tenant_id = +1"] {
             let sql = format!("select * from projects where {condition}");
             let stopped = violation(Driver::Sqlite, Some("1"), &sql);
-            assert_eq!(stopped, Some(Violation::Query), "{sql}");
+            assert_eq!(stopped, Some(Violation::Query(Unscoped::Loose)), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_stopped_query_names_what_it_has_in_place_of_the_tenant_condition() {
+        for (unscoped, sql) in [
+            (Unscoped::Missing, "select * from projects"),
+            (Unscoped::Missing, "select * from projects where id = ?"),
+            (
+                Unscoped::Missing,
+                "select * from projects where id in (select parent_id from projects where tenant_id = '1')",
+            ),
+            (
+                Unscoped::Missing,
+                "select * from users inner join projects on projects.user_id = users.id where tenant_id = '1'",
+            ),
+            (
+                Unscoped::Missing,
+                "select * from projects, users where users.tenant_id = '1'",
+            ),
+            (Unscoped::Missing, "select * from projects where 1 = 2"),
+            (Unscoped::Missing, "select * from projects where 1 = 0"),
+            (Unscoped::Missing, "select * from projects where '1' = '1'"),
+            (
+                Unscoped::Missing,
+                "select * from projects where id in (select id from users where 1 = 1)",
+            ),
+            (
+                Unscoped::Loose,
+                "select * from projects where tenant_id = '1' or name = ?",
+            ),
+            (
+                Unscoped::Loose,
+                "select * from projects where not (tenant_id = '1')",
+            ),
+            (
+                Unscoped::Loose,
+                "select * from projects where tenant_id in ('1', '2')",
+            ),
+            (
+                Unscoped::Loose,
+                "select * from projects where (tenant_id = '1' or tenant_id = '2')",
+            ),
+            (
+                Unscoped::Loose,
+                "select * from projects where exists (select 1 from users) or tenant_id = '1'",
+            ),
+            (
+                Unscoped::Loose,
+                "select * from users inner join projects on projects.user_id = users.id or projects.tenant_id = '1'",
+            ),
+            (
+                Unscoped::Loose,
+                "update projects set name = ? where id = ? or tenant_id = '1'",
+            ),
+            (Unscoped::EachRow, "select * from projects where 1 = 1"),
+            (
+                Unscoped::EachRow,
+                "select * from projects where 1 = 1 and tenant_id <> '2'",
+            ),
+            (
+                Unscoped::EachRow,
+                "select * from users where exists (select * from projects where 1 = 1 and projects.user_id = users.id)",
+            ),
+            (Unscoped::NoRow, "select * from projects where 0 = 1"),
+            (
+                Unscoped::NoRow,
+                "select * from projects where 0 = 1 or name = ?",
+            ),
+            (
+                Unscoped::NoRow,
+                "select * from projects where 1 = 1 and 0 = 1",
+            ),
+            (
+                Unscoped::NoRow,
+                "select * from projects where 0 = 1 and 1 = 1",
+            ),
+        ] {
+            let stopped = violation(Driver::Sqlite, Some("1"), sql);
+            assert_eq!(stopped, Some(Violation::Query(unscoped)), "{sql}");
         }
     }
 
@@ -1005,7 +1181,7 @@ mod tests {
 
         const TENANTS: [Option<&str>; 5] = [Some("1"), Some("-1"), Some("acme"), Some("2"), None];
 
-        const LOOSE: [&str; 10] = [
+        const LOOSE: [&str; 11] = [
             "{q}tenant_id <> {v}",
             "{q}tenant_id > {v}",
             "{q}tenant_id IN ({v}, {v})",
@@ -1015,6 +1191,7 @@ mod tests {
             "{q}name = {v}",
             "{q}id > {v}",
             "1 = 1",
+            "0 = 1",
             "name = 'projects'",
         ];
 
@@ -1042,6 +1219,16 @@ mod tests {
                     _ => vec![self],
                 }
             }
+
+            fn atoms(&self) -> Vec<Atom> {
+                match self {
+                    Self::Atom(atom) => vec![*atom],
+                    Self::Nested(inner) | Self::Not(inner) => inner.atoms(),
+                    Self::And(left, right) | Self::Or(left, right) => {
+                        [left.atoms(), right.atoms()].concat()
+                    }
+                }
+            }
         }
 
         #[derive(Clone, Debug)]
@@ -1063,11 +1250,13 @@ mod tests {
         }
 
         impl Statement {
-            fn passes(&self) -> bool {
+            fn violation(&self) -> Option<Violation> {
                 let (write, alias) = match &self.kind {
-                    _ if !self.tenant => return true,
-                    Kind::Insert(columns) => return columns.contains(&"tenant_id"),
-                    Kind::Update { moves: true } => return false,
+                    _ if !self.tenant => return None,
+                    Kind::Insert(columns) => {
+                        return (!columns.contains(&"tenant_id")).then_some(Violation::Insert);
+                    }
+                    Kind::Update { moves: true } => return Some(Violation::Move),
                     Kind::Select { alias } => (false, *alias),
                     Kind::Update { moves: false } | Kind::Delete => (true, false),
                 };
@@ -1090,10 +1279,38 @@ mod tests {
                     .iter()
                     .any(|value| self.names_another_tenant(*value))
                 {
-                    return false;
+                    return Some(Violation::OtherTenant);
+                }
+                if !tenants.is_empty() || (write && keyed) {
+                    return None;
                 }
 
-                !tenants.is_empty() || (write && keyed)
+                Some(Violation::Query(self.unscoped(alias)))
+            }
+
+            fn unscoped(&self, alias: bool) -> Unscoped {
+                let atoms = self.condition.as_ref().map_or_default(Condition::atoms);
+                let loose = |text: &str| {
+                    atoms
+                        .iter()
+                        .any(|atom| matches!(atom, Atom::Loose(at, ..) if LOOSE[*at] == text))
+                };
+                let named = atoms.iter().any(|atom| match atom {
+                    Atom::Tenant(qualifier, ..) => qualifier.refers(alias),
+                    Atom::Loose(at, qualifier, _) => {
+                        LOOSE[*at].contains("{q}tenant_id") && qualifier.refers(alias)
+                    }
+                    Atom::Key(..) => false,
+                });
+                if loose("0 = 1") {
+                    Unscoped::NoRow
+                } else if loose("1 = 1") {
+                    Unscoped::EachRow
+                } else if named {
+                    Unscoped::Loose
+                } else {
+                    Unscoped::Missing
+                }
             }
 
             fn names_another_tenant(&self, value: Value) -> bool {
@@ -1353,7 +1570,8 @@ mod tests {
 
                 let parsed = !matches!(inspected, Err((Violation::Unchecked, _)));
                 prop_assert!(parsed, "the parser refuses {}", sql);
-                prop_assert_eq!(inspected.is_ok(), statement.passes(), "{}", sql);
+                let violation = inspected.err().map(|(violation, _)| violation);
+                prop_assert_eq!(violation, statement.violation(), "{}", sql);
             }
 
             #[test]
