@@ -410,9 +410,18 @@ pub async fn show(project: Ours<Project>) -> Json<Project> {
 
 In `central`, `Ours` fails with `Error::NoTenant`. So put `require_tenant` on its routes.
 
-`Ours` finds a model by its own parameter alone. A parameter that names a field, as `{project:slug}` does, fails the request. With `scope_bindings`, `Ours` doesn't check the parameter before it.
+`Ours` finds a model by its own parameter alone. A parameter that names a field, as `{project:slug}` does, fails the request. `Ours` doesn't check the parameter before it, so on a route that scopes its bindings, call `without_scoped_bindings`:
 
-On such routes, take `Project` under a parent that isn't a tenant model, as in `/users/{user}/projects/{project:slug}`. The framework finds the project through `User::projects`, and that relationship's `filter = Project::scope()` holds the tenant's condition. Without that filter, or without a parent, the guard stops the read.
+```rust
+route.scope_bindings().group(|route| {
+    // Any project of the tenant, not only the user's.
+    route.get("/users/{user}/projects/{project}", projects::show).without_scoped_bindings();
+});
+```
+
+`laravel-rust` 0.3 lets `Ours` pass there without the call. The release after it fails the request with a 500: only a `#[model]` supports scoped bindings. Any parameter before `{project}` counts, in the path or the domain, such as the `{tenant}` of `by::path()`. The route of `routing.channels` scopes its bindings too, so a channel callback takes the ID through `Params`, as in "Broadcast channels".
+
+To find the project among the parent's, take `Project` under a parent that isn't a tenant model, as in `/users/{user}/projects/{project:slug}`. The framework finds the project through `User::projects`, and that relationship's `filter = Project::scope()` holds the tenant's condition. Without that filter, or without a parent, the guard stops the read.
 
 ## A database for each tenant
 

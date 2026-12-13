@@ -79,7 +79,7 @@ Done for tenant models. A relationship of a tenant model to another tenant model
 
 ### GAP-26: the guard stops `find`, route model binding, and models in jobs
 
-Done for route model binding. The application writes `ours()` in place of `find`, `fresh`, and `refresh`.
+Done for route model binding. The application writes `ours()` in place of `find`, `fresh`, and `refresh`. On a route that scopes its bindings, it calls `without_scoped_bindings()` for `Ours`.
 
 - **Before.** `Project::find`, `fresh`, `refresh`, route model binding of a tenant model, and a tenant model stored in a job all read by `id` alone. The guard stops them. The application took the ID and read through `scope`.
 - **Why `#[model]` can't do it.** `#[model]` implements `RouteModel`, `FromRequestParts`, and the `find` functions for each model, so neither Tenantry nor the application can change them.
@@ -91,9 +91,15 @@ Done for route model binding. The application writes `ours()` in place of `find`
 - **`find`, `fresh`, and `refresh`.** No new API. The application calls `Project::ours().find(id)` and `Project::ours().find_or_fail(id)`. The guard still stops the framework's own functions. The README's "The guard" says so.
 - **One find a request.** The framework finds each record of a request once, by its type and the route's parameters. `Ours<Project>` and `Project` are two types. So a `Project` in the same request doesn't get the record of `Ours`, and the guard still stops it. The tenant isn't part of the key: `Request::model` in `run` of another tenant gets the record of the request's tenant.
 - **Stays: `{project:slug}`.** It needs the hidden `RouteModel::__find_in_route`. Without it, the framework fails the request with a 500 that names the field.
-- **Stays: `scope_bindings`.** It needs the same hidden function. Without it, the framework doesn't pass the parameters before it, so `Ours` finds the project among the tenant's rows, not the parent's. A route with a parent takes `Project`. The framework finds it through the parent's relationship, whose `filter = Project::scope()` holds the tenant's condition. The parent can't be a tenant model, because the guard stops the read of the parent.
+- **Stays: `scope_bindings`.** It needs the same hidden function. The framework passes the parameters before `{project}` only to that function, so `Ours` can't find the project among the parent's rows. No public item says whether a route scopes its bindings, or which model a parameter names.
+  - On `laravel-rust` 0.3.0, `Ours` finds the project among the tenant's rows on such a route.
+  - The framework's `0.x` fails that request with a 500 that says to call `without_scoped_bindings()`. Upstream pull request #1103 brought it. Any parameter before `{project}` counts, such as `{tenant}` of `by::path()`.
+  - So the route calls `without_scoped_bindings()`, and `Ours` finds the project among the tenant's rows on both. The framework's message names the call, so Tenantry doesn't wrap it.
+  - Tenantry can't fail such a route on 0.3.0, because no public item tells it that the route scopes. The README says it now.
+  - The route of `routing.channels` scopes its bindings, and the framework writes it. So a channel callback takes the ID through `Params`.
+  - To find the project among the parent's rows, a route takes `Project`. The framework finds it through the parent's relationship, whose `filter = Project::scope()` holds the tenant's condition. The parent can't be a tenant model, because the guard stops the read of the parent.
 - **Stays: a model in a job.** A worker reads a job's models before any code of the job runs, and it has no tenant then. That needs a hook around a job in the framework. It is the same limit as GAP-13, in the framework limits of the README. The job carries the model's ID.
-- **Done when.** A handler that takes `Ours<Project>` returns a 404 for a project of another tenant. `tests/binding.rs` checks it.
+- **Done when.** A handler that takes `Ours<Project>` returns a 404 for a project of another tenant. Under a parent, in a group that scopes its bindings, a route that calls `without_scoped_bindings()` finds the project of the tenant, and returns a 404 for a project of another tenant, on 0.3.0 and on the framework's `0.x`. `tests/binding.rs` checks it, and `scripts/canary` runs it on `0.x`.
 
 ### GAP-27: a database assertion needs `central`
 
