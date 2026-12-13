@@ -557,8 +557,8 @@ pub enum Error {
     #[error(
         "the query {} compares `{column}` of the tenant table `{table}` with the ID of another tenant, \
          or with a number; `scope` writes the tenant that it is called in, as text, so a query built in one tenant \
-         and run in another names the first; build the query in the closure of `laravel_tenantry::run`, or run it \
-         in `laravel_tenantry::central`",
+         and run in another names the first; build the query in the closure of `laravel_tenantry::run` with \
+         `laravel_tenantry::scope`, or run it in `laravel_tenantry::central`",
         guard::At(.location)
     )]
     OtherTenant {
@@ -572,7 +572,8 @@ pub enum Error {
     },
     /// An insert into a tenant table didn't set its tenant column.
     #[error(
-        "the insert {} into the tenant table `{table}` sets no `{column}`",
+        "the insert {} into the tenant table `{table}` sets no `{column}`; set it to the tenant's ID, which \
+         `laravel_tenantry::id` returns, or create the row with `create!` of a tenant model, which sets it",
         guard::At(.location)
     )]
     UnscopedInsert {

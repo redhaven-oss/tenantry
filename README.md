@@ -382,7 +382,7 @@ impl Hooks for Project {
 
 ### The guard
 
-`scope` is easy to forget, so Tenantry checks each statement before it reaches the database. A statement on a tenant table must compare `tenant_id` with the current tenant's ID, and an insert must set it. A statement that doesn't fails with a `laravel_tenantry::Error` that names the table.
+`scope` is easy to forget, so Tenantry checks each statement before it reaches the database. A statement on a tenant table must compare `tenant_id` with the current tenant's ID, and an insert must set it. A statement that doesn't fails with a `laravel_tenantry::Error` that names the table, the cause, and its fix.
 
 The error names the line of your code that built the statement, as the framework gives it. Some framework functions don't pass on that line, such as a model's `get`, `first`, `find`, `fresh`, and `refresh`. For them, the error says that a framework function sent the statement.
 

@@ -188,7 +188,10 @@ async fn a_query_built_in_one_tenant_and_run_in_another_is_stopped(
         "{message}"
     );
     assert!(
-        message.contains("build the query in the closure of `laravel_tenantry::run`"),
+        message.ends_with(
+            "build the query in the closure of `laravel_tenantry::run` with \
+             `laravel_tenantry::scope`, or run it in `laravel_tenantry::central`"
+        ),
         "{message}"
     );
     let (ours, ..) = run(1, built).await;

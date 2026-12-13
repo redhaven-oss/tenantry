@@ -545,8 +545,15 @@ async fn a_table_names_its_tenant_column_and_its_key(_app: Application) -> larav
         let error = Document::query().get().await.unwrap_err();
         assert!(error.to_string().contains("without a `team_id` condition"));
         let stray = db::table("documents").insert(db::values! { uuid: "b", title: "Stray" });
-        let error = stray.await.unwrap_err();
-        assert!(error.to_string().contains("sets no `team_id`"));
+        let error = stray.await.unwrap_err().to_string();
+        assert!(
+            error.ends_with(
+                "into the tenant table `documents` sets no `team_id`; set it to the tenant's ID, \
+                 which `laravel_tenantry::id` returns, or create the row with `create!` of a tenant \
+                 model, which sets it"
+            ),
+            "{error}"
+        );
 
         update!(plan { title: "Final" }).await?;
         assert_eq!(ours().pluck(Document::title).await?, ["Final"]);
