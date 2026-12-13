@@ -572,6 +572,21 @@ pub enum Error {
         /// The place in the application's code that ran the statement.
         location: &'static Location<'static>,
     },
+    /// An update of a tenant table, or the update of an upsert, set its tenant column. That can
+    /// move rows to another tenant. A model's save writes only the columns that changed, so a save
+    /// that keeps the tenant passes.
+    #[error(
+        "the statement at {location} sets `{column}` of the tenant table `{table}` in an update, which can move \
+         rows to another tenant; leave `{column}` out of the update, or move the rows in `laravel_tenantry::central`"
+    )]
+    MovesRows {
+        /// The tenant table.
+        table: String,
+        /// The tenant column of the table.
+        column: String,
+        /// The place in the application's code that ran the statement.
+        location: &'static Location<'static>,
+    },
     /// A statement on a tenant table can't be checked for a tenant, such as a `truncate`.
     #[error(
         "the statement at {location} on the tenant table `{table}` can't be checked for a tenant; run it in \

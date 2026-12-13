@@ -48,6 +48,11 @@ pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
             column,
             location,
         },
+        (Violation::Move, _) => Error::MovesRows {
+            table,
+            column,
+            location,
+        },
         (Violation::Unchecked, _) => Error::Unchecked { table, location },
     }
     .into())

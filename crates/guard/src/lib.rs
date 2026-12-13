@@ -2,7 +2,8 @@
 //! and it brings this crate with it.
 //!
 //! The SQL check of `laravel-tenantry`. It stops a statement on a tenant table unless the
-//! statement filters on the tenant, and a statement that names another tenant.
+//! statement filters on the tenant, a statement that names another tenant, and an update that sets
+//! the tenant column.
 //!
 //! The crate knows SQL, the tenant tables, and the ID of the current tenant, and nothing else of
 //! tenants or of the framework. So the compiler keeps the rest of `laravel-tenantry` out of it.
@@ -29,9 +30,10 @@ use std::panic::Location;
 use std::sync::{Mutex, PoisonError};
 
 use sqlparser::ast::{
-    BinaryOperator, Delete, Expr, FromTable, Ident, Insert, JoinConstraint, JoinOperator,
-    ObjectName, ObjectNamePart, Select, Statement, TableFactor, TableObject, TableWithJoins,
-    UnaryOperator, Update, UpdateTableFromKind, Value, ValueWithSpan, Visit, Visitor,
+    Assignment, AssignmentTarget, BinaryOperator, Delete, Expr, FromTable, Ident, Insert,
+    JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OnConflict, OnConflictAction,
+    OnInsert, Select, Statement, TableFactor, TableObject, TableWithJoins, UnaryOperator, Update,
+    UpdateTableFromKind, Value, ValueWithSpan, Visit, Visitor,
 };
 use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
@@ -114,6 +116,9 @@ pub enum Violation {
     OtherTenant,
     /// It inserts into a tenant table without the tenant column.
     Insert,
+    /// It sets the tenant column in an update, or in the update of an upsert. That can move rows
+    /// to another tenant.
+    Move,
     /// It names a tenant table, and the guard can't parse it.
     Unchecked,
 }
@@ -154,6 +159,9 @@ impl Guard {
     /// as `tenant_id = '7'`. A number, such as `tenant_id = 7`, is stopped: MySQL and MariaDB
     /// compare it with a text column as a number, so it matches `07` and `7-b` too. A condition
     /// with a bound value passes, because the SQL doesn't hold the value.
+    ///
+    /// An update that sets the tenant column is stopped, whatever the value, and so is the update
+    /// of an upsert.
     ///
     /// # Errors
     ///
@@ -279,6 +287,18 @@ impl<'a> Checker<'a, '_> {
         {
             return ControlFlow::Break((Violation::Insert, table));
         }
+        let updates: &[Assignment] = match &insert.on {
+            Some(OnInsert::DuplicateKeyUpdate(assignments)) => assignments,
+            Some(OnInsert::OnConflict(OnConflict {
+                action: OnConflictAction::DoUpdate(update),
+                ..
+            })) => &update.assignments,
+            None | Some(OnInsert::OnConflict(_)) => &[],
+            Some(_) => return ControlFlow::Break((Violation::Unchecked, table)),
+        };
+        if sets(updates, table) {
+            return ControlFlow::Break((Violation::Move, table));
+        }
         self.inserted = self
             .tables
             .iter()
@@ -288,6 +308,15 @@ impl<'a> Checker<'a, '_> {
     }
 
     fn update(&self, update: &Update) -> ControlFlow<Stop<'a>> {
+        let mut written = Vec::new();
+        collect(&update.table, &mut written, &mut 0);
+        let moved = written
+            .iter()
+            .filter_map(|source| self.tenant_table(source.name))
+            .find(|table| sets(&update.assignments, table));
+        if let Some(table) = moved {
+            return ControlFlow::Break((Violation::Move, table));
+        }
         let from = match &update.from {
             Some(
                 UpdateTableFromKind::BeforeSet(tables) | UpdateTableFromKind::AfterSet(tables),
@@ -383,6 +412,16 @@ fn collect<'a>(table: &'a TableWithJoins, sources: &mut Vec<Source<'a>>, others:
         };
         add(&join.relation, on);
     }
+}
+
+fn sets(assignments: &[Assignment], table: &TenantTable) -> bool {
+    assignments
+        .iter()
+        .flat_map(|assignment| match &assignment.target {
+            AssignmentTarget::ColumnName(column) => std::slice::from_ref(column),
+            AssignmentTarget::Tuple(columns) => columns.as_slice(),
+        })
+        .any(|column| last(column).is_none_or(is(&table.column)))
 }
 
 fn conjuncts<'a>(expr: Option<&'a Expr>) -> Box<dyn Iterator<Item = &'a Expr> + 'a> {
@@ -626,6 +665,103 @@ mod tests {
             Driver::Postgres,
             r#"delete from "projects" where "projects"."id" = $1"#
         ));
+    }
+
+    #[test]
+    fn an_update_that_sets_the_tenant_column_is_stopped() {
+        for (driver, sql) in [
+            (
+                Driver::Postgres,
+                r#"update "projects" set "tenant_id" = $1 where "projects"."tenant_id" = '1'"#,
+            ),
+            (
+                Driver::Sqlite,
+                "update `projects` set `tenant_id` = '1' where `projects`.`tenant_id` = '1'",
+            ),
+            (
+                Driver::Sqlite,
+                "update projects set name = ?, tenant_id = '2' where tenant_id = '1'",
+            ),
+            (
+                Driver::MySql,
+                "update `projects` set `tenant_id` = ? where `projects`.`id` = ?",
+            ),
+            (
+                Driver::MySql,
+                "update `projects` set `tenant_id` = ? where `name` = ?",
+            ),
+            (
+                Driver::MySql,
+                "update `projects` as `p` set `p`.`tenant_id` = ? where `p`.`tenant_id` = '1'",
+            ),
+            (
+                Driver::MariaDb,
+                "update `users` inner join `projects` on `projects`.`user_id` = `users`.`id` and `projects`.`tenant_id` = '1' set `projects`.`tenant_id` = ?",
+            ),
+            (
+                Driver::Postgres,
+                r#"update "projects" set ("name", "tenant_id") = ($1, $2) where "tenant_id" = '1'"#,
+            ),
+            (
+                Driver::Sqlite,
+                "with moved as (select 1) update projects set tenant_id = ? where tenant_id = '1'",
+            ),
+            (
+                Driver::Postgres,
+                r#"insert into "projects" ("id", "tenant_id") values ($1, $2) on conflict ("id") do update set "tenant_id" = "excluded"."tenant_id""#,
+            ),
+            (
+                Driver::MySql,
+                "insert into `projects` (`id`, `tenant_id`) values (?, ?) as `excluded` on duplicate key update `tenant_id` = `excluded`.`tenant_id`",
+            ),
+            (
+                Driver::MariaDb,
+                "insert into `projects` (`id`, `tenant_id`) values (?, ?) on duplicate key update `name` = ?, `tenant_id` = values(`tenant_id`)",
+            ),
+        ] {
+            assert!(stopped(driver, sql), "{sql}");
+            let stopped = violation(driver, Some("1"), sql);
+            assert_eq!(stopped, Some(Violation::Move), "{sql}");
+        }
+        let shouted = "update projects set TENANT_ID = ? where tenant_id = '1'";
+        let stopped = violation(Driver::MySql, Some("1"), shouted);
+        assert_eq!(stopped, Some(Violation::Move));
+        let comma =
+            "update users, projects set projects.tenant_id = ? where projects.tenant_id = '1'";
+        let stopped = violation(Driver::MySql, Some("1"), comma);
+        assert_eq!(stopped, Some(Violation::Unchecked));
+    }
+
+    #[test]
+    fn an_update_that_leaves_the_tenant_column_passes() {
+        for (driver, sql) in [
+            (
+                Driver::Sqlite,
+                "update projects set name = tenant_id where tenant_id = '1'",
+            ),
+            (
+                Driver::Sqlite,
+                "update users set tenant_id = ? where id in (select user_id from projects where tenant_id = '1')",
+            ),
+            (
+                Driver::Postgres,
+                r#"update "users" set "tenant_id" = "projects"."tenant_id" from "projects" where "projects"."user_id" = "users"."id" and "projects"."tenant_id" = '1'"#,
+            ),
+            (
+                Driver::Postgres,
+                r#"insert into "projects" ("id", "tenant_id", "name") values ($1, $2, $3) on conflict ("id") do update set "name" = "excluded"."name""#,
+            ),
+            (
+                Driver::Postgres,
+                r#"insert into "projects" ("id", "tenant_id") values ($1, $2) on conflict do nothing"#,
+            ),
+            (
+                Driver::MariaDb,
+                "insert into `projects` (`id`, `tenant_id`, `name`) values (?, ?, ?) on duplicate key update `name` = values(`name`)",
+            ),
+        ] {
+            assert!(!stopped(driver, sql), "{sql}");
+        }
     }
 
     #[test]
@@ -911,7 +1047,7 @@ mod tests {
         #[derive(Clone, Debug)]
         enum Kind {
             Select { alias: bool },
-            Update,
+            Update { moves: bool },
             Delete,
             Insert(Vec<&'static str>),
         }
@@ -931,8 +1067,9 @@ mod tests {
                 let (write, alias) = match &self.kind {
                     _ if !self.tenant => return true,
                     Kind::Insert(columns) => return columns.contains(&"tenant_id"),
+                    Kind::Update { moves: true } => return false,
                     Kind::Select { alias } => (false, *alias),
-                    Kind::Update | Kind::Delete => (true, false),
+                    Kind::Update { moves: false } | Kind::Delete => (true, false),
                 };
                 let conjuncts = self.condition.as_ref().map_or_default(Condition::conjuncts);
                 let tenants: Vec<Value> = conjuncts
@@ -1058,9 +1195,9 @@ mod tests {
                     Kind::Select { alias: true } => {
                         format!("SELECT * FROM {table} AS {}{filter}", self.ident("p"))
                     }
-                    Kind::Update => {
-                        let name = self.ident("name");
-                        format!("UPDATE {table} SET {name} = 'acme'{filter}")
+                    Kind::Update { moves } => {
+                        let column = self.ident(if *moves { "tenant_id" } else { "name" });
+                        format!("UPDATE {table} SET {column} = 'acme'{filter}")
                     }
                     Kind::Delete => format!("DELETE FROM {table}{filter}"),
                     Kind::Insert(columns) => {
@@ -1122,7 +1259,7 @@ mod tests {
         fn statement() -> impl Strategy<Value = Statement> {
             let kind = prop_oneof![
                 any::<bool>().prop_map(|alias| Kind::Select { alias }),
-                Just(Kind::Update),
+                any::<bool>().prop_map(|moves| Kind::Update { moves }),
                 Just(Kind::Delete),
                 prop::sample::subsequence(vec!["tenant_id", "name", "user_id"], 1..=3)
                     .prop_shuffle()
