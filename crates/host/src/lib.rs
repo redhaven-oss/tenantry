@@ -1,3 +1,6 @@
+//! Internal to `laravel-tenantry`, and not for direct use. An application adds `laravel-tenantry`,
+//! and it brings this crate with it.
+//!
 //! The hosts of requests, and the domains that serve tenants or the application itself.
 //!
 //! The crate knows the text of hosts and URLs, and nothing of tenants or of the framework. So the

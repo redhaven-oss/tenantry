@@ -1,3 +1,6 @@
+//! Internal to `laravel-tenantry`, and not for direct use. An application adds `laravel-tenantry`,
+//! and it brings this crate with it.
+//!
 //! The SQL check of `laravel-tenantry`. It stops a statement on a tenant table unless the
 //! statement filters on the tenant.
 //!
