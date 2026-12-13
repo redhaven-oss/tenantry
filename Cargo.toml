@@ -3,7 +3,7 @@ members = ["crates/database-url", "crates/guard", "crates/host", "crates/macros"
 default-members = [".", "crates/database-url", "crates/guard", "crates/host", "crates/macros"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -46,10 +46,10 @@ exclude = [
 
 [dependencies]
 laravel-rust = { version = "0.2", default-features = false, features = ["database"] }
-laravel-tenantry-database-url = { version = "0.3.0", path = "crates/database-url" }
-laravel-tenantry-guard = { version = "0.3.0", path = "crates/guard" }
-laravel-tenantry-host = { version = "0.3.0", path = "crates/host" }
-laravel-tenantry-macros = { version = "0.3.0", path = "crates/macros" }
+laravel-tenantry-database-url = { version = "0.3.1", path = "crates/database-url" }
+laravel-tenantry-guard = { version = "0.3.1", path = "crates/guard" }
+laravel-tenantry-host = { version = "0.3.1", path = "crates/host" }
+laravel-tenantry-macros = { version = "0.3.1", path = "crates/macros" }
 # The framework has no public API that runs migrations on a chosen connection, so
 # `src/database.rs` uses this crate's migrator. `laravel-rust` pins the same version.
 form_urlencoded = "1"
