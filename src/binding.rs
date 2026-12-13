@@ -50,8 +50,12 @@ use crate::tenant;
 /// It finds the model by its own parameter alone:
 ///
 /// - A parameter that names a field, as `{project:slug}` does, fails the request with a 500.
-/// - With `scope_bindings`, it doesn't check the parameter before it. Take the model itself
-///   there, under a parent whose relationship has `filter = Project::scope()`.
+/// - It doesn't check the parameter before it. On a route that scopes its bindings, as
+///   [`scope_bindings`](laravel::routing::Route::scope_bindings) does, call
+///   [`without_scoped_bindings`](laravel::routing::Route::without_scoped_bindings). After
+///   `laravel-rust` 0.3, the framework fails the request with a 500 without it.
+/// - To find the model among the parent's rows, take the model itself, under a parent whose
+///   relationship has `filter = Project::scope()`.
 #[derive(Clone, Debug)]
 pub struct Ours<M>(M);
 
