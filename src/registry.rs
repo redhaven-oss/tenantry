@@ -391,6 +391,11 @@ async fn delete_rows(id: &TenantId) -> laravel::Result<()> {
             Some(name) => db::connection(name)?,
             None => db::default_connection()?,
         };
+        let in_the_tenants_database_alone =
+            !connection.schema().has_table(table.table.as_str()).await?;
+        if in_the_tenants_database_alone {
+            continue;
+        }
         let takes = match table.takes {
             Some(takes) => takes(id),
             None => id.is_a::<i64>() || !integer_column(&connection, table).await?,
@@ -451,7 +456,9 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 /// column, an ID such as `07` holds no row, so the rows of the tenant `7` stay. A tenant model's
 /// field gives the column's type. For a table without one, the delete reads the type from the
 /// database. A tenant model on a connection of its own loses its rows there, in a statement that
-/// commits outside the transaction.
+/// commits outside the transaction. A tenant table that the connection doesn't have holds no rows
+/// there, and the delete skips it. With a [database for each
+/// tenant](crate::TenantryServiceProvider::tenant_database), such a table goes with the drop.
 ///
 /// In the `testing` environment, the database stays, because tests share it. The directory
 /// doesn't stay, so a test that deletes a tenant needs a `storage::fake` of each disk.

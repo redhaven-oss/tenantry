@@ -20,7 +20,7 @@ use laravel::config::database::ConnectionConfig;
     reason = "the tests create and drop databases by hand, as a person does"
 )]
 use laravel::db::AssertSqlSafe;
-use laravel::db::{self, Connection, Driver, values};
+use laravel::db::{self, Connection, Driver, col, values};
 use laravel::event::Event;
 use laravel::model::{create, model};
 use laravel::prelude::*;
@@ -1027,6 +1027,81 @@ async fn a_delete_removes_the_rows_of_a_tenant_model_on_another_connection() -> 
     };
 
     deployment.run(app, test).await
+}
+
+laravel_tenantry::tenant_migrations!(fn migrations_with_own_rows = "tests/migrations/own_rows");
+
+/// A tenant model whose table only the tenants' databases have. It names no connection, so as a
+/// tenant it reads the tenant's database.
+#[laravel_tenantry::tenant_model]
+#[model]
+struct OwnRow {
+    id: i64,
+    tenant_id: String,
+    body: String,
+}
+
+/// Writes a row of `own_rows` in the tenant's database, with the tenant's ID as its body.
+async fn write_own_row() -> laravel::Result<()> {
+    let body: String = id()?;
+    let row = values! { tenant_id: &body, body: &body };
+    db::table("own_rows").insert(row).await?;
+    Ok(())
+}
+
+async fn own_rows() -> laravel::Result<Vec<String>> {
+    let ours = db::table("own_rows").filter(scope(col("tenant_id")));
+    ours.pluck("body").await
+}
+
+/// Deletes one of two tenants whose tenant table `own_rows` only their own databases have.
+async fn delete_beside_a_tenant_table_in_each_database(
+    deployment: &Deployment,
+    provider: TenantryServiceProvider,
+) -> laravel::Result<()> {
+    let app = deployment
+        .configure()
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .create();
+    let test = async |_| {
+        let [acme, globex] = ["acme", "globex"].map(tenant_id);
+        for id in [&acme, &globex] {
+            tenants::create().id(id).await?;
+            run(id, write_own_row).await?;
+        }
+
+        tenants::delete(&acme).await?;
+
+        assert!(tenants::find(&acme).await?.is_none());
+        assert!(!deployment.left(&acme).await?);
+        assert!(deployment.left(&globex).await?);
+        assert_eq!(run(&globex, own_rows).await?, ["globex"]);
+        Ok(())
+    };
+
+    deployment.run(app, test).await
+}
+
+#[laravel::test]
+async fn a_delete_drops_a_tenant_table_that_only_the_tenants_database_has() -> laravel::Result<()> {
+    let deployment = Deployment::new("own_table");
+    let provider = TenantryServiceProvider::new()
+        .tenant_database(migrations_with_own_rows())
+        .tenant_table("own_rows");
+
+    delete_beside_a_tenant_table_in_each_database(&deployment, provider).await
+}
+
+#[laravel::test]
+async fn a_delete_drops_the_table_of_a_tenant_model_without_a_connection() -> laravel::Result<()> {
+    let deployment = Deployment::new("own_model");
+    let provider = TenantryServiceProvider::new()
+        .tenant_database(migrations_with_own_rows())
+        .tenant_model::<OwnRow>();
+
+    delete_beside_a_tenant_table_in_each_database(&deployment, provider).await
 }
 
 #[laravel::test]

@@ -132,7 +132,8 @@ impl TenantryServiceProvider {
     /// value, so a condition with one passes, whatever tenant it names.
     ///
     /// [`tenants::delete`] deletes the tenant's rows of the table, on the application's
-    /// connection. It reads the type of the tenant column from the database.
+    /// connection. It reads the type of the tenant column from the database, and skips a table
+    /// that the connection doesn't have.
     ///
     /// A [`TenantTable`] names other columns:
     ///
