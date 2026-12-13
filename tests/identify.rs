@@ -431,6 +431,7 @@ async fn an_application_can_write_a_resolver(app: Application) {
 
     key("acme.s3cret").await.assert_ok().assert_see("acme");
     key("nobody.s3cret").await.assert_not_found();
+    key("ACME.s3cret").await.assert_not_found();
     key("malformed").await.assert_ok().assert_see("central");
 }
 
