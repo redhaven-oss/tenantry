@@ -379,6 +379,49 @@ async fn a_query_of_another_tenant_is_stopped_for_a_text_id(
     Ok(())
 }
 
+/// `scope` writes an ID into the SQL with no escape. So each character that an ID can hold must
+/// read back as itself from the database. A digit alone is a number ID, which
+/// `a_query_of_another_tenant_is_stopped_for_a_negative_id` covers.
+#[laravel::test(app = named)]
+async fn each_character_of_an_id_reads_back_from_the_sql(_app: Application) -> laravel::Result<()> {
+    let taylor = seed().await?;
+    let characters: Vec<String> = (0..=u8::MAX)
+        .map(|byte| char::from(byte).to_string())
+        .filter(|text| text.parse::<laravel_tenantry::TenantId>().is_ok())
+        .collect();
+    assert_eq!(
+        characters.len(),
+        64,
+        "\nAn ID can hold a new character. `TenantId::literal` in src/tenant.rs writes an ID into \
+         the SQL with no escape. Check that the new character needs none in a quoted literal on \
+         each database, then change this number.\n"
+    );
+    let texts: Vec<&str> = characters
+        .iter()
+        .map(String::as_str)
+        .filter(|text| text.parse::<u8>().is_err())
+        .collect();
+    let rows = texts.iter().map(|&name| {
+        row!(Project {
+            tenant_id: 3,
+            user_id: taylor.id,
+            name
+        })
+    });
+    Project::insert(rows).await?;
+    let ours = || Project::query().filter(scope(Project::name));
+
+    for id in texts {
+        let names = run(common::tenant_id(id), || ours().pluck(Project::name)).await?;
+        // MySQL and MariaDB compare text without its case.
+        assert!(
+            !names.is_empty() && names.iter().all(|name| name.eq_ignore_ascii_case(id)),
+            "the ID {id:?} read {names:?}"
+        );
+    }
+    Ok(())
+}
+
 /// The guard's promise, checked by the database: a statement that the guard lets through in
 /// tenant 1 touches no row of another tenant. The statements come from a small grammar, and bind
 /// no value. For each one, the database counts the rows of other tenants that it touches.
