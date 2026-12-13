@@ -575,7 +575,7 @@ pub enum Error {
     #[error(
         "the query {} uses the tenant table `{table}` {}",
         guard::At(.location),
-        guard::unscoped(*.condition, .column)
+        guard::unscoped(*.condition, .column, .location)
     )]
     Unscoped {
         /// The tenant table.
