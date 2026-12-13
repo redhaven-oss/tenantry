@@ -4,7 +4,7 @@
 
 Multi-tenancy for [Laravel for Rust](https://github.com/laravel/rust-framework).
 
-Tenantry finds the tenant of each request and runs the request as that tenant. A tenant's data can live in the application's database, in a database of its own, or in both.
+Tenantry finds the tenant of each request and runs the request as that tenant. A tenant's data can live in the application's database, in a database of its own, or in [both](#tenant-tables-beside-tenant-databases).
 
 - **One database.** Tenant rows share tables and carry a `tenant_id`. A query on a tenant table that doesn't filter on its `tenant_id` fails before it reaches the database.
 - **A database for each tenant.** Inside a tenant, the tenant's database is the default connection. Tenantry creates, migrates, and drops the databases.
@@ -472,9 +472,44 @@ Things to know:
 - The queue's jobs, its failed jobs, its batches, and the workflow runs stay in the application's database. Set `DB_QUEUE_CONNECTION` and its siblings only for another choice.
 - Tenantry reads the default connection before your `with_config` runs. If you change the default connection there, also name the queue's connection there.
 - Sessions, the database cache, and the feature flags follow the default connection, so each tenant keeps its own. Their tables belong in the tenant migrations and in the application's migrations.
-- Only a tenant in the `tenants` table gets a connection. `run` with any other ID opens no connection, and each query of its work fails. `laravel_tenantry::migrate` is the exception: it builds the database of the ID that you give it.
+- Only a tenant in the `tenants` table gets a connection. `run` with any other ID opens no connection, and each query of its work on the default connection fails. `laravel_tenantry::migrate` is the exception: it builds the database of the ID that you give it.
 - One process opens as many connections to a tenant's database as to the application's own. `TENANT_DATABASE_MAX_CONNECTIONS` gives another number, 1 or more. It doesn't change a connection from `tenant_connection`. An unused connection closes after 60 seconds.
 - A process keeps a tenant's connection until it ends. After you change what `tenant_connection` reads, restart each server. When one process deletes a tenant, the other processes keep the connection, and its queries fail.
+
+## Tenant tables beside tenant databases
+
+An application can have both: a database for each tenant, and tenant tables in its own database, such as the support tickets that the tenants send to the company that runs it.
+
+Inside `run`, the tenant's database is the default connection. So a tenant model names the application's connection in its `#[model]`. That is the connection that `DB_CONNECTION` names, `postgres` in a new application:
+
+```rust
+use laravel::model::model;
+
+#[laravel_tenantry::tenant_model]
+#[model(connection = "postgres")]
+pub struct Ticket {
+    pub id: i64,
+    pub tenant_id: String,
+    pub subject: String,
+}
+
+TenantryServiceProvider::new()
+    .tenant_database(tenant_migrations())
+    .tenant_model::<Ticket>();
+```
+
+Without the connection, each query of the model inside `run` goes to the tenant's database, which has no `tickets` table. It fails with the database's error, such as `relation "tickets" does not exist (Connection: tenant_acme, ...)`. A query of a table without a tenant model names the connection too, as in `db::connection("postgres")?.table("replies")`. In `central`, the default connection is the application's own, so a query there needs no name.
+
+The tables are in the application's database, so their migrations go in the application's migrations, not in the tenant migrations.
+
+`delete` drops the tenant's database, and deletes the tenant's rows of the tenant tables in the application's database. Work as a deleted tenant, such as a job that was queued before the `delete`, still reaches the application's database. So a tenant model there can write a row after the `delete`. A foreign key from the tenant column to `tenants.id` refuses such a row:
+
+```rust
+table.string("tenant_id").index();
+table.foreign(["tenant_id"]).references("tenants", ["id"]);
+```
+
+`tenants.id` is text, so the key needs a [text tenant column](#one-database). PostgreSQL, MySQL, and MariaDB refuse a key from an integer column. SQLite takes it.
 
 ## Commands
 
