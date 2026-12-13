@@ -10,8 +10,8 @@ use laravel::model::{create, row};
 use laravel::queue::{IntoMiddleware, Queueable, job};
 use laravel::testing::prelude::*;
 use laravel_tenantry::{
-    Error, TenantEntered, TenantId, TenantLeft, TenantModel, TenantryServiceProvider, central,
-    channel, id, in_tenant, is, key, path, run, scope, tenants,
+    Error, TenantCondition, TenantEntered, TenantId, TenantLeft, TenantModel,
+    TenantryServiceProvider, central, channel, id, in_tenant, is, key, path, run, scope, tenants,
 };
 use serde_json::json;
 
@@ -139,12 +139,18 @@ async fn a_query_built_outside_the_tenant_is_stopped(_app: Application) -> larav
     let outside = Project::query().filter(scope(Project::tenant_id));
     let error = run(1, || outside.get()).await.unwrap_err();
     assert!(
-        matches!(error.downcast_ref(), Some(Error::Unscoped { .. })),
+        matches!(
+            error.downcast_ref(),
+            Some(Error::Unscoped {
+                condition: TenantCondition::NoRow,
+                ..
+            })
+        ),
         "{error}"
     );
     let message = error.to_string();
     assert!(
-        message.contains("a query built before `run` has none"),
+        message.contains("a query built before `run` has it"),
         "{message}"
     );
     assert!(
@@ -188,7 +194,10 @@ async fn a_query_built_in_one_tenant_and_run_in_another_is_stopped(
         "{message}"
     );
     assert!(
-        message.contains("build the query in the closure of `laravel_tenantry::run`"),
+        message.ends_with(
+            "build the query in the closure of `laravel_tenantry::run` with \
+             `laravel_tenantry::scope`, or run it in `laravel_tenantry::central`"
+        ),
         "{message}"
     );
     let (ours, ..) = run(1, built).await;
