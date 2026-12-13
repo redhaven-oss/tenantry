@@ -396,6 +396,68 @@ fn the_crates_of_crates_keep_the_framework_out() {
     assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
 }
 
+#[test]
+fn each_crate_of_crates_says_that_it_is_internal() {
+    const INTERNAL: &str = "Internal to laravel-tenantry, and not for direct use";
+    const DOCS: &str = "Internal to `laravel-tenantry`, and not for direct use";
+    const README: [&str; 2] = [
+        "is internal to [`laravel-tenantry`]",
+        "Don't add it to your `Cargo.toml`",
+    ];
+    const WARNING: &str = "This crate is internal to \
+        [`laravel-tenantry`](https://crates.io/crates/laravel-tenantry). Don't add it to your \
+        `Cargo.toml`.";
+    let mut broken = Vec::new();
+    for krate in crates() {
+        let folder = &krate.folder;
+        match &krate.readme {
+            None => broken.push(format!(
+                "crates/{folder} has no README.md. Copy the README.md of another crate of \
+                 crates/, with the name and the summary of `{}`.",
+                krate.name,
+            )),
+            Some(readme) => {
+                for sentence in README
+                    .iter()
+                    .filter(|sentence| !readme.contains(**sentence))
+                {
+                    broken.push(format!(
+                        "crates/{folder}/README.md doesn't say \"{sentence}\". Start it, \
+                         under its title, with: {WARNING}",
+                    ));
+                }
+            }
+        }
+        if !krate.description.starts_with(INTERNAL) {
+            broken.push(format!(
+                "The description in crates/{folder}/Cargo.toml doesn't start with \"{INTERNAL}\". \
+                 Start it with that, then a colon and what the crate holds.",
+            ));
+        }
+        let first_paragraph: Vec<_> = krate
+            .lib
+            .lines()
+            .map_while(|line| line.strip_prefix("//!"))
+            .take_while(|line| !line.trim().is_empty())
+            .map(str::trim)
+            .collect();
+        if !first_paragraph.join(" ").contains(DOCS) {
+            broken.push(format!(
+                "The first paragraph of the docs of crates/{folder}/src/lib.rs doesn't say \
+                 \"{DOCS}\". Start the `//!` docs with it, and say that an application adds \
+                 `laravel-tenantry`.",
+            ));
+        }
+    }
+
+    assert!(
+        broken.is_empty(),
+        "\nAn application adds `laravel-tenantry` alone, so each crate of crates/ says that it is \
+         internal, on crates.io and on docs.rs:\n{}\n",
+        broken.join("\n"),
+    );
+}
+
 fn layer(module: &str) -> usize {
     LAYERS
         .iter()
@@ -493,6 +555,10 @@ struct Crate {
     name: String,
     /// The names in the `[dependencies]` table of its `Cargo.toml`.
     dependencies: Vec<String>,
+    /// The `description` of its `Cargo.toml`.
+    description: String,
+    /// Its `README.md`, if it has one.
+    readme: Option<String>,
     lib: String,
 }
 
@@ -533,10 +599,19 @@ fn crates() -> Vec<Crate> {
             .lines()
             .filter_map(|line| line.split_once('=').map(|(name, _)| name.trim().to_owned()))
             .collect();
+        let description = manifest
+            .lines()
+            .find_map(|line| line.strip_prefix("description = \""))
+            .and_then(|description| description.strip_suffix('"'))
+            .unwrap_or_default()
+            .to_owned();
+        let readme = fs::read_to_string(path.join("README.md")).ok();
         crates.push(Crate {
             folder,
             name,
             dependencies,
+            description,
+            readme,
             lib,
         });
     }

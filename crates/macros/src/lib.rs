@@ -1,3 +1,6 @@
+//! Internal to `laravel-tenantry`, and not for direct use. An application adds `laravel-tenantry`,
+//! and it brings this crate with it.
+//!
 //! The attributes of `laravel-tenantry` for tenant models: `#[tenant_model]` and `#[hooks]`.
 //!
 //! The crate reads and writes Rust syntax, and knows nothing of tenants or of the framework. So the
