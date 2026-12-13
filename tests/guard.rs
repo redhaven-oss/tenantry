@@ -356,7 +356,7 @@ async fn a_query_of_another_tenant_is_stopped_for_a_text_id(
     _app: Application,
 ) -> laravel::Result<()> {
     let taylor = seed().await?;
-    let ids = ["Gamma", "a-b_C9", "-", "--", "007"];
+    let ids = ["Gamma", "a-b_C9", "-", "--", "007", "7", "07", "7-b", "7e0"];
     let rows = ids[1..].iter().map(|&name| {
         row!(Project {
             tenant_id: 3,
@@ -380,8 +380,7 @@ async fn a_query_of_another_tenant_is_stopped_for_a_text_id(
 }
 
 /// `scope` writes an ID into the SQL with no escape. So each character that an ID can hold must
-/// read back as itself from the database. A digit alone is a number ID, which
-/// `a_query_of_another_tenant_is_stopped_for_a_negative_id` covers.
+/// read back as itself from the database.
 #[laravel::test(app = named)]
 async fn each_character_of_an_id_reads_back_from_the_sql(_app: Application) -> laravel::Result<()> {
     let taylor = seed().await?;
@@ -396,12 +395,7 @@ async fn each_character_of_an_id_reads_back_from_the_sql(_app: Application) -> l
          the SQL with no escape. Check that the new character needs none in a quoted literal on \
          each database, then change this number.\n"
     );
-    let texts: Vec<&str> = characters
-        .iter()
-        .map(String::as_str)
-        .filter(|text| text.parse::<u8>().is_err())
-        .collect();
-    let rows = texts.iter().map(|&name| {
+    let rows = characters.iter().map(|name| {
         row!(Project {
             tenant_id: 3,
             user_id: taylor.id,
@@ -411,7 +405,7 @@ async fn each_character_of_an_id_reads_back_from_the_sql(_app: Application) -> l
     Project::insert(rows).await?;
     let ours = || Project::query().filter(scope(Project::name));
 
-    for id in texts {
+    for id in &characters {
         let names = run(common::tenant_id(id), || ours().pluck(Project::name)).await?;
         // MySQL and MariaDB compare text without its case.
         assert!(
@@ -497,8 +491,9 @@ async fn a_statement_that_the_guard_passes_touches_only_the_rows_of_its_tenant(
 fn grammar(user: i64) -> Vec<(String, String)> {
     let conditions = |on: &str| {
         let atoms = [
+            format!("{on}tenant_id = '1'"),
+            format!("{on}tenant_id = '2'"),
             format!("{on}tenant_id = 1"),
-            format!("{on}tenant_id = 2"),
             format!("{on}tenant_id <> 1"),
             format!("{on}tenant_id > 0"),
             format!("{on}tenant_id IN (1, 2)"),
