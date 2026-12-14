@@ -120,6 +120,12 @@ struct Tenancy {
     central_domains: Option<Vec<host::Host>>,
 }
 
+impl Tenancy {
+    fn keeps_tenants(&self) -> bool {
+        !self.resolvers.is_empty() || self.database.is_some()
+    }
+}
+
 impl TenantryServiceProvider {
     /// A provider with no tenant tables, no tenant database, and no resolvers. Its methods add
     /// them.
@@ -369,7 +375,7 @@ impl ServiceProvider for TenantryServiceProvider {
 
     fn register(&self, app: &mut Registrar) {
         let identifies = !self.tenancy.resolvers.is_empty();
-        if identifies || self.tenancy.database.is_some() {
+        if self.tenancy.keeps_tenants() {
             app.migrations().add(registry_migrations());
             app.commands().add::<commands::List>();
             app.commands().add::<commands::Seed>();

@@ -4,6 +4,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use laravel::db::{self, Condition, Connection, col, values};
 use laravel::event::Event;
@@ -13,7 +14,7 @@ use serde_json::Value;
 
 use crate::guard::TenantTable;
 use crate::host::{self, Host};
-use crate::tenant::{self, Scope, Tenant};
+use crate::tenant::{self, Generation, Scope, Tenant};
 use crate::{Error, Tenancy, TenantId, central, database};
 
 /// A tenant was [created](create). Its database exists and is migrated.
@@ -56,8 +57,8 @@ pub struct TenantDeleted {
 /// Returns an error when no tenant is active, or when the tenant isn't in the `tenants` table.
 pub async fn tenant() -> laravel::Result<Tenant> {
     match Scope::current() {
-        Some(Scope::Tenant(_, Some(tenant))) => Ok(Tenant::clone(&tenant)),
-        Some(Scope::Tenant(id, None)) => laravel::once_for(id, known).await,
+        Some(Scope::Tenant(_, Some(tenant), _)) => Ok(Tenant::clone(&tenant)),
+        Some(Scope::Tenant(id, None, _)) => laravel::once_for(id, known).await,
         _ => Err(Error::NoTenant.into()),
     }
 }
@@ -162,7 +163,8 @@ async fn load(filter: Option<Condition>) -> laravel::Result<Vec<Tenant>> {
 
 /// Creates a tenant: its row, its domains, and its migrated database.
 ///
-/// The tenant gets a new UUID as its ID. [`Create::id`] gives it an ID that you choose.
+/// The tenant gets a new UUID as its ID. [`Create::id`] gives it an ID that you choose. It also
+/// gets a generation of its own, which [`key`](crate::key) puts in each key.
 ///
 /// ```no_run
 /// # async fn example() -> laravel::Result<()> {
@@ -208,8 +210,9 @@ impl Create {
     /// application already has.
     ///
     /// No other tenant has a new UUID, before or after. An ID that you choose can be the ID of a
-    /// tenant that you deleted. The new tenant then gets what stays of the old one under that ID,
-    /// such as values in a shared cache store.
+    /// tenant that you deleted. The new tenant then gets what stays of the old one under that ID
+    /// and outside [`key`](crate::key), such as its sessions in a shared store. Its keys hold
+    /// another generation, so it reads none of the old tenant's values in a shared cache store.
     pub fn id(mut self, id: impl Into<TenantId>) -> Self {
         self.id = Some(id.into());
         self
@@ -243,13 +246,16 @@ impl Create {
             domains: domains.collect::<Result<_, _>>()?,
             down: false,
         };
+        let generation = Generation::from(str::ulid().to_string().to_ascii_lowercase());
 
         match tenant::connection(&id) {
             Some(connection) => {
-                database::one_at_a_time(build(&tenant, connection, generated)).await?;
+                let built = build(&tenant, &generation, connection, generated);
+                database::one_at_a_time(built).await?;
             }
-            None => write(&tenant).await?,
+            None => write(&tenant, &generation).await?,
         }
+        CREATES_IN_THIS_PROCESS.fetch_add(1, Ordering::SeqCst);
         TenantCreated {
             tenant: tenant.clone(),
         }
@@ -274,16 +280,21 @@ tokio::task_local! {
     static BUILDING: TenantId;
 }
 
-async fn build(tenant: &Tenant, connection: String, a_new_uuid: bool) -> laravel::Result<()> {
+async fn build(
+    tenant: &Tenant,
+    generation: &Generation,
+    connection: String,
+    a_new_uuid: bool,
+) -> laravel::Result<()> {
     let unlocked = database::Unlocked::here()?;
     central(|| free(tenant)).await?;
     let mut unbuilt = Unbuilt(Some(connection));
     let prepared = BUILDING.scope(
         tenant.id.clone(),
-        database::prepare(tenant, async { Ok(()) }),
+        database::prepare(tenant, Some(Arc::clone(generation)), async { Ok(()) }),
     );
     let built = match prepared.await {
-        Ok(_) => write(tenant).await,
+        Ok(_) => write(tenant, generation).await,
         Err(error) => Err(error),
     };
     let exists =
@@ -311,12 +322,12 @@ impl Drop for Unbuilt {
     }
 }
 
-async fn write(tenant: &Tenant) -> laravel::Result<()> {
+async fn write(tenant: &Tenant, generation: &str) -> laravel::Result<()> {
     let written = central(|| {
         db::transaction(async |_| {
-            db::table("tenants")
-                .insert(values! { id: tenant.id.as_str(), data: &tenant.data })
-                .await?;
+            let row =
+                values! { id: tenant.id.as_str(), data: &tenant.data, generation: generation };
+            db::table("tenants").insert(row).await?;
             let domains = tenant.domains.iter();
             let domains: Vec<_> = domains
                 .map(|domain| values! { domain: domain, tenant_id: tenant.id.as_str() })
@@ -463,8 +474,9 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 /// In the `testing` environment, the database stays, because tests share it. The directory
 /// doesn't stay, so a test that deletes a tenant needs a `storage::fake` of each disk.
 ///
-/// The tenant's values in a cache store that the tenants share stay until they expire, because
-/// the framework can't remove the values of one [`key`](crate::key) prefix.
+/// The tenant's values in a store that the tenants share stay until they expire, because the
+/// framework can't remove the values of one [`key`](crate::key) prefix. A new tenant with the
+/// same ID gets another generation in its keys, so it reads none of them.
 ///
 /// # Errors
 ///
@@ -712,7 +724,8 @@ async fn set_down(id: &TenantId, down: bool) -> laravel::Result<()> {
 ///
 /// Inside `work`, [`id`](crate::id) returns the tenant's ID and [`scope`](crate::scope) filters on it. With a
 /// [tenant database](crate::TenantryServiceProvider::tenant_database), the tenant's database is
-/// also the default connection of `work`.
+/// also the default connection of `work`. With the `tenants` table, it reads the tenant's
+/// generation for [`key`](crate::key), once in each request, job, or command.
 ///
 /// `work` is a closure, because a query picks its connection when it is built. The closure runs
 /// as the tenant, so what it builds belongs to the tenant.
@@ -732,6 +745,7 @@ where
     F: FnOnce() -> W,
     W: IntoFuture<Output = T>,
 {
+    let generation = Box::pin(generation_of(&id)).await;
     if let Some(connection) = tenant::connection(&id)
         && !database::is_registered(&connection)
     {
@@ -748,7 +762,40 @@ where
         }
     }
 
-    tenant::within(id, tenant, work).await
+    tenant::within(id, tenant, generation, work).await
+}
+
+async fn generation_of(id: &TenantId) -> Option<Generation> {
+    if let Some(Scope::Tenant(current, _, generation)) = Scope::current()
+        && current == *id
+    {
+        return generation;
+    }
+    if !laravel::config()
+        .get::<Tenancy>()
+        .is_some_and(Tenancy::keeps_tenants)
+    {
+        return None;
+    }
+    let since = CREATES_IN_THIS_PROCESS.load(Ordering::SeqCst);
+    laravel::once_for((id.clone(), since), read_generation).await
+}
+
+static CREATES_IN_THIS_PROCESS: AtomicU64 = AtomicU64::new(0);
+
+async fn read_generation((id, _): (TenantId, u64)) -> Option<Generation> {
+    let read = central(|| {
+        db::table("tenants")
+            .filter(col("id").eq(id.as_str()))
+            .value::<String>("generation")
+    });
+    match read.await {
+        Ok(generation) => generation.map(Generation::from),
+        Err(error) => {
+            laravel::report(error);
+            None
+        }
+    }
 }
 
 pub(crate) async fn run_read<T, F, W>(tenant: Tenant, work: F) -> laravel::Result<T>
@@ -819,7 +866,7 @@ pub async fn migrate(tenant: impl Into<TenantId>) -> laravel::Result<usize> {
         return Err(Error::NoTenantDatabase.into());
     }
     let tenant = match Scope::current() {
-        Some(Scope::Tenant(current, Some(tenant))) if current == id => tenant,
+        Some(Scope::Tenant(current, Some(tenant), _)) if current == id => tenant,
         _ => Arc::new(known(id).await?),
     };
 
@@ -827,6 +874,7 @@ pub async fn migrate(tenant: impl Into<TenantId>) -> laravel::Result<usize> {
 }
 
 pub(crate) async fn prepare(tenant: &Tenant) -> laravel::Result<usize> {
+    let generation = generation_of(&tenant.id).await;
     let building = BUILDING.try_with(|id| *id == tenant.id) == Ok(true);
     let still_known = async {
         if !building {
@@ -835,5 +883,5 @@ pub(crate) async fn prepare(tenant: &Tenant) -> laravel::Result<usize> {
         Ok(())
     };
 
-    database::prepare(tenant, still_known).await
+    database::prepare(tenant, generation, still_known).await
 }
