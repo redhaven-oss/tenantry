@@ -41,6 +41,10 @@ pub enum TenantCondition {
     /// value of any unique key, whatever its `unique_by` names, and a replace deletes it. That row
     /// can be another tenant's.
     AnyUniqueKey,
+    /// A bound key of a table with tenant keys, as in `find(&key)`. The SQL doesn't hold the
+    /// key, so the guard can't read its tenant. A [`TenantKey`](crate::TenantKey) itself writes
+    /// its text, as in `find(key)`.
+    BoundKey,
 }
 
 pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
@@ -90,6 +94,7 @@ pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
                 Unscoped::NoRow => TenantCondition::NoRow,
                 Unscoped::UniqueKey => TenantCondition::UniqueKey,
                 Unscoped::AnyUniqueKey => TenantCondition::AnyUniqueKey,
+                Unscoped::BoundKey => TenantCondition::BoundKey,
             },
         },
         (Violation::OtherTenant, _) => Error::OtherTenant {
@@ -102,7 +107,7 @@ pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
             column,
             location,
         },
-        (Violation::Move, _) => Error::MovesRows {
+        (Violation::Move | Violation::MoveKey, _) => Error::MovesRows {
             table,
             column,
             location,
@@ -156,6 +161,12 @@ pub(crate) fn unscoped(
             "with any unique key in place of a `{column}` condition: an upsert on MySQL or MariaDB \
              updates the row with the same value of any unique key, whatever its `unique_by` names, \
              and a replace deletes it, so it can reach the row of another tenant; {through_ours}"
+        ),
+        TenantCondition::BoundKey => format!(
+            "with a bound key in place of a `{column}` condition, so the guard can't read the \
+             tenant of the key; pass the `TenantKey` itself, which writes its text, such as \
+             `find(key)` in place of `find(&key)`, or start the query from the tenant model's \
+             `ours()`"
         ),
     }
 }

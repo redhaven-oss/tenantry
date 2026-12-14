@@ -67,6 +67,7 @@ pub struct TenantTable {
     name: String,
     column: String,
     key: String,
+    tenant_keys: bool,
 }
 
 impl TenantTable {
@@ -77,7 +78,20 @@ impl TenantTable {
             name: name.into(),
             column: "tenant_id".to_owned(),
             key: "id".to_owned(),
+            tenant_keys: false,
         }
+    }
+
+    /// Gives the table tenant keys: each key starts with the ID of its tenant and a `.`, as
+    /// `acme.01jf3k5f0v8xg1m7c9q2r4t6yw`.
+    ///
+    /// Then a statement on the table passes by a key of the current tenant alone, as
+    /// `id = 'acme.01jf…'`, and a key of another tenant is stopped. A bound key is stopped,
+    /// because the SQL doesn't hold its tenant, and so is an update that sets the key.
+    #[must_use]
+    pub fn tenant_key(mut self) -> Self {
+        self.tenant_keys = true;
+        self
     }
 
     /// Names the column that holds the tenant's ID.
@@ -126,13 +140,19 @@ pub enum Violation {
     /// what it has in its place.
     Query(Unscoped),
     /// It compares the tenant column with a literal that isn't the ID of the current tenant as
-    /// text, such as the ID of another tenant, or a number.
+    /// text, such as the ID of another tenant, or a number. Or it compares the key of a table with
+    /// [tenant keys](TenantTable::tenant_key) with a literal that isn't a key of the current
+    /// tenant, and then [`Stopped::column`] is the key.
     OtherTenant,
     /// It inserts into a tenant table without the tenant column.
     Insert,
     /// It sets the tenant column in an update, or in the update of an upsert. That can move rows
     /// to another tenant.
     Move,
+    /// It sets the key of a table with [tenant keys](TenantTable::tenant_key) in an update, or in
+    /// the update of an upsert. The key names its tenant, so that can move rows to another tenant.
+    /// [`Stopped::column`] is the key.
+    MoveKey,
     /// It names a tenant table, and the guard can't parse it.
     Unchecked,
 }
@@ -156,6 +176,9 @@ pub enum Unscoped {
     /// Any unique key of the table: an upsert on MySQL or MariaDB updates the row with the same
     /// value of any unique key, and a replace deletes it. That row can be a row of another tenant.
     AnyUniqueKey,
+    /// A bound key of a table with [tenant keys](TenantTable::tenant_key), as `id = ?`. The SQL
+    /// doesn't hold its tenant.
+    BoundKey,
 }
 
 /// A statement that the guard stopped: what it did wrong, and to which tenant table.
@@ -165,11 +188,16 @@ pub struct Stopped {
     pub violation: Violation,
     /// The tenant table.
     pub table: String,
-    /// The tenant column of the table.
+    /// The column that the statement compared or set: the tenant column of the table, or its key
+    /// for [`Violation::MoveKey`] and for [`Violation::OtherTenant`] by a key of another tenant.
     pub column: String,
 }
 
-type Stop<'a> = (Violation, &'a TenantTable);
+type Stop<'a> = (Violation, &'a TenantTable, &'a str);
+
+fn stop(violation: Violation, table: &TenantTable) -> Stop<'_> {
+    (violation, table, &table.column)
+}
 
 /// Checks each statement against the tenant tables.
 pub struct Guard {
@@ -233,6 +261,12 @@ impl Guard {
     /// An update that sets the tenant column is stopped, whatever the value, and so is the update
     /// of an upsert.
     ///
+    /// A statement on a table with [tenant keys](TenantTable::tenant_key) and without the tenant
+    /// condition passes by a key of `tenant`, as `id = 'acme.01jf…'`. A key of another tenant is
+    /// stopped, and so is a key that names no tenant, such as a number. A bound key is stopped, in
+    /// a write too, unless MySQL reads back the row that the code at `location` inserted. An
+    /// update that sets the key is stopped, whatever the value.
+    ///
     /// An upsert finds its row by a unique key. It passes when its conflict target holds the tenant
     /// column, or the `where` of its `do update` has the tenant condition. An upsert on MySQL or
     /// MariaDB is stopped, because it can update the row of any unique key, and so is a replace.
@@ -269,10 +303,10 @@ impl Guard {
                 Ok(())
             }
             Ok(_) => Ok(()),
-            Err((violation, table)) => Err(Stopped {
+            Err((violation, table, column)) => Err(Stopped {
                 violation,
                 table: table.name.clone(),
-                column: table.column.clone(),
+                column: column.to_owned(),
             }),
         }
     }
@@ -293,7 +327,7 @@ impl Guard {
             return Ok(None);
         };
         let Ok(statements) = Parser::parse_sql(dialect(driver).as_ref(), sql) else {
-            return Err((Violation::Unchecked, named));
+            return Err(stop(Violation::Unchecked, named));
         };
         if driver == Driver::Sqlite && tenant.is_none() && rebuilds(&self.tables, &statements) {
             return Ok(None);
@@ -336,7 +370,7 @@ impl<'a> Visitor for Checker<'a, '_> {
             Statement::Update(update) => self.update(update),
             Statement::Delete(delete) => self.delete(delete),
             _ if changes_the_schema(statement) => ControlFlow::Continue(()),
-            _ => ControlFlow::Break((Violation::Unchecked, self.named)),
+            _ => ControlFlow::Break(stop(Violation::Unchecked, self.named)),
         }
     }
 
@@ -358,7 +392,7 @@ impl<'a> Checker<'a, '_> {
             .iter()
             .any(|column| last(column).is_some_and(is(&table.column)))
         {
-            return ControlFlow::Break((Violation::Insert, table));
+            return ControlFlow::Break(stop(Violation::Insert, table));
         }
         let updates: &[Assignment] = match &insert.on {
             Some(OnInsert::DuplicateKeyUpdate(assignments)) => assignments,
@@ -367,10 +401,10 @@ impl<'a> Checker<'a, '_> {
                 ..
             })) => &update.assignments,
             None | Some(OnInsert::OnConflict(_)) => &[],
-            Some(_) => return ControlFlow::Break((Violation::Unchecked, table)),
+            Some(_) => return ControlFlow::Break(stop(Violation::Unchecked, table)),
         };
-        if sets(updates, table) {
-            return ControlFlow::Break((Violation::Move, table));
+        if let Some(moved) = moves(updates, table) {
+            return ControlFlow::Break(moved);
         }
         self.upsert(insert, name, table)?;
         self.inserted = self
@@ -387,7 +421,7 @@ impl<'a> Checker<'a, '_> {
         name: &ObjectName,
         table: &'a TenantTable,
     ) -> ControlFlow<Stop<'a>> {
-        let any_key = ControlFlow::Break((Violation::Query(Unscoped::AnyUniqueKey), table));
+        let any_key = ControlFlow::Break(stop(Violation::Query(Unscoped::AnyUniqueKey), table));
         let (target, selection) = match &insert.on {
             _ if insert.replace_into || matches!(insert.or, Some(SqliteOnConflict::Replace)) => {
                 return any_key;
@@ -411,7 +445,7 @@ impl<'a> Checker<'a, '_> {
             .iter()
             .any(|value| value.names_another_tenant(self.tenant))
         {
-            return ControlFlow::Break((Violation::OtherTenant, table));
+            return ControlFlow::Break(stop(Violation::OtherTenant, table));
         }
         let keyed = matches!(
             target,
@@ -419,7 +453,7 @@ impl<'a> Checker<'a, '_> {
                 if columns.iter().any(|column| is(&table.column)(&column.value))
         );
         if tenants.is_empty() && !keyed {
-            return ControlFlow::Break((Violation::Query(Unscoped::UniqueKey), table));
+            return ControlFlow::Break(stop(Violation::Query(Unscoped::UniqueKey), table));
         }
 
         ControlFlow::Continue(())
@@ -431,9 +465,9 @@ impl<'a> Checker<'a, '_> {
         let moved = written
             .iter()
             .filter_map(|source| self.tenant_table(source.name))
-            .find(|table| sets(&update.assignments, table));
-        if let Some(table) = moved {
-            return ControlFlow::Break((Violation::Move, table));
+            .find_map(|table| moves(&update.assignments, table));
+        if let Some(stopped) = moved {
+            return ControlFlow::Break(stopped);
         }
         let tenant_table = written
             .iter()
@@ -441,7 +475,7 @@ impl<'a> Checker<'a, '_> {
         if let Some(table) = tenant_table
             && matches!(update.or, Some(SqliteOnConflict::Replace))
         {
-            return ControlFlow::Break((Violation::Query(Unscoped::AnyUniqueKey), table));
+            return ControlFlow::Break(stop(Violation::Query(Unscoped::AnyUniqueKey), table));
         }
         let from = match &update.from {
             Some(
@@ -492,27 +526,43 @@ impl<'a> Checker<'a, '_> {
                 .iter()
                 .any(|value| value.names_another_tenant(self.tenant))
             {
-                return ControlFlow::Break((Violation::OtherTenant, table));
+                return ControlFlow::Break(stop(Violation::OtherTenant, table));
             }
-            let by_key = write
-                || self
-                    .created
-                    .is_some_and(|created| std::ptr::eq(created, table));
-            let keyed = by_key && !values(&table.key).is_empty();
-            if tenants.is_empty() && !keyed {
-                let mut found = Found {
-                    column: &table.column,
-                    source,
-                    sole,
-                    nested: 0,
-                    named: false,
-                    constant: None,
-                };
-                for condition in [selection, source.on].into_iter().flatten() {
-                    let ControlFlow::Continue(()) = condition.visit(&mut found);
+            if !tenants.is_empty() {
+                continue;
+            }
+            let keys = values(&table.key);
+            let created = self
+                .created
+                .is_some_and(|created| std::ptr::eq(created, table));
+            if table.tenant_keys && !keys.is_empty() {
+                if keys
+                    .iter()
+                    .any(|key| key.names_a_key_of_another_tenant(self.tenant))
+                {
+                    return ControlFlow::Break((Violation::OtherTenant, table, &table.key));
                 }
-                return ControlFlow::Break((Violation::Query(found.unscoped()), table));
+                let by_its_text = keys.iter().any(|key| !matches!(key, Compared::Bound));
+                if by_its_text || created {
+                    continue;
+                }
+                return ControlFlow::Break(stop(Violation::Query(Unscoped::BoundKey), table));
             }
+            if (write || created) && !keys.is_empty() {
+                continue;
+            }
+            let mut found = Found {
+                column: &table.column,
+                source,
+                sole,
+                nested: 0,
+                named: false,
+                constant: None,
+            };
+            for condition in [selection, source.on].into_iter().flatten() {
+                let ControlFlow::Continue(()) = condition.visit(&mut found);
+            }
+            return ControlFlow::Break(stop(Violation::Query(found.unscoped()), table));
         }
 
         ControlFlow::Continue(())
@@ -694,14 +744,24 @@ fn collect<'a>(table: &'a TableWithJoins, sources: &mut Vec<Source<'a>>, others:
     }
 }
 
-fn sets(assignments: &[Assignment], table: &TenantTable) -> bool {
+fn moves<'a>(assignments: &[Assignment], table: &'a TenantTable) -> Option<Stop<'a>> {
+    if sets(assignments, &table.column) {
+        Some(stop(Violation::Move, table))
+    } else if table.tenant_keys && sets(assignments, &table.key) {
+        Some((Violation::MoveKey, table, &table.key))
+    } else {
+        None
+    }
+}
+
+fn sets(assignments: &[Assignment], column: &str) -> bool {
     assignments
         .iter()
         .flat_map(|assignment| match &assignment.target {
             AssignmentTarget::ColumnName(column) => std::slice::from_ref(column),
             AssignmentTarget::Tuple(columns) => columns.as_slice(),
         })
-        .any(|column| last(column).is_none_or(is(&table.column)))
+        .any(|target| last(target).is_none_or(is(column)))
 }
 
 fn conjuncts<'a>(expr: Option<&'a Expr>) -> Box<dyn Iterator<Item = &'a Expr> + 'a> {
@@ -772,7 +832,19 @@ impl<'e> Compared<'e> {
             Self::Other => true,
         }
     }
+
+    fn names_a_key_of_another_tenant(&self, tenant: Option<&str>) -> bool {
+        match self {
+            Self::Bound => false,
+            Self::Id(key) => key
+                .split_once(KEY_SEPARATOR)
+                .is_none_or(|(of, _)| tenant != Some(of)),
+            Self::Other => true,
+        }
+    }
 }
+
+const KEY_SEPARATOR: char = '.';
 
 fn refers(expr: &Expr, column: &str, source: &Source<'_>, sole: bool) -> bool {
     let (qualifiers, name) = match expr {
@@ -1487,12 +1559,229 @@ mod tests {
         ));
     }
 
+    fn by_key(driver: Driver, tenant: Option<&str>, sql: &str) -> Option<Violation> {
+        let keyed = Guard::new(vec![TenantTable::new("projects").tenant_key()]);
+        let violation = keyed
+            .inspect(driver, sql, tenant, None)
+            .err()
+            .map(|(violation, ..)| violation);
+        let renamed = TenantTable::new("projects")
+            .column("team_id")
+            .key("uuid")
+            .tenant_key();
+        let sql = sql
+            .replace("tenant_id", "team_id")
+            .replace("`id`", "`uuid`")
+            .replace(r#""id""#, r#""uuid""#);
+        let renamed = Guard::new(vec![renamed])
+            .inspect(driver, &sql, tenant, None)
+            .err()
+            .map(|(violation, ..)| violation);
+        assert_eq!(renamed, violation, "{sql}");
+        violation
+    }
+
+    fn by_key_on_each_driver(key: &str) -> Vec<(Driver, String)> {
+        vec![
+            (
+                Driver::Sqlite,
+                format!(
+                    "select `projects`.* from `projects` where `projects`.`id` = {key} limit 1"
+                ),
+            ),
+            (
+                Driver::Postgres,
+                format!(r#"select * from "projects" where "projects"."id" = {key} limit 1"#),
+            ),
+            (
+                Driver::MySql,
+                format!("update `projects` set `name` = ? where `projects`.`id` = {key}"),
+            ),
+            (
+                Driver::MariaDb,
+                format!("delete from `projects` where `projects`.`id` = {key}"),
+            ),
+            (
+                Driver::Postgres,
+                format!(r#"update "projects" set "name" = $1 where {key} = "id""#),
+            ),
+            (
+                Driver::Sqlite,
+                format!("delete from `projects` where `name` = ? and (`id` = {key})"),
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_statement_by_a_key_of_the_current_tenant_passes() {
+        for (driver, sql) in by_key_on_each_driver("'acme.01jf3k5f0v8xg1m7c9q2r4t6yw'") {
+            assert_eq!(by_key(driver, Some("acme"), &sql), None, "{sql}");
+        }
+        for (driver, sql) in [
+            (
+                Driver::Sqlite,
+                "select * from `projects` where `id` = ? and `id` = 'acme.01jf'",
+            ),
+            (
+                Driver::Postgres,
+                r#"select * from "projects" as "p" where "p"."id" = 'acme.01jf'"#,
+            ),
+            (
+                Driver::MySql,
+                "select * from `users` inner join `projects` on `projects`.`user_id` = `users`.`id` and `projects`.`id` = 'acme.01jf'",
+            ),
+            (
+                Driver::Sqlite,
+                "select * from `projects` where `tenant_id` = 'acme' and `id` = 'globex.01jf'",
+            ),
+            (
+                Driver::Postgres,
+                r#"select * from "projects" where "tenant_id" = $1 and "id" = $2"#,
+            ),
+        ] {
+            assert_eq!(by_key(driver, Some("acme"), sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_statement_by_a_key_of_another_tenant_is_stopped() {
+        for key in [
+            "'globex.01jf3k5f0v8xg1m7c9q2r4t6yw'",
+            "'acme_x.01jf3k5f0v8xg1m7c9q2r4t6yw'",
+            "'acme-x.01jf3k5f0v8xg1m7c9q2r4t6yw'",
+            "'ACME.01jf3k5f0v8xg1m7c9q2r4t6yw'",
+            "'.acme.01jf3k5f0v8xg1m7c9q2r4t6yw'",
+            "'acme'",
+            "'acme01jf3k5f0v8xg1m7c9q2r4t6yw'",
+            "7",
+            "-7",
+            "NULL",
+        ] {
+            for (driver, sql) in by_key_on_each_driver(key) {
+                let stopped = by_key(driver, Some("acme"), &sql);
+                assert_eq!(stopped, Some(Violation::OtherTenant), "{sql}");
+            }
+        }
+        for (driver, sql) in by_key_on_each_driver("'acme.01jf'") {
+            assert_eq!(
+                by_key(driver, Some("acme_x"), &sql),
+                Some(Violation::OtherTenant)
+            );
+            assert_eq!(by_key(driver, None, &sql), Some(Violation::OtherTenant));
+        }
+        let both = "select * from `projects` where `id` = 'acme.01jf' and `id` = 'globex.01jf'";
+        assert_eq!(
+            by_key(Driver::Sqlite, Some("acme"), both),
+            Some(Violation::OtherTenant)
+        );
+
+        let renamed = TenantTable::new("projects")
+            .column("team_id")
+            .key("uuid")
+            .tenant_key();
+        let guard = Guard::new(vec![renamed]);
+        for (sql, compared) in [
+            ("select * from projects where uuid = 'globex.01jf'", "uuid"),
+            ("select * from projects where team_id = 'globex'", "team_id"),
+        ] {
+            let stopped = guard.check(Driver::Sqlite, sql, Location::caller(), Some("acme"));
+            let column = stopped.map_err(|stopped| (stopped.violation, stopped.column));
+            assert_eq!(column, Err((Violation::OtherTenant, compared.to_owned())));
+        }
+    }
+
+    #[test]
+    fn a_bound_key_of_a_table_with_tenant_keys_is_stopped() {
+        for key in ["?", "$1"] {
+            for (driver, sql) in by_key_on_each_driver(key) {
+                if (key == "$1") != (driver == Driver::Postgres) {
+                    continue;
+                }
+                let stopped = by_key(driver, Some("acme"), &sql);
+                assert_eq!(stopped, Some(Violation::Query(Unscoped::BoundKey)), "{sql}");
+                assert_eq!(by_key(driver, None, &sql), stopped, "{sql}");
+            }
+        }
+        let loose = "select * from `projects` where `id` = 'acme.01jf' or `name` = ?";
+        assert_eq!(
+            by_key(Driver::Sqlite, Some("acme"), loose),
+            Some(Violation::Query(Unscoped::Missing))
+        );
+
+        let write = "update `projects` set `name` = ? where `projects`.`id` = ?";
+        assert_eq!(violation(Driver::Sqlite, Some("acme"), write), None);
+    }
+
+    #[test]
+    fn mysql_reads_back_the_row_that_it_inserted_by_a_bound_key() {
+        let guard = Guard::new(vec![TenantTable::new("projects").tenant_key()]);
+        let insert = "insert into `projects` (`id`, `tenant_id`, `name`) values (?, ?, ?)";
+        let read = "select * from `projects` where `projects`.`id` = ? limit 1";
+        let inserted = guard.inspect(Driver::MySql, insert, Some("acme"), None);
+        assert!(matches!(inserted, Ok(Some(0))));
+
+        let created = Some(&guard.tables[0]);
+        assert!(matches!(
+            guard.inspect(Driver::MySql, read, Some("acme"), created),
+            Ok(None)
+        ));
+        assert!(matches!(
+            guard.inspect(Driver::MySql, read, Some("acme"), None),
+            Err((Violation::Query(Unscoped::BoundKey), ..))
+        ));
+    }
+
+    #[test]
+    fn an_update_that_sets_the_key_of_a_table_with_tenant_keys_is_stopped() {
+        for (driver, sql) in [
+            (
+                Driver::Sqlite,
+                "update `projects` set `id` = ? where `projects`.`id` = 'acme.01jf'",
+            ),
+            (
+                Driver::Postgres,
+                r#"update "projects" set "name" = $1, "id" = 'acme.02jf' where "tenant_id" = 'acme'"#,
+            ),
+            (
+                Driver::MySql,
+                "update `projects` as `p` set `p`.`id` = ? where `p`.`tenant_id` = 'acme'",
+            ),
+            (
+                Driver::Postgres,
+                r#"update "projects" set ("name", "id") = ($1, $2) where "tenant_id" = 'acme'"#,
+            ),
+            (
+                Driver::Postgres,
+                r#"insert into "projects" ("id", "tenant_id") values ($1, $2) on conflict ("tenant_id", "id") do update set "id" = "excluded"."id""#,
+            ),
+        ] {
+            let stopped = by_key(driver, Some("acme"), sql);
+            assert_eq!(stopped, Some(Violation::MoveKey), "{sql}");
+        }
+        let both = "update `projects` set `tenant_id` = ?, `id` = ? where `tenant_id` = 'acme'";
+        assert_eq!(
+            by_key(Driver::Sqlite, Some("acme"), both),
+            Some(Violation::Move)
+        );
+        let without_tenant_keys = "update `projects` set `id` = ? where `tenant_id` = 'acme'";
+        assert_eq!(
+            violation(Driver::Sqlite, Some("acme"), without_tenant_keys),
+            None
+        );
+
+        let guard = Guard::new(vec![TenantTable::new("projects").key("uuid").tenant_key()]);
+        let set = "update projects set uuid = ? where tenant_id = 'acme'";
+        let stopped = guard.check(Driver::Sqlite, set, Location::caller(), Some("acme"));
+        let column = stopped.map_err(|stopped| (stopped.violation, stopped.column));
+        assert_eq!(column, Err((Violation::MoveKey, "uuid".to_owned())));
+    }
+
     fn violation(driver: Driver, tenant: Option<&str>, sql: &str) -> Option<Violation> {
         let guard = Guard::new(vec!["projects".into()]);
         guard
             .inspect(driver, sql, tenant, None)
             .err()
-            .map(|(violation, _)| violation)
+            .map(|(violation, ..)| violation)
     }
 
     #[test]
@@ -1692,6 +1981,8 @@ mod tests {
             NegativeText,
             Null,
             Placeholder,
+            Key,
+            OtherKey,
         }
 
         const TENANTS: [Option<&str>; 5] = [Some("1"), Some("-1"), Some("acme"), Some("2"), None];
@@ -1749,7 +2040,7 @@ mod tests {
         #[derive(Clone, Debug)]
         enum Kind {
             Select { alias: bool },
-            Update { moves: bool },
+            Update { sets: &'static str },
             Delete,
             Insert(Vec<&'static str>),
         }
@@ -1759,21 +2050,34 @@ mod tests {
             driver: Driver,
             quoted: bool,
             tenant: bool,
+            tenant_keys: bool,
             current: Option<&'static str>,
             kind: Kind,
             condition: Option<Condition>,
         }
 
         impl Statement {
+            fn guard(&self) -> Guard {
+                let projects = TenantTable::new("projects");
+                if self.tenant_keys {
+                    Guard::new(vec![projects.tenant_key()])
+                } else {
+                    Guard::new(vec![projects])
+                }
+            }
+
             fn violation(&self) -> Option<Violation> {
                 let (write, alias) = match &self.kind {
                     _ if !self.tenant => return None,
                     Kind::Insert(columns) => {
                         return (!columns.contains(&"tenant_id")).then_some(Violation::Insert);
                     }
-                    Kind::Update { moves: true } => return Some(Violation::Move),
+                    Kind::Update { sets: "tenant_id" } => return Some(Violation::Move),
+                    Kind::Update { sets: "id" } if self.tenant_keys => {
+                        return Some(Violation::MoveKey);
+                    }
                     Kind::Select { alias } => (false, *alias),
-                    Kind::Update { moves: false } | Kind::Delete => (true, false),
+                    Kind::Update { .. } | Kind::Delete => (true, false),
                 };
                 let conjuncts = self.condition.as_ref().map_or_default(Condition::conjuncts);
                 let tenants: Vec<Value> = conjuncts
@@ -1787,20 +2091,51 @@ mod tests {
                         _ => None,
                     })
                     .collect();
-                let keyed = conjuncts.iter().any(|condition| {
-                    matches!(condition, Condition::Atom(Atom::Key(qualifier, ..)) if qualifier.refers(alias))
-                });
+                let keys: Vec<Value> = conjuncts
+                    .iter()
+                    .filter_map(|condition| match condition {
+                        Condition::Atom(Atom::Key(qualifier, value, _))
+                            if qualifier.refers(alias) =>
+                        {
+                            Some(*value)
+                        }
+                        _ => None,
+                    })
+                    .collect();
                 if tenants
                     .iter()
                     .any(|value| self.names_another_tenant(*value))
                 {
                     return Some(Violation::OtherTenant);
                 }
-                if !tenants.is_empty() || (write && keyed) {
+                if !tenants.is_empty() {
+                    return None;
+                }
+                if self.tenant_keys && !keys.is_empty() {
+                    if keys
+                        .iter()
+                        .any(|value| self.names_a_key_of_another_tenant(*value))
+                    {
+                        return Some(Violation::OtherTenant);
+                    }
+                    if keys.iter().any(|key| !matches!(key, Value::Placeholder)) {
+                        return None;
+                    }
+                    return Some(Violation::Query(Unscoped::BoundKey));
+                }
+                if write && !keys.is_empty() {
                     return None;
                 }
 
                 Some(Violation::Query(self.unscoped(alias)))
+            }
+
+            fn names_a_key_of_another_tenant(&self, value: Value) -> bool {
+                match value {
+                    Value::Key => self.current != Some("acme"),
+                    Value::Placeholder => false,
+                    _ => true,
+                }
             }
 
             fn unscoped(&self, alias: bool) -> Unscoped {
@@ -1833,6 +2168,8 @@ mod tests {
                     Value::Text => "acme",
                     Value::NumberText => "1",
                     Value::NegativeText => "-1",
+                    Value::Key => "acme.01jf",
+                    Value::OtherKey => "acme_x.01jf",
                     Value::Number | Value::Negative | Value::Null => return true,
                     Value::Placeholder => return false,
                 };
@@ -1861,6 +2198,8 @@ mod tests {
                     (Value::Null, _) => "NULL",
                     (Value::Placeholder, Driver::Postgres) => "$1",
                     (Value::Placeholder, _) => "?",
+                    (Value::Key, _) => "'acme.01jf'",
+                    (Value::OtherKey, _) => "'acme_x.01jf'",
                 }
             }
 
@@ -1927,8 +2266,8 @@ mod tests {
                     Kind::Select { alias: true } => {
                         format!("SELECT * FROM {table} AS {}{filter}", self.ident("p"))
                     }
-                    Kind::Update { moves } => {
-                        let column = self.ident(if *moves { "tenant_id" } else { "name" });
+                    Kind::Update { sets } => {
+                        let column = self.ident(sets);
                         format!("UPDATE {table} SET {column} = 'acme'{filter}")
                     }
                     Kind::Delete => format!("DELETE FROM {table}{filter}"),
@@ -1962,7 +2301,9 @@ mod tests {
                 Just(Value::NumberText),
                 Just(Value::NegativeText),
                 Just(Value::Null),
-                Just(Value::Placeholder)
+                Just(Value::Placeholder),
+                Just(Value::Key),
+                Just(Value::OtherKey)
             ]
         }
 
@@ -1991,7 +2332,8 @@ mod tests {
         fn statement() -> impl Strategy<Value = Statement> {
             let kind = prop_oneof![
                 any::<bool>().prop_map(|alias| Kind::Select { alias }),
-                any::<bool>().prop_map(|moves| Kind::Update { moves }),
+                prop::sample::select(vec!["name", "tenant_id", "id"])
+                    .prop_map(|sets| Kind::Update { sets }),
                 Just(Kind::Delete),
                 prop::sample::subsequence(vec!["tenant_id", "name", "user_id"], 1..=3)
                     .prop_shuffle()
@@ -2001,20 +2343,22 @@ mod tests {
                 prop::sample::select(DRIVERS.to_vec()),
                 any::<bool>(),
                 prop::bool::weighted(0.8),
+                any::<bool>(),
                 prop::sample::select(TENANTS.to_vec()),
                 kind,
                 prop::option::weighted(0.9, condition()),
             )
-                .prop_map(|(driver, quoted, tenant, current, kind, condition)| {
-                    Statement {
+                .prop_map(
+                    |(driver, quoted, tenant, tenant_keys, current, kind, condition)| Statement {
                         driver,
                         quoted,
                         tenant,
+                        tenant_keys,
                         current,
                         kind,
                         condition,
-                    }
-                })
+                    },
+                )
         }
 
         fn on_each_driver(sql: &str) -> Result<(), TestCaseError> {
@@ -2080,12 +2424,12 @@ mod tests {
             #[test]
             fn the_guard_agrees_with_the_grammar(statement in statement()) {
                 let sql = statement.sql();
-                let guard = Guard::new(vec!["projects".into()]);
+                let guard = statement.guard();
                 let inspected = guard.inspect(statement.driver, &sql, statement.current, None);
 
-                let parsed = !matches!(inspected, Err((Violation::Unchecked, _)));
+                let parsed = !matches!(inspected, Err((Violation::Unchecked, ..)));
                 prop_assert!(parsed, "the parser refuses {}", sql);
-                let violation = inspected.err().map(|(violation, _)| violation);
+                let violation = inspected.err().map(|(violation, ..)| violation);
                 prop_assert_eq!(violation, statement.violation(), "{}", sql);
             }
 

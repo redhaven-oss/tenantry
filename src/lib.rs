@@ -42,6 +42,7 @@ mod guard;
 mod host;
 mod identify;
 pub mod impersonation;
+mod key;
 mod migrator;
 mod model;
 mod registry;
@@ -63,6 +64,7 @@ use self::database::Database;
 pub use self::guard::{TenantCondition, TenantTable};
 use self::identify::{By, Stored};
 pub use self::identify::{Resolver, by, require_central, require_tenant, throttle};
+pub use self::key::TenantKey;
 pub use self::migrator::{TenantMigrations, tenant_migrations};
 pub use self::model::{TenantHooks, TenantModel, TenantScope, hooks, tenant_model};
 use self::registry::TenantRows;
@@ -137,6 +139,10 @@ impl TenantryServiceProvider {
     /// The guard reads the ID that [`scope`] writes into the SQL. The SQL doesn't hold a bound
     /// value, so a condition with one passes, whatever tenant it names.
     ///
+    /// [`TenantTable::tenant_key`] gives the table [tenant keys](TenantKey). Then a statement by
+    /// its key passes only for a key of the current tenant as text, and an update that sets the
+    /// key is stopped.
+    ///
     /// [`tenants::delete`] deletes the tenant's rows of the table, on the application's
     /// connection. It reads the type of the tenant column from the database, and skips a table
     /// that the connection doesn't have.
@@ -179,11 +185,21 @@ impl TenantryServiceProvider {
     /// The guard checks only the tables that the provider names. Each statement on the table of a
     /// tenant model that it doesn't name fails with [`Error::UnnamedTenantModel`], in [`central`]
     /// too. A statement that changes the schema, such as a migration's, still runs.
+    ///
+    /// A model whose key is a [`TenantKey`] gets a table with tenant keys, as
+    /// [`TenantTable::tenant_key`] gives. Then its `find`, `refresh`, save, `delete`, and
+    /// `update_values` by its key pass in its tenant, and fail with [`Error::OtherTenant`] in
+    /// another.
     #[must_use]
     pub fn tenant_model<M: TenantModel>(self) -> Self {
         let table = TenantTable::new(M::META.table)
             .column(M::COLUMN.name())
             .key(M::META.key.name());
+        let table = if key::is_a_tenant_key::<M::Key>() {
+            table.tenant_key()
+        } else {
+            table
+        };
         self.with_rows(table, M::META.connection, Some(TenantId::is_a::<M::Value>))
     }
 
@@ -434,6 +450,13 @@ pub enum Error {
     #[error("a tenant ID has 1 to 63 lower case letters, digits, `-`, or `_`")]
     #[status(404)]
     InvalidId,
+    /// Text isn't a [`TenantKey`]: a tenant's ID, a `.`, and 26 lower case letters and digits.
+    /// The message leaves the text out, because it can come from outside the application.
+    ///
+    /// Text that is no key names no row, so a request gets a 404.
+    #[error("a tenant key is a tenant ID, a `.`, and 26 lower case letters and digits")]
+    #[status(404)]
+    InvalidKey,
     /// No tenant has this ID.
     #[error("the tenant `{id}` doesn't exist")]
     #[status(404)]
@@ -593,17 +616,22 @@ pub enum Error {
     /// another tenant, or with a number. A query built in one tenant and run in another does,
     /// because [`scope`] writes the ID of the tenant that it is called in. [`scope`] writes the ID
     /// as text, such as `tenant_id = '7'`.
+    ///
+    /// On a table with [tenant keys](TenantKey), it compared the key with a key of another tenant,
+    /// and then `column` is the key. A model read in one tenant and saved in another does, and so
+    /// does a model made by `Deserialize` from a key of another tenant.
     #[error(
-        "the query {} compares `{column}` of the tenant table `{table}` with the ID of another tenant, \
-         or with a number; `scope` writes the tenant that it is called in, as text, so a query built in one tenant \
-         and run in another names the first; build the query in the closure of `laravel_tenantry::run` with \
+        "the query {} compares `{column}` of the tenant table `{table}` with the ID or a key of another \
+         tenant, or with a number; `scope` writes the tenant that it is called in, as text, so a query built in one \
+         tenant and run in another names the first, and a tenant key names the tenant of its row; read a model by \
+         its key in the tenant that runs it, build the query in the closure of `laravel_tenantry::run` with \
          `laravel_tenantry::scope`, or run it in `laravel_tenantry::central`",
         guard::At(.location)
     )]
     OtherTenant {
         /// The tenant table.
         table: String,
-        /// The tenant column of the table.
+        /// The tenant column of the table, or its key.
         column: String,
         /// Where the statement was built: a line of the application's code, or of the framework for
         /// a function that doesn't pass on its caller, such as a model's `find`.
@@ -627,6 +655,9 @@ pub enum Error {
     /// An update of a tenant table, or the update of an upsert, set its tenant column. That can
     /// move rows to another tenant. A model's save writes only the columns that changed, so a save
     /// that keeps the tenant passes.
+    ///
+    /// On a table with [tenant keys](TenantKey), it set the key, and then `column` is the key. A key
+    /// names its tenant, so a new key can move the row to another tenant.
     #[error(
         "the statement {} sets `{column}` of the tenant table `{table}` in an update, which can move \
          rows to another tenant; leave `{column}` out of the update, or move the rows in `laravel_tenantry::central`",
@@ -635,7 +666,7 @@ pub enum Error {
     MovesRows {
         /// The tenant table.
         table: String,
-        /// The tenant column of the table.
+        /// The tenant column of the table, or its key.
         column: String,
         /// Where the statement was built: a line of the application's code, or of the framework for
         /// a function that doesn't pass on its caller, such as a model's `find`.

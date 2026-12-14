@@ -13,5 +13,5 @@ disallowed-methods = [
 ]
 
 disallowed-types = [
-    { path = "laravel::db::AssertSqlSafe", reason = "it sends text as SQL with no bound values. Bind values with the query builder. Only `statement` in `src/database.rs` sends SQL text, for statements that take no values, and only `TenantId::literal` in `src/tenant.rs` writes a value into SQL: a tenant's ID, which needs no escape" },
+    { path = "laravel::db::AssertSqlSafe", reason = "it sends text as SQL with no bound values. Bind values with the query builder. Only `statement` in `src/database.rs` sends SQL text, for statements that take no values. Only `TenantId::literal` in `src/tenant.rs` and `TenantKey::literal` in `src/key.rs` write a value into SQL: a tenant's ID or a tenant key, which needs no escape. `TenantKey::prefix_check` writes the names of two columns, which `TenantKey::check` allows only without quotes" },
 ]
