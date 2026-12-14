@@ -239,6 +239,22 @@ async fn a_read_by_a_list_of_keys_needs_the_tenant_condition(
     .await
 }
 
+/// A key needs a tenant, so a create outside `run` fails on the tenant model's hook, before the
+/// model asks for a key.
+#[laravel::test(app = app)]
+async fn a_create_outside_a_tenant_fails_with_no_tenant(_app: Application) -> laravel::Result<()> {
+    assert_stopped!(
+        Error::NoTenant,
+        [
+            central(|| create!(Board { name: "Central" })),
+            create!(Board { name: "Outside" }),
+        ]
+    );
+    let boards = central(|| Board::query().get()).await?;
+    assert!(boards.is_empty());
+    Ok(())
+}
+
 #[laravel::test(app = app)]
 async fn an_update_that_sets_the_key_is_stopped(_app: Application) -> laravel::Result<()> {
     run(acme(), || async {
