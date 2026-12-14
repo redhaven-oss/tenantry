@@ -411,15 +411,15 @@ An upsert finds the row that it updates by a unique key, not by `tenant_id`, and
 
 MySQL and MariaDB update the row of any unique key, whatever `unique_by` names, so there the guard stops each upsert on a tenant table. A replace deletes the row of any unique key, so the guard stops each one on a tenant table: `replace into`, and SQLite's `insert or replace` and `update or replace`. A stopped upsert or replace fails with `Error::Unscoped`, whose `condition` is `TenantCondition::UniqueKey` or `TenantCondition::AnyUniqueKey`. In its place, update the tenant's rows through `ours`, and insert the new ones.
 
-The guard also passes an update or delete of one row by its `id`, because that is how a model saves and deletes itself. Such an update still can't set `tenant_id`. The guard doesn't check statements in `central`.
+The guard also passes an update or delete of one row by its `id`, because that is how a model saves and deletes itself. Such an update still can't set `tenant_id`. On a table with tenant keys, it passes only a key of the current tenant, as "Tenant keys" says. The guard doesn't check statements in `central`.
 
 MySQL returns no inserted row, so there the framework reads a new model back by its `id`. The guard passes that read: a read of one row by its `id`, from the place in your code that inserted into the table.
 
-Some framework features read a tenant table by `id` alone, so the guard stops them: `Project::find`, `find_or_fail`, `fresh`, `refresh`, a model's `update_values`, route model binding of a tenant model, and a tenant model stored in a job. Each has a way through `ours`:
+Some framework features read a tenant table by `id` alone, so the guard stops them, unless the table has tenant keys: `Project::find`, `find_or_fail`, `fresh`, `refresh`, a model's `update_values`, route model binding of a tenant model, and a tenant model stored in a job. Each has a way through `ours`:
 
 - In place of `Project::find(id)`, call `Project::ours().find(id)`. `find_or_fail` is the same.
 - In place of `fresh` and `refresh`, read the model again: `Project::ours().find(project.id)`.
-- In place of `project.update_values(values)`, update the row through `ours`: `Project::ours().filter(Project::id.eq(project.id)).update_values(values)`. It returns the number of rows that it changed, and doesn't reload the model. A model's `update_values` updates its row by its `id`, then reloads the model as `refresh` does. Its update sends the SQL of a model's save, so the guard can't stop it. The guard stops the reload, after the update ran: the call fails with `Error::Unscoped`, the row has the new values, and the model keeps the old ones. Don't call it again for a value that SQL computes, such as `col("views") + 1`, because the value would change twice.
+- In place of `project.update_values(values)`, update the row through `ours`: `Project::ours().filter(Project::id.eq(project.id)).update_values(values)`. It returns the number of rows that it changed, and doesn't reload the model. A model's `update_values` updates its row by its `id`, then reloads the model as `refresh` does. Its update sends the SQL of a model's save, so the guard can't stop it. The guard stops the reload, after the update ran: the call fails with `Error::Unscoped`, the row has the new values, and the model keeps the old ones. Don't call it again for a value that SQL computes, such as `col("views") + 1`, because the value would change twice. A table with tenant keys doesn't have this limit: the guard stops the update by a key of another tenant, before it runs.
 - A handler takes `laravel_tenantry::Ours<Project>` in place of `Project`.
 - A job carries the model's ID, and reads the model in `handle`. See "Queued jobs".
 
@@ -448,6 +448,72 @@ route.scope_bindings().group(|route| {
 `laravel-rust` 0.3 lets `Ours` pass there without the call. The release after it fails the request with a 500: only a `#[model]` supports scoped bindings. Any parameter before `{project}` counts, in the path or the domain, such as the `{tenant}` of `by::path()`. The route of `routing.channels` scopes its bindings too, so a channel callback takes the ID through `Params`, as in "Broadcast channels".
 
 To find the project among the parent's, take `Project` under a parent that isn't a tenant model, as in `/users/{user}/projects/{project:slug}`. The framework finds the project through `User::projects`, and that relationship's `filter = Project::scope()` holds the tenant's condition. Without that filter, or without a parent, the guard stops the read.
+
+### Tenant keys
+
+A tenant key names its tenant, so the guard can check a statement by the key alone. Give a tenant model a key of type `TenantKey`:
+
+```rust
+use laravel::model::model;
+use laravel_tenantry::TenantKey;
+
+#[laravel_tenantry::tenant_model]
+#[model]
+pub struct Board {
+    pub id: TenantKey,
+    pub tenant_id: String,
+    pub name: String,
+}
+```
+
+A key is the tenant's ID, a `.`, and a ULID in lower case, as `acme.01jf3k5f0v8xg1m7c9q2r4t6yw`. A create in `run` gives the model a new key of the tenant. A tenant's keys sort by the time that they were made. A `.` needs no escape in a URL, and a tenant's ID can't hold one.
+
+`tenant_model` gives the model's table tenant keys. A table without a tenant model takes `TenantTable::new("boards").tenant_key()`. On such a table:
+
+- A statement by a key of the current tenant passes: a model's `find`, `find_or_fail`, `fresh`, `refresh`, save, `delete`, and `update_values`, and route model binding of the model itself.
+- A statement by a key of another tenant fails with `Error::OtherTenant`, before it reaches the database. So a model of another tenant that `Deserialize` made, from a request's input or a job's payload, writes nothing. Its `column` is the key.
+- A statement by a bound key fails with `Error::Unscoped`, whose `condition` is `TenantCondition::BoundKey`. `find(&key)` binds the key, and `find(key)` writes its text. Pass the key itself, or start from `ours`.
+- An update that sets the key fails with `Error::MovesRows`, as an update that sets `tenant_id` does.
+- A statement with the tenant condition passes, as on each tenant table.
+
+`Ours<Board>` still turns a key of another tenant into a 404. A handler that takes `Board` itself fails the request with `Error::OtherTenant` then.
+
+The key column holds text of up to `TenantKey::MAX_LENGTH` characters, 90: a tenant's ID of 63 characters, the `.`, and 26 characters. Give the table a check that each key starts with its row's tenant:
+
+```rust
+tx.schema()
+    .create("boards", |table| {
+        table.string("id").length(TenantKey::MAX_LENGTH).primary();
+        table.string("tenant_id").length(63);
+        table.string("name");
+        table.check("boards_tenant_key", TenantKey::check("id", "tenant_id"));
+    })
+    .await
+```
+
+The check is the same SQL on each database, `substr(id, 1, length(tenant_id)) = tenant_id and substr(id, length(tenant_id) + 1, 1) = '.'`. So the database refuses a row whose key names another tenant, in `central` and in SQL of your own too. MySQL names checks across the whole database, so give each table's check a name of its own. The check needs a text tenant column: PostgreSQL has no `length` of an integer.
+
+`FromStr`, `TryFrom`, `Deserialize`, and the read of a row check a key's text. Text that isn't a tenant's ID, a `.`, and 26 lower case letters and digits fails with `Error::InvalidKey`. A route parameter that isn't a key is a 404. So a key holds no quote, space, or `;`, and its text is safe in SQL.
+
+In `central`, a create fails with `Error::NoTenant`, as on each tenant model. To insert a row there, as a seeder does, give it a key with `TenantKey::of(&tenant.id)`.
+
+A relationship writes the key as text too: `belongs_to`, `has_many`, their eager loads, `with_count`, and `has`. It still takes `filter = Board::scope()`.
+
+Limits of tenant keys:
+
+- Each key is a statement of its own, as each tenant's ID is with `scope`. 300 reads by 300 keys of one tenant, against 300 reads through `Board::ours().find(&key)`, which binds the key, on one machine with the databases in Docker:
+
+  | Database | Prepared, by keys | Prepared, through `ours` | Time, by keys | Time, through `ours` |
+  | --- | --- | --- | --- | --- |
+  | PostgreSQL 17 | The connection's 100 statements fill, and each new key prepares again | None more | 209 to 237 ms | 158 to 193 ms |
+  | MySQL 8.4 | 301 | 1 | 170 to 314 ms | 121 to 159 ms |
+  | MariaDB 11.7 | 301 | 1 | 176 to 213 ms | 111 to 144 ms |
+  | SQLite | No server to prepare on | No server to prepare on | 61 to 65 ms | 60 to 66 ms |
+
+  A database across a network adds a round trip for each prepare. A raised `statement_cache_capacity` doesn't help keys that are new. For a hot read, bind the key through `ours`.
+- The guard reads one key, not a list. A read by a list of keys needs the tenant condition: `Board::query().find_many(keys)` fails with `Error::Unscoped`, and `Board::ours().find_many(keys)` passes.
+- A nullable key, `Option<TenantKey>`, doesn't compile. The framework writes an `Option` as a bound value, and a `TenantKey` writes its text.
+- A key is up to 90 characters long, in the table and in each index that holds it.
 
 ## A database for each tenant
 
@@ -763,9 +829,9 @@ One test waits up to 130 seconds for an unused connection to close. It runs only
 
 ## Limits
 
-- The guard reads the SQL, not the bound values. It checks the ID that `scope` writes into the SQL. A condition with a bound value, such as `Project::tenant_id.eq(id)`, passes whatever tenant it names. So does the `tenant_id` of an insert, which the framework binds. An update can't set `tenant_id` at all, so its bound value moves no row. An upsert whose `unique_by` holds `tenant_id` updates the rows of the tenant that its rows name, so give each row the current tenant's ID.
-- `scope` writes the tenant's ID into the SQL, so each tenant's query is a statement of its own. A connection keeps 100 prepared statements by default, so with many tenants it prepares a query again more often. On PostgreSQL, MySQL, and MariaDB, that is one more round trip. `statement_cache_capacity` in the connection's URL raises the number, as in `?statement_cache_capacity=500`. A query log shows each tenant's query apart, too.
-- An update or delete by `id` alone passes the guard. Read the model through `scope` first. Such an update still can't set `tenant_id`. An upsert by `id` alone fails.
+- The guard reads the SQL, not the bound values. It checks the ID that `scope` writes into the SQL. A condition with a bound value, such as `Project::tenant_id.eq(id)`, passes whatever tenant it names. So does the `tenant_id` of an insert, which the framework binds. An update can't set `tenant_id` at all, so its bound value moves no row. An upsert whose `unique_by` holds `tenant_id` updates the rows of the tenant that its rows name, so give each row the current tenant's ID. On a table with tenant keys, the guard stops a bound key.
+- `scope` writes the tenant's ID into the SQL, so each tenant's query is a statement of its own. A connection keeps 100 prepared statements by default, so with many tenants it prepares a query again more often. On PostgreSQL, MySQL, and MariaDB, that is one more round trip. `statement_cache_capacity` in the connection's URL raises the number, as in `?statement_cache_capacity=500`. A query log shows each tenant's query apart, too. A tenant key is a statement of its own as well, as "Tenant keys" measures.
+- On a table without tenant keys, an update or delete by `id` alone passes the guard. Read the model through `scope` first, or give the table tenant keys. Such an update still can't set `tenant_id`. An upsert by `id` alone fails.
 - On MySQL and MariaDB, the guard stops each upsert on a tenant table, even when each unique key of the table holds `tenant_id`. The guard reads the SQL, not the table's keys.
 - On MySQL, the guard knows the read of a new model only by its place in your code: the line and column of the insert.
 - The guard doesn't see queries that you send through a database driver directly, such as `tokio-postgres`.
@@ -800,6 +866,6 @@ Tenantry can't close these gaps. Each one needs a change in the framework.
 | A `refresh_database` that works with MariaDB's `innodb_snapshot_isolation`, which is on from MariaDB 11.6.2. MariaDB stops the delete in the framework's `refreshed_database` table with error 1020. | Some tests fail when the application boots. Turn the setting off on the test server: `SET GLOBAL innodb_snapshot_isolation = OFF`. |
 | The name of a test's copy of the database. | Tenantry asks the database for its name, with one query for each tenant in each test. |
 | A host of `None` for a `Host` header that isn't a host. `Request::host` gives `localhost` then. | Such a request equals a request for `localhost`. Keep `localhost` a central domain, or give it to no tenant. |
-| The bound values of a builder query in the statement hook. `QueryInfo` shows a value only when the query binds it with `bind_visible`, which the builder doesn't have. | `scope` writes the tenant's ID into the SQL, so that the guard can read it. So each tenant's query is a prepared statement of its own. The guard can't read a bound value, so it passes a condition with one, whatever tenant it names. |
+| The bound values of a builder query in the statement hook. `QueryInfo` shows a value only when the query binds it with `bind_visible`, which the builder doesn't have. | `scope` writes the tenant's ID into the SQL, so that the guard can read it. So each tenant's query is a prepared statement of its own. The guard can't read a bound value, so it passes a condition with one, whatever tenant it names. A tenant key writes itself as text, so the guard reads it. |
 | A `--path` for `make:migration`. | Move a new tenant migration into the tenant folder by hand. |
 | A public migrator, and a public seeder registry. The framework's `Migrator` and the seeders of `db:seed` are outside its public API. | Tenantry has a migrator of its own, and takes the tenant seeders from `tenant_seeder`. It uses only the framework's public API. `tests/migrator.rs` alone runs the framework's `Migrator`, to check that both write the same `migrations` table. A seeder that two seeders call runs twice in `tenants:seed`. |
