@@ -279,8 +279,10 @@ impl Guard {
     /// SQL doesn't hold. With no tenant, an insert passes as on each tenant table.
     ///
     /// An upsert finds its row by a unique key. It passes when its conflict target holds the tenant
-    /// column, or the `where` of its `do update` has the tenant condition. An upsert on MySQL or
-    /// MariaDB is stopped, because it can update the row of any unique key, and so is a replace.
+    /// column, or the `where` of its `do update` has the tenant condition. On a table with tenant
+    /// keys and with a `tenant`, it passes when its conflict target holds the key too, because the
+    /// key of each row is then a key of `tenant`. An upsert on MySQL or MariaDB is stopped, because
+    /// it can update the row of any unique key, and so is a replace.
     ///
     /// On SQLite with no tenant, the copy of a rebuild passes: `insert into __temp__t (..) select
     /// .. from t`, with each column from itself, the tenant column among them, and nothing else.
@@ -417,10 +419,11 @@ impl<'a> Checker<'a, '_> {
         if let Some(moved) = moves(updates, table) {
             return ControlFlow::Break(moved);
         }
-        if table.tenant_keys && self.tenant.is_some() {
+        let by_key = table.tenant_keys && self.tenant.is_some();
+        if by_key {
             self.keys(insert, table)?;
         }
-        self.upsert(insert, name, table)?;
+        self.upsert(insert, name, table, by_key)?;
         self.inserted = self
             .tables
             .iter()
@@ -462,6 +465,7 @@ impl<'a> Checker<'a, '_> {
         insert: &Insert,
         name: &ObjectName,
         table: &'a TenantTable,
+        by_key: bool,
     ) -> ControlFlow<Stop<'a>> {
         let any_key = ControlFlow::Break(stop(Violation::Query(Unscoped::AnyUniqueKey), table));
         let (target, selection) = match &insert.on {
@@ -489,12 +493,14 @@ impl<'a> Checker<'a, '_> {
         {
             return ControlFlow::Break(stop(Violation::OtherTenant, table));
         }
-        let keyed = matches!(
-            target,
-            Some(ConflictTarget::Columns { columns, .. })
-                if columns.iter().any(|column| is(&table.column)(&column.value))
-        );
-        if tenants.is_empty() && !keyed {
+        let holds = |column: &str| {
+            matches!(
+                target,
+                Some(ConflictTarget::Columns { columns, .. })
+                    if columns.iter().any(|target| is(column)(&target.value))
+            )
+        };
+        if tenants.is_empty() && !holds(&table.column) && !(by_key && holds(&table.key)) {
             return ControlFlow::Break(stop(Violation::Query(Unscoped::UniqueKey), table));
         }
 
@@ -2011,6 +2017,98 @@ mod tests {
         let stopped = by_key(Driver::Sqlite, Some("acme"), scoped);
         assert_eq!(stopped, Some(Violation::Unchecked));
         assert_eq!(violation(Driver::Sqlite, Some("acme"), scoped), None);
+    }
+
+    #[test]
+    fn an_upsert_by_the_key_of_a_table_with_tenant_keys_passes_on_postgres_and_sqlite() {
+        let sqlite = |key: &str, target: &str| {
+            format!(
+                "insert into `projects` (`id`, `tenant_id`, `name`) values ({key}, ?, ?) \
+                 on conflict {target} do update set `name` = `excluded`.`name`"
+            )
+        };
+        let postgres = |key: &str, target: &str| {
+            format!(
+                r#"insert into "projects" ("id", "tenant_id", "name") values ({key}, $1, $2), ('acme.02jf', $3, $4) on conflict {target} do update set "name" = "excluded"."name""#
+            )
+        };
+        let by_the_key = [
+            (Driver::Sqlite, sqlite(KEY, "(`id`)")),
+            (Driver::Sqlite, sqlite(KEY, "(`name`, `id`)")),
+            (Driver::Postgres, postgres(KEY, r#"("id")"#)),
+            (
+                Driver::Postgres,
+                postgres(KEY, r#"("id") where "name" <> 'x'"#),
+            ),
+        ];
+        for (driver, sql) in &by_the_key {
+            assert_eq!(by_key(*driver, Some("acme"), sql), None, "{sql}");
+            let outside = by_key(*driver, None, sql);
+            assert_eq!(
+                outside,
+                Some(Violation::Query(Unscoped::UniqueKey)),
+                "{sql}"
+            );
+            let without_tenant_keys = violation(*driver, Some("acme"), sql);
+            let unscoped = Some(Violation::Query(Unscoped::UniqueKey));
+            assert_eq!(without_tenant_keys, unscoped, "{sql}");
+        }
+
+        for (driver, sql, stopped) in [
+            (
+                Driver::Sqlite,
+                sqlite("'globex.01jf'", "(`id`)"),
+                Violation::OtherTenant,
+            ),
+            (
+                Driver::Postgres,
+                postgres("$5", r#"("id")"#),
+                Violation::Query(Unscoped::BoundKey),
+            ),
+            (
+                Driver::Sqlite,
+                sqlite(KEY, "(`name`)"),
+                Violation::Query(Unscoped::UniqueKey),
+            ),
+            (
+                Driver::Sqlite,
+                format!(
+                    "insert into `projects` (`id`, `tenant_id`, `name`) values ({KEY}, ?, ?) \
+                     on conflict do update set `name` = `excluded`.`name`"
+                ),
+                Violation::Query(Unscoped::UniqueKey),
+            ),
+            (
+                Driver::Postgres,
+                postgres(KEY, "on constraint projects_pkey"),
+                Violation::Query(Unscoped::UniqueKey),
+            ),
+            (
+                Driver::MySql,
+                format!(
+                    "insert into `projects` (`id`, `tenant_id`, `name`) values ({KEY}, ?, ?) \
+                     on duplicate key update `name` = values(`name`)"
+                ),
+                Violation::Query(Unscoped::AnyUniqueKey),
+            ),
+            (
+                Driver::MariaDb,
+                format!(
+                    "insert into `projects` (`id`, `tenant_id`, `name`) values ({KEY}, ?, ?) \
+                     on duplicate key update `name` = values(`name`)"
+                ),
+                Violation::Query(Unscoped::AnyUniqueKey),
+            ),
+            (
+                Driver::Sqlite,
+                format!(
+                    "insert or replace into `projects` (`id`, `tenant_id`, `name`) values ({KEY}, ?, ?)"
+                ),
+                Violation::Query(Unscoped::AnyUniqueKey),
+            ),
+        ] {
+            assert_eq!(by_key(driver, Some("acme"), &sql), Some(stopped), "{sql}");
+        }
     }
 
     fn violation(driver: Driver, tenant: Option<&str>, sql: &str) -> Option<Violation> {

@@ -366,6 +366,57 @@ async fn an_insert_outside_a_tenant_writes_any_key(_app: Application) -> laravel
     Ok(())
 }
 
+/// The key of each row is the tenant's, so on PostgreSQL and SQLite an upsert by the key updates
+/// only the row with that key. With the table's check, that row is the tenant's. MySQL and MariaDB
+/// update the row of any unique key.
+#[laravel::test(app = app)]
+async fn an_upsert_by_a_key_of_the_tenant_passes_on_postgres_and_sqlite(
+    _app: Application,
+) -> laravel::Result<()> {
+    let upsert = |id: &TenantKey, name: &'static str| {
+        let row = row!(Board {
+            id,
+            tenant_id: "acme",
+            name
+        });
+        Board::upsert([row], [Board::id], [Board::name])
+    };
+    let driver = db::default_connection()?.driver();
+
+    run(acme(), || async {
+        let board = create!(Board { name: "Roadmap" }).await?;
+        let upserted = upsert(&board.id, "Plan").await;
+        let added = upsert(&TenantKey::of(acme()), "Added").await;
+        let names = || Board::ours().pluck(Board::name);
+        match driver {
+            db::Driver::Postgres | db::Driver::Sqlite => {
+                upserted?;
+                added?;
+                let mut names = names().await?;
+                names.sort();
+                assert_eq!(names, ["Added", "Plan"]);
+            }
+            db::Driver::MySql | db::Driver::MariaDb => {
+                for error in [upserted.unwrap_err(), added.unwrap_err()] {
+                    assert!(
+                        matches!(
+                            error.downcast_ref::<Error>(),
+                            Some(Error::Unscoped {
+                                condition: TenantCondition::AnyUniqueKey,
+                                ..
+                            })
+                        ),
+                        "{error}"
+                    );
+                }
+                assert_eq!(names().await?, ["Roadmap"]);
+            }
+        }
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
 #[laravel::test(app = app)]
 async fn a_bound_key_is_stopped_on_a_table_with_tenant_keys(
     _app: Application,
