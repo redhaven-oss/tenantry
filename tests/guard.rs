@@ -60,8 +60,9 @@ async fn a_query_without_the_tenant_is_stopped_before_the_database(
             Error::UnscopedInsert { .. },
             [db::table("projects").insert(db::values! { user_id: 1, name: "Stray" })]
         );
+        Ok(())
     })
-    .await;
+    .await?;
 
     // The eager load reads its user first. On SQLite, `truncate` opens a transaction first.
     let reached: Vec<_> = statements.lock().unwrap().drain(..).collect();
@@ -111,11 +112,12 @@ async fn a_tenant_model_that_the_provider_doesnt_name_is_stopped_before_the_data
                 db::query!("select * from projects").select(),
             ]
         );
+        Ok(())
     };
 
-    run(1, &each_use).await;
-    central(&each_use).await;
-    each_use().await;
+    run(1, &each_use).await?;
+    central(&each_use).await?;
+    each_use().await?;
     run(1, || async {
         assert_stopped!(
             Error::UnnamedTenantModel { .. },
@@ -127,8 +129,9 @@ async fn a_tenant_model_that_the_provider_doesnt_name_is_stopped_before_the_data
                 <Ours<Project> as RouteModel>::find(3),
             ]
         );
+        Ok(())
     })
-    .await;
+    .await?;
 
     // On SQLite, `truncate` opens a transaction first.
     let reached: Vec<_> = statements.lock().unwrap().drain(..).collect();
@@ -873,7 +876,7 @@ async fn a_database_assertion_on_a_tenant_table_runs_in_central(
         );
     }
     for assertion in assertions() {
-        let stopped = run(1, || panic_of(assertion)).await;
+        let stopped = run(1, || async { Ok(panic_of(assertion).await) }).await?;
         let stopped = stopped.expect("the assertion passed");
         assert!(
             stopped.contains("without a `tenant_id` condition"),
@@ -958,7 +961,7 @@ async fn a_query_of_another_tenant_is_stopped_for_a_negative_id(
         assert_eq!(run(id, || ours().pluck(Project::name)).await?, ["Minus"]);
     }
     assert_eq!(run(5, || ours().count()).await?, 0);
-    let built = run(-5, || async { ours() }).await;
+    let built = run(-5, || async { Ok(ours()) }).await?;
     assert_stopped!(Error::OtherTenant { .. }, [run(5, || built.get())]);
     Ok(())
 }
@@ -995,7 +998,7 @@ async fn a_query_of_another_tenant_is_stopped_for_a_text_id(
         let names = run(common::tenant_id(id), || ours().pluck(Project::name)).await?;
         assert_eq!(names, [id]);
     }
-    let built = run(common::tenant_id("delta"), || async { ours() }).await;
+    let built = run(common::tenant_id("delta"), || async { Ok(ours()) }).await?;
     assert_stopped!(
         Error::OtherTenant { .. },
         [run(common::tenant_id("epsilon"), || built.get())]

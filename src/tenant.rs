@@ -21,9 +21,11 @@ tokio::task_local! {
 
 #[derive(Clone)]
 pub(crate) enum Scope {
-    Tenant(TenantId, Option<Arc<Tenant>>),
+    Tenant(TenantId, Option<Arc<Tenant>>, Option<Generation>),
     Central,
 }
+
+pub(crate) type Generation = Arc<str>;
 
 impl Scope {
     pub(crate) fn current() -> Option<Self> {
@@ -300,19 +302,25 @@ impl<'de> Deserialize<'de> for TenantId {
     }
 }
 
-pub(crate) async fn within<T, F, W>(id: TenantId, row: Option<Arc<Tenant>>, work: F) -> T
+pub(crate) async fn within<T, F, W>(
+    id: TenantId,
+    row: Option<Arc<Tenant>>,
+    generation: Option<Generation>,
+    work: F,
+) -> T
 where
     F: FnOnce() -> W,
     W: IntoFuture<Output = T>,
 {
     let connection = connection(&id);
 
-    if let Some(Scope::Tenant(current, outer)) = Scope::current()
+    if let Some(Scope::Tenant(current, outer, outer_generation)) = Scope::current()
         && current == id
     {
-        return enter(Scope::Tenant(id, row.or(outer)), connection, work).await;
+        let scope = Scope::Tenant(id, row.or(outer), generation.or(outer_generation));
+        return enter(scope, connection, work).await;
     }
-    let scope = Scope::Tenant(id.clone(), row);
+    let scope = Scope::Tenant(id.clone(), row, generation);
 
     enter(scope, connection, || async move {
         let mut leaving = Leaving(Some(id.clone()));
@@ -423,9 +431,10 @@ where
     }
 }
 
-/// Returns `name` as a key of the current tenant, such as `tenant:acme:settings`, for a store
-/// that the tenants share: the cache, a lock, or a rate limiter. The framework has no cache
-/// prefix for each tenant, so each key needs this call.
+/// Returns `name` as a key of the current tenant, such as
+/// `tenant:acme:01jf3k5f0v8xg1m7c9q2r4t6yw:settings`, for a store that the tenants share: the
+/// cache, a lock, or a rate limiter. The framework has no cache prefix for each tenant, so each
+/// key needs this call.
 ///
 /// ```no_run
 /// # async fn example() -> laravel::Result<()> {
@@ -437,13 +446,28 @@ where
 /// # }
 /// ```
 ///
+/// The key holds the tenant's ID and its generation: a ULID that
+/// [`tenants::create`](crate::tenants::create) gives each tenant, in the `tenants` table. A new
+/// tenant with the ID of a deleted tenant gets another generation, so it reads none of the old
+/// tenant's values. Those values stay in the store until they expire, or until the store is
+/// flushed. [`run`](crate::run) reads the generation once in each request, job, or command, so
+/// `key` sends no query. Work keeps the generation that it read, so work of the old tenant that
+/// runs on after the delete keeps the old keys.
+///
+/// A tenant whose row has no generation, such as one that an earlier version of Tenantry
+/// created, keeps its keys as they were, such as `tenant:acme:settings`. So does work as an ID
+/// that the `tenants` table doesn't have. A `run` that can't read the generation returns the
+/// error, and its work doesn't run, so no work gets another key of its tenant.
+///
 /// Outside a tenant, it returns `name`. A tenant's key starts with `tenant:`, so keep that
 /// prefix out of the names of the central application.
 #[must_use]
 pub fn key(name: impl AsRef<str>) -> String {
-    match current() {
-        Ok(id) => format!("tenant:{id}:{}", name.as_ref()),
-        Err(_) => name.as_ref().to_owned(),
+    let name = name.as_ref();
+    match Scope::current() {
+        Some(Scope::Tenant(id, _, Some(generation))) => format!("tenant:{id}:{generation}:{name}"),
+        Some(Scope::Tenant(id, _, None)) => format!("tenant:{id}:{name}"),
+        _ => name.to_owned(),
     }
 }
 
@@ -546,7 +570,7 @@ pub(crate) fn value<V: FromStr + 'static>() -> laravel::Result<V> {
 
 pub(crate) fn current() -> Result<TenantId, Error> {
     match Scope::current() {
-        Some(Scope::Tenant(id, _)) => Ok(id),
+        Some(Scope::Tenant(id, ..)) => Ok(id),
         _ => Err(Error::NoTenant),
     }
 }
@@ -580,7 +604,7 @@ pub(crate) fn current() -> Result<TenantId, Error> {
 /// In [`central`] work, the condition matches every row. Outside both, it matches no row.
 pub fn scope(column: impl IntoExpr) -> Condition {
     match Scope::current() {
-        Some(Scope::Tenant(id, _)) => rows_of(&id, column),
+        Some(Scope::Tenant(id, ..)) => rows_of(&id, column),
         Some(Scope::Central) => db::all(None::<Condition>),
         None => db::any(None::<Condition>),
     }

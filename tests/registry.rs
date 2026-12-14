@@ -13,12 +13,14 @@ use laravel::event::Event;
 use laravel::model::create;
 use laravel::str::Uuid;
 use laravel::testing::prelude::*;
-use laravel::{event, storage};
+use laravel::{cache, event, storage};
 use laravel_tenantry::{
     Error, Tenant, TenantCreated, TenantDeleted, TenantEntered, TenantId, TenantModel, TenantTable,
-    TenantUpdated, TenantryServiceProvider, by, central, path, run, scope, tenant, tenants,
+    TenantUpdated, TenantryServiceProvider, by, central, key, migrate, path, run, scope, tenant,
+    tenants,
 };
 use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 async fn notes() -> laravel::Result<u64> {
     Note::query().count().await
@@ -253,6 +255,219 @@ async fn delete_removes_the_tenants_files_from_each_disk(_app: Application) -> l
     local
         .assert_contents("tenants/globex/photos/old.png", "globex")
         .await;
+    Ok(())
+}
+
+/// The values of a tenant in a cache store that the tenants share, as `key` names them.
+async fn cached() -> laravel::Result<[Option<String>; 2]> {
+    Ok([
+        cache::get(&key("greeting")).await?,
+        cache::get(&key("plan")).await?,
+    ])
+}
+
+/// The old tenant puts values, and a new tenant with its ID reads none of them.
+async fn a_new_tenant_reads_none_of_the_values_of_a_deleted_one() -> laravel::Result<()> {
+    storage::fake("local")?;
+    storage::fake("public")?;
+    tenants::create().id(tenant_id("acme")).await?;
+    tenants::create().id(tenant_id("globex")).await?;
+    run(tenant_id("acme"), || async {
+        cache::put(&key("greeting"), "hello from the old acme", 10.minutes()).await?;
+        cache::put(&key("plan"), "pro", 10.minutes()).await
+    })
+    .await?;
+    run(tenant_id("globex"), || async {
+        cache::put(&key("greeting"), "hello from globex", 10.minutes()).await
+    })
+    .await?;
+    let kept = [
+        Some("hello from the old acme".to_owned()),
+        Some("pro".to_owned()),
+    ];
+    assert_eq!(run(tenant_id("acme"), cached).await?, kept);
+
+    tenants::delete(tenant_id("acme")).await?;
+    tenants::create().id(tenant_id("acme")).await?;
+
+    assert_eq!(run(tenant_id("acme"), cached).await?, [None, None]);
+    let globex = run(tenant_id("globex"), cached).await?;
+    assert_eq!(globex, [Some("hello from globex".to_owned()), None]);
+    Ok(())
+}
+
+#[laravel::test(app = with_databases)]
+async fn a_new_tenant_with_a_deleted_tenants_id_reads_none_of_its_cache_values(
+    _app: Application,
+) -> laravel::Result<()> {
+    a_new_tenant_reads_none_of_the_values_of_a_deleted_one().await
+}
+
+#[laravel::test(app = without_databases)]
+async fn in_one_database_a_new_tenant_with_a_deleted_tenants_id_reads_none_of_its_cache_values(
+    _app: Application,
+) -> laravel::Result<()> {
+    a_new_tenant_reads_none_of_the_values_of_a_deleted_one().await
+}
+
+/// A tenant that an earlier version created has no generation, because the migration that adds
+/// the column writes none.
+#[laravel::test(app = without_databases)]
+async fn a_tenant_without_a_generation_keeps_its_keys(_app: Application) -> laravel::Result<()> {
+    storage::fake("local")?;
+    storage::fake("public")?;
+    let earlier = values! { id: "acme", data: &json!({}) };
+    central(|| db::table("tenants").insert(earlier)).await?;
+    cache::put("tenant:acme:greeting", "hello from 0.7", 10.minutes()).await?;
+    let greeting = || async { Ok(key("greeting")) };
+
+    assert_eq!(
+        run(tenant_id("acme"), greeting).await?,
+        "tenant:acme:greeting"
+    );
+    let kept = run(tenant_id("acme"), cached).await?;
+    assert_eq!(kept, [Some("hello from 0.7".to_owned()), None]);
+    assert_eq!(
+        run(tenant_id("globex"), greeting).await?,
+        "tenant:globex:greeting",
+        "an ID that the `tenants` table doesn't have gets no generation"
+    );
+
+    tenants::delete(tenant_id("acme")).await?;
+    tenants::create().id(tenant_id("acme")).await?;
+    assert_eq!(run(tenant_id("acme"), cached).await?, [None, None]);
+    Ok(())
+}
+
+/// An application whose `TenantEntered` listener keeps the key that `key` gives, under the name
+/// `entered:` and the tenant's ID.
+fn with_a_listener_that_keeps_a_key() -> Application {
+    let provider = TenantryServiceProvider::new().tenant_database(tenant_migrations());
+    common::configure()
+        .with_events(|events, _| {
+            events.listen(async |event: Event<TenantEntered>| -> laravel::Result<()> {
+                let entered = format!("entered:{}", event.id);
+                cache::put(&entered, key("greeting"), 10.minutes()).await
+            });
+        })
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .refresh_database()
+        .create()
+}
+
+/// The work of a create, a migrate, and a run gets the same keys, and a run inside the run of
+/// another tenant does too. A run in the same test before the create reads the row again after
+/// it.
+#[laravel::test(app = with_a_listener_that_keeps_a_key)]
+async fn a_tenant_keeps_its_keys_from_its_create_on(_app: Application) -> laravel::Result<()> {
+    let entered = || cache::get::<String>("entered:acme");
+    let greeting = || async { Ok(key("greeting")) };
+    tenants::create().id(tenant_id("globex")).await?;
+    let before = run(tenant_id("acme"), greeting).await?;
+
+    tenants::create().id(tenant_id("acme")).await?;
+    let built = entered().await?;
+    let ran = run(tenant_id("acme"), greeting).await?;
+    migrate(tenant_id("acme")).await?;
+    let migrated = entered().await?;
+    let nested = run(tenant_id("globex"), || run(tenant_id("acme"), greeting)).await?;
+
+    let generation = ran
+        .strip_prefix("tenant:acme:")
+        .and_then(|rest| rest.strip_suffix(":greeting"))
+        .unwrap_or_default();
+    assert_eq!(generation.len(), 26, "{ran}");
+    assert!(
+        generation
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+    );
+    assert_eq!([built, migrated], [Some(ran.clone()), Some(ran.clone())]);
+    assert_eq!(nested, ran);
+    assert_eq!(
+        before, "tenant:acme:greeting",
+        "the ID has no row before the create"
+    );
+    Ok(())
+}
+
+static REPORTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// An application whose database has no `tenants` table yet, as before its `migrate`. It keeps
+/// each error that it reports in `REPORTED`. Its one connection keeps the tables that a test
+/// makes.
+fn without_the_tenants_table() -> Application {
+    common::configure()
+        .with_config(|config, _| {
+            let mut empty = ConnectionConfig::new("sqlite::memory:");
+            empty.max_connections = 1;
+            config.database.add_connection("app", empty);
+        })
+        .with_errors(|errors, _| {
+            errors.report_all(|error| REPORTED.lock().unwrap().push(format!("{error:#}")));
+        })
+        .with_providers(|providers| {
+            providers.add(TenantryServiceProvider::new().identify(by::domain()));
+        })
+        .create()
+}
+
+/// Work as `acme` that keeps whether it ran in `ran`, and gives `key("greeting")`.
+async fn greeting_of_acme(ran: &AtomicBool) -> laravel::Result<String> {
+    let greeting = async || {
+        ran.store(true, Ordering::SeqCst);
+        Ok(key("greeting"))
+    };
+    run(tenant_id("acme"), greeting).await
+}
+
+#[laravel::test(app = without_the_tenants_table)]
+async fn work_whose_generation_cant_be_read_fails_and_doesnt_run(
+    _app: Application,
+) -> laravel::Result<()> {
+    let ran = AtomicBool::new(false);
+    let error = greeting_of_acme(&ran).await.unwrap_err();
+
+    assert!(format!("{error:#}").contains("tenants"), "{error:#}");
+    assert!(!ran.load(Ordering::SeqCst), "the work ran");
+    let reported = REPORTED.lock().unwrap().clone();
+    assert!(reported.is_empty(), "{reported:?}");
+    Ok(())
+}
+
+/// An upgrade that hasn't run `migrate` has the `tenants` table of 0.7, without the `generation`
+/// column. Each work of a tenant fails until `migrate` adds it. The next run reads the generation
+/// again.
+#[laravel::test(app = without_the_tenants_table)]
+async fn work_fails_until_migrate_adds_the_generation(_app: Application) -> laravel::Result<()> {
+    let connection = db::default_connection()?;
+    let of_0_7 = connection.schema().create("tenants", |table| {
+        table.string("id").primary();
+        table.json("data");
+        table.boolean("down").default(false);
+        table.timestamp("created_at").use_current();
+    });
+    of_0_7.await?;
+    central(|| db::table("tenants").insert(values! { id: "acme", data: &json!({}) })).await?;
+    let ran = AtomicBool::new(false);
+
+    let error = greeting_of_acme(&ran).await.unwrap_err();
+    assert!(format!("{error:#}").contains("generation"), "{error:#}");
+    assert!(!ran.load(Ordering::SeqCst), "the work ran");
+
+    let migrated = connection.schema().alter("tenants", |table| {
+        table.string("generation").length(26).nullable();
+    });
+    migrated.await?;
+    let generation = values! { generation: "01jf3k5f0v8xg1m7c9q2r4t6yw" };
+    central(|| db::table("tenants").update(generation)).await?;
+    assert_eq!(
+        greeting_of_acme(&ran).await?,
+        "tenant:acme:01jf3k5f0v8xg1m7c9q2r4t6yw:greeting"
+    );
+    assert!(ran.load(Ordering::SeqCst));
     Ok(())
 }
 

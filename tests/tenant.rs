@@ -167,15 +167,15 @@ async fn a_query_built_in_one_tenant_and_run_in_another_is_stopped(
     let taylor = seed().await?;
     let statements = statements();
     let built = || async {
-        (
+        Ok((
             Project::ours(),
             Project::query().filter(scope(Project::tenant_id)),
             taylor.projects(),
             User::query().has(User::projects),
-        )
+        ))
     };
 
-    let (ours, scoped, related, owners) = run(1, built).await;
+    let (ours, scoped, related, owners) = run(1, built).await?;
     assert_stopped!(
         Error::OtherTenant { .. },
         [
@@ -187,7 +187,7 @@ async fn a_query_built_in_one_tenant_and_run_in_another_is_stopped(
     );
     assert_eq!(*statements.lock().unwrap(), [""; 0]);
 
-    let (ours, ..) = run(1, built).await;
+    let (ours, ..) = run(1, built).await?;
     let message = run(2, || ours.get()).await.unwrap_err().to_string();
     assert!(
         message.contains("a query built in one tenant and run in another names the first"),
@@ -200,7 +200,7 @@ async fn a_query_built_in_one_tenant_and_run_in_another_is_stopped(
         ),
         "{message}"
     );
-    let (ours, ..) = run(1, built).await;
+    let (ours, ..) = run(1, built).await?;
     let names = run(1, || ours.order_by(Project::id).pluck(Project::name)).await?;
     assert_eq!(names, ["Alpha", "Beta"]);
     Ok(())
@@ -325,8 +325,12 @@ fn with_listeners() -> Application {
 }
 
 #[laravel::test(app = with_listeners)]
-async fn a_listener_hears_work_enter_and_leave_a_tenant(_app: Application) {
-    run(tenant_id("acme"), || run(7, || async { hear("work", "7") })).await;
+async fn a_listener_hears_work_enter_and_leave_a_tenant(_app: Application) -> laravel::Result<()> {
+    let work = || async {
+        hear("work", "7");
+        Ok(())
+    };
+    run(tenant_id("acme"), || run(7, work)).await?;
     central(|| async {}).await;
 
     assert_eq!(
@@ -339,16 +343,19 @@ async fn a_listener_hears_work_enter_and_leave_a_tenant(_app: Application) {
             "left acme as acme",
         ]
     );
+    Ok(())
 }
 
 #[laravel::test(app = with_listeners)]
-async fn work_that_already_runs_as_the_tenant_enters_no_tenant(_app: Application) {
+async fn work_that_already_runs_as_the_tenant_enters_no_tenant(
+    _app: Application,
+) -> laravel::Result<()> {
     run(tenant_id("twice"), || {
         run(tenant_id("twice"), || {
-            central(|| run(tenant_id("twice"), || async {}))
+            central(|| run(tenant_id("twice"), || async { Ok(()) }))
         })
     })
-    .await;
+    .await?;
 
     assert_eq!(
         heard(&["twice"]),
@@ -359,6 +366,7 @@ async fn work_that_already_runs_as_the_tenant_enters_no_tenant(_app: Application
             "left twice as twice",
         ]
     );
+    Ok(())
 }
 
 #[laravel::test(app = with_listeners)]
@@ -368,7 +376,10 @@ async fn work_that_already_runs_as_the_tenant_enters_no_tenant(_app: Application
 )]
 async fn work_that_ends_before_its_end_still_leaves_its_tenant(_app: Application) {
     {
-        let mut dropped = std::pin::pin!(run(tenant_id("dropped"), std::future::pending::<()>));
+        let mut dropped = std::pin::pin!(run(
+            tenant_id("dropped"),
+            std::future::pending::<laravel::Result<()>>
+        ));
         std::future::poll_fn(|context| {
             let _ = dropped.as_mut().poll(context);
             std::task::Poll::Ready(())
@@ -376,7 +387,7 @@ async fn work_that_ends_before_its_end_still_leaves_its_tenant(_app: Application
         .await;
     }
     let panicked = laravel::task::spawn(run(tenant_id("panicked"), || async {
-        panic!("the work fails")
+        panic!("the work fails") as laravel::Result<()>
     }));
     assert!(panicked.await.is_err());
 
@@ -401,7 +412,10 @@ async fn work_that_ends_before_its_end_still_leaves_its_tenant(_app: Application
     reason = "the test drops the work in a task outside the application"
 )]
 async fn work_dropped_outside_the_application_dispatches_nothing(_app: Application) {
-    let mut work = Box::pin(run(tenant_id("abandoned"), std::future::pending::<()>));
+    let mut work = Box::pin(run(
+        tenant_id("abandoned"),
+        std::future::pending::<laravel::Result<()>>,
+    ));
     std::future::poll_fn(|context| {
         let _ = work.as_mut().poll(context);
         std::task::Poll::Ready(())
@@ -707,43 +721,46 @@ fn run_and_central_add_little_to_the_size_of_a_future(_app: Application) {
 }
 
 #[laravel::test(app = common::create)]
-async fn key_and_path_belong_to_the_tenant(_app: Application) {
+async fn key_and_path_belong_to_the_tenant(_app: Application) -> laravel::Result<()> {
     assert_eq!(
-        run(tenant_id("acme"), || async { key("settings") }).await,
+        run(tenant_id("acme"), || async { Ok(key("settings")) }).await?,
         "tenant:acme:settings"
     );
     assert_eq!(
-        run(7, || async { path("photos/leak.png") }).await,
+        run(7, || async { Ok(path("photos/leak.png")) }).await?,
         "tenants/7/photos/leak.png"
     );
     assert_eq!(
-        run(tenant_id("acme"), || async { path("/photos") }).await,
+        run(tenant_id("acme"), || async { Ok(path("/photos")) }).await?,
         "tenants/acme/photos"
     );
 
     assert_eq!(central(|| async { key("settings") }).await, "settings");
     assert_eq!(key("settings"), "settings");
     assert_eq!(path("photos"), "photos");
+    Ok(())
 }
 
 #[laravel::test(app = common::create)]
-async fn a_channel_belongs_to_the_tenant(_app: Application) {
+async fn a_channel_belongs_to_the_tenant(_app: Application) -> laravel::Result<()> {
     assert_eq!(
-        run(tenant_id("acme"), || async { channel("orders.5") }).await,
+        run(tenant_id("acme"), || async { Ok(channel("orders.5")) }).await?,
         "tenants.acme.orders.5"
     );
     assert_eq!(central(|| async { channel("orders.5") }).await, "orders.5");
     assert_eq!(channel("orders.5"), "orders.5");
+    Ok(())
 }
 
 #[laravel::test(app = common::create)]
-async fn is_checks_the_tenant_that_the_work_runs_as(_app: Application) {
-    assert!(run(tenant_id("acme"), || async { is("acme") }).await);
-    assert!(run(7, || async { is(7) && is("7") }).await);
+async fn is_checks_the_tenant_that_the_work_runs_as(_app: Application) -> laravel::Result<()> {
+    assert!(run(tenant_id("acme"), || async { Ok(is("acme")) }).await?);
+    assert!(run(7, || async { Ok(is(7) && is("7")) }).await?);
 
-    assert!(!run(tenant_id("acme"), || async { is("globex") }).await);
+    assert!(!run(tenant_id("acme"), || async { Ok(is("globex")) }).await?);
     assert!(!central(|| async { is("acme") }).await);
     assert!(!is("acme"));
+    Ok(())
 }
 
 fn with_a_listener_that_fails() -> Application {
@@ -757,6 +774,7 @@ fn with_a_listener_that_fails() -> Application {
 }
 
 #[laravel::test(app = with_a_listener_that_fails)]
-async fn a_listener_that_fails_doesnt_stop_the_work(_app: Application) {
-    assert_eq!(run(tenant_id("acme"), || async { 7 }).await, 7);
+async fn a_listener_that_fails_doesnt_stop_the_work(_app: Application) -> laravel::Result<()> {
+    assert_eq!(run(tenant_id("acme"), || async { Ok(7) }).await?, 7);
+    Ok(())
 }

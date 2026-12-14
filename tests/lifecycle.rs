@@ -66,6 +66,12 @@ const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
     ),
     ("registry::find", "The read of the row: the `Known` step."),
     (
+        "registry::generation_of",
+        "One read of the tenant's generation, for `key`, in the step that calls it. It changes \
+         nothing that the model keeps. Only an error of the database fails it, and then the work \
+         doesn't run. The model has no such error.",
+    ),
+    (
         "registry::integer_column",
         "Reads the type of a tenant column in the `Remove` step, and changes nothing.",
     ),
@@ -174,7 +180,7 @@ const AWAITS: &[(&str, &[&str])] = &[
     ("registry::free", &["exists", "value"]),
     ("registry::known", &["find"]),
     ("registry::migrate", &["known", "prepare"]),
-    ("registry::prepare", &["known", "prepare"]),
+    ("registry::prepare", &["generation_of", "known", "prepare"]),
     (
         "registry::remove",
         &["transaction(Ok)", "delete_rows", "delete", "delete"],
@@ -182,7 +188,7 @@ const AWAITS: &[(&str, &[&str])] = &[
     ("registry::run", &["run_as"]),
     (
         "registry::run_as",
-        &["known", "register", "async", "within"],
+        &["generation_of", "known", "register", "async", "within"],
     ),
     ("registry::set_down", &["central(update)"]),
     ("registry::up", &["known", "when_migrated(set_down)"]),
@@ -272,7 +278,8 @@ enum Step {
     /// `registry::write`: writes the row, which the key refuses for an ID in use. In one database,
     /// a create starts here.
     Write,
-    /// `registry::run_as`: checks whether the process has the tenant's connection.
+    /// `registry::run_as`: reads the tenant's generation, for `key`, and checks whether the process
+    /// has the tenant's connection.
     Start,
     /// The work: a query on the tenant's tables.
     Work,
@@ -324,7 +331,7 @@ struct Tenant {
     row: bool,
     /// Its rows in the tenant tables of the application's database are whole: a create made them,
     /// and no delete removed them. Work as the tenant can write rows at any time, because
-    /// `registry::run_as` doesn't read the row in one database, so the model has no step that
+    /// `registry::run_as` doesn't need the row in one database, so the model has no step that
     /// writes them. The rows of a tenant table in the tenant's own database are in `database`.
     rows: bool,
     down: bool,

@@ -67,7 +67,7 @@ pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
     let scope = Scope::current();
     let tenant = match &scope {
         Some(Scope::Central) => return Ok(()),
-        Some(Scope::Tenant(id, _)) => Some(id.as_str()),
+        Some(Scope::Tenant(id, ..)) => Some(id.as_str()),
         None => None,
     };
     let Err(Stopped {

@@ -16,7 +16,7 @@ It needs `laravel-rust` 0.3. Its tests run on PostgreSQL, MySQL, MariaDB, and SQ
 ```toml
 [dependencies]
 laravel-rust = { version = "0.3", features = ["database-postgres"] }
-laravel-tenantry = "0.7"
+laravel-tenantry = "0.8"
 ```
 
 Your application's `laravel-rust` selects the database driver: `database-postgres`, `database-mysql`, or `database-sqlite`. Tenantry uses that driver. Without one, the framework's database crate doesn't compile, and its errors don't name the cause.
@@ -42,6 +42,8 @@ Application::configure()
 ```
 
 With `identify` or `tenant_database`, Tenantry adds the `tenants` and `domains` tables to the application's migrations. Run `laravel migrate` once.
+
+A release of Tenantry can add a migration of these tables. Run `laravel migrate` before you deploy the new version. The `generation` column of the `tenants` table is one. Until it is there, each work of a tenant fails before it runs: `run`, each request and job of a tenant, `migrate`, and `tenants:migrate`. `tenants::create` fails too.
 
 An application that calls only `tenant_model` or `tenant_table` gets no tables, no middleware, and no commands. It names the tenant itself, with `run`.
 
@@ -168,7 +170,7 @@ Without `.id`, the tenant gets a new UUID as its ID, and `create` returns it in 
 let tenant = tenants::create().domain("acme.example.com").await?;
 ```
 
-Choose the ID only when you must, such as for the key of a team that your application already has. The examples here use `acme` because it is short. An ID that you choose can be the ID of a tenant that you deleted. The new tenant then gets what stays of the old one in a store that the tenants share: its cache values until they expire, and its sessions. No two tenants get the same UUID.
+Choose the ID only when you must, such as for the key of a team that your application already has. The examples here use `acme` because it is short. An ID that you choose can be the ID of a tenant that you deleted. The new tenant then gets what stays of the old one in a store that the tenants share and outside [`key`](#cache-redis-files-and-urls), such as its sessions. `key` gives the new tenant keys of its own. No two tenants get the same UUID.
 
 `data` is a JSON column for what your application keeps about a tenant. The framework has one configuration for the application, so keep a tenant's own settings here.
 
@@ -339,7 +341,7 @@ let query = Project::ours();
 run(&tenant.id, || query.get()).await?;
 
 // This query was built in tenant 1, so it names tenant 1, and it fails in tenant 2.
-let query = run(1, || async { Project::ours() }).await;
+let query = run(1, || async { Ok(Project::ours()) }).await?;
 run(2, || query.get()).await?;
 ```
 
@@ -678,8 +680,8 @@ The framework's cache, Redis connections, disks, and URL builder don't know abou
 ```rust
 use laravel_tenantry::{key, path, tenant};
 
-cache::put(&key("greeting"), "hello", 10.minutes()).await?;   // "tenant:acme:greeting"
-redis::incr(key("visits"), 1).await?;                         // "tenant:acme:visits"
+cache::put(&key("greeting"), "hello", 10.minutes()).await?;   // "tenant:acme:01jf3k5f0v8xg1m7c9q2r4t6yw:greeting"
+redis::incr(key("visits"), 1).await?;                         // "tenant:acme:01jf3k5f0v8xg1m7c9q2r4t6yw:visits"
 photo.store(path("photos")).await?;                           // "tenants/acme/photos"
 
 // In a job or a command, `route!` builds from `APP_URL`, which no tenant serves.
@@ -689,7 +691,9 @@ let link = tenant().await?.url(&link);                        // Some("https://a
 
 `Tenant::url` puts a path, or a URL of the application, on the tenant's first domain. It keeps the scheme and the port of `APP_URL`. It returns `None` for a tenant without a domain.
 
-`tenants::delete` deletes the directory that `path` uses, so keep each file of a tenant under `path`. It can't remove a tenant's `key` values from a shared store, because the framework's cache has no removal by prefix. Those values stay until they expire, and a new tenant with the same ID reads them. So give each value an expiry, and don't use the ID of a deleted tenant again while its values live.
+A key holds the tenant's ID and its generation: a ULID that `tenants::create` writes in the tenant's row. `run` reads the generation once in each request, job, or command, so `key` sends no query. A `run` inside a `run` of the same tenant reads nothing. Work keeps the generation that it read, so work of the old tenant that runs on after the delete keeps the old keys. A tenant whose row has no generation, such as one that an earlier version created, keeps its keys as they were, as `tenant:acme:greeting`. So does work as an ID that the `tenants` table doesn't have. A `run` that can't read the generation returns the error, and its work doesn't run, so a lock or a rate limiter never gets another key of the same tenant.
+
+`tenants::delete` deletes the directory that `path` uses, so keep each file of a tenant under `path`. It can't remove a tenant's `key` values from a shared store, because the framework's cache has no removal by prefix. Those values stay until they expire, or until the store is flushed. A new tenant with the same ID gets another generation, so it reads none of them. To remove them sooner, keep the tenants' values in a cache store of their own, such as one named `tenants`, and flush it with `laravel cache:clear tenants`. A flush removes the values of each tenant in the store, so give the store only values that can be lost. A key that your code builds without `key` stays where the new tenant reads it.
 
 Use `key` for each value in a store that the tenants share: a cache entry, a Redis key, a lock, or a rate limiter's key. The cache and the sessions in a tenant's own database need no `key`.
 
@@ -864,10 +868,10 @@ One test waits up to 130 seconds for an unused connection to close. It runs only
 - The guard doesn't see queries that you send through a database driver directly, such as `tokio-postgres`.
 - An application without `TenantryServiceProvider` has no guard. There, a query of a tenant model without `ours` reads each tenant's rows.
 - One-database mode still needs a filter and a `central` wrapper by hand. The framework has no model-wide scopes, so each query names its condition. [`ROADMAP.md`](ROADMAP.md) says which parts Tenantry writes, and which parts stay yours.
-- A deleted tenant's values in a shared cache store or in Redis stay until they expire. See the framework limits.
+- A deleted tenant's values in a shared cache store or in Redis stay until they expire, or until the store is flushed. A new tenant with the same ID reads none of them. See the framework limits.
 - `delete` sends one statement for each tenant table, in one transaction. A tenant with many rows holds the transaction until each statement ends. On MySQL and MariaDB, a statement locks the rows that it reads, so other tenants' writes to the same table can wait for the end.
 - A tenant model on a connection that isn't the application's loses its rows in a statement on that connection, which commits apart from the transaction. A `delete` that fails after that statement keeps the tenant without those rows.
-- In one database, work as a tenant doesn't read the `tenants` table. So a job, or a request that started before the `delete`, can write a row after the `delete` removes the rows, and a new tenant with the same ID reads it. A foreign key from the tenant column to `tenants.id` refuses such a row.
+- In one database, work as a tenant needs no row in the `tenants` table. It reads the generation of the row for `key`, and runs without a row. So a job, or a request that started before the `delete`, can write a row after the `delete` removes the rows, and a new tenant with the same ID reads it. A foreign key from the tenant column to `tenants.id` refuses such a row.
 - On PostgreSQL, the `delete` of an ID beyond the range of a `tenant_table`'s integer column fails, such as `3000000000` on an `integer` column. Name the table with `tenant_model`, whose field gives the type.
 - `delete` skips a tenant table that isn't there at that moment. On MySQL and MariaDB, a migration that renames a tenant table and creates it again commits each step, so a `delete` between the steps skips the table. Run such a migration while no tenant is deleted.
 - MySQL and MariaDB commit each schema statement on its own. When a tenant migration stops after it made a table, and before Tenantry records the migration, each later run fails with "Table already exists". A `create` without `.id` drops that database, so call `create` again. With `.id`, drop the tenant's database first. For a tenant with data, remove what the migration made, and run `tenants:migrate` again. PostgreSQL and SQLite undo the whole migration.
@@ -881,7 +885,7 @@ Tenantry can't close these gaps. Each one needs a change in the framework.
 | A `database` feature that compiles without a driver. | Tenantry alone builds only with one of its driver features. In an application, the application's `laravel-rust` gives the driver. |
 | A hook around every job, or at dispatch. A context value that belongs to one task, not to the whole request. | A job carries its tenant ID and names the `in_tenant` middleware. |
 | A cache prefix or a disk root that can change for each request. A key prefix on a Redis connection. A way for a package to wrap a built-in cache store: `CacheManager` gives out a `Repository`, which hides the store. | You call `key` and `path` yourself. `throttle` does it for a route's rate limit. |
-| A cache that removes the values of one prefix, or cache tags. The cache has `forget` for one key and `flush` for the whole store. | `tenants::delete` leaves the tenant's `key` values in a shared store. A new tenant with the same ID reads them until they expire. |
+| A cache that removes the values of one prefix, or cache tags. The cache has `forget` for one key and `flush` for the whole store. | `tenants::delete` leaves the tenant's `key` values in a shared store until they expire. `key` puts the tenant's generation in each key, so a new tenant with the same ID reads none of them. |
 | A hook that names the channels of a broadcast. | You put the tenant in each channel name, and check it with `is`. |
 | Configuration that can change for each request. The configuration is one value for the application. | No configuration for each tenant. Read a tenant's values with `tenant().await?.get("key")`, and pass them on. |
 | A URL root outside a request other than `APP_URL`. | You call `Tenant::url` in jobs and commands. |

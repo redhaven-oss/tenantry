@@ -10,7 +10,7 @@ use laravel_tenantry_database_url::{database_of, file_stem, with_database, with_
 use tokio::sync::Mutex;
 
 use crate::migrator::{self, TenantMigrations};
-use crate::tenant::{self, Tenant};
+use crate::tenant::{self, Generation, Tenant};
 use crate::{Error, Tenancy};
 
 pub(crate) type Resolver = Arc<dyn Fn(&Tenant) -> ConnectionConfig + Send + Sync>;
@@ -257,6 +257,7 @@ fn retarget(
 
 pub(crate) async fn prepare(
     tenant: &Tenant,
+    generation: Option<Generation>,
     check: impl Future<Output = laravel::Result<()>>,
 ) -> laravel::Result<usize> {
     let unlocked = Unlocked::here()?;
@@ -285,7 +286,7 @@ pub(crate) async fn prepare(
         migrator::migrate(&migrated, migrations).await
     };
     let row = Arc::new(tenant.clone());
-    let entered = tenant::within(tenant.id.clone(), Some(row), || {
+    let entered = tenant::within(tenant.id.clone(), Some(row), generation, || {
         Box::pin(in_one_process(unlocked, &migrated, built))
     });
     let ran = Box::pin(one_at_a_time(entered)).await;
