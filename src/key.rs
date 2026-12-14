@@ -111,12 +111,14 @@ impl TenantKey {
     /// ```
     ///
     /// The database refuses a row whose key names another tenant, in [`central`](crate::central)
-    /// and in SQL of your own too. The tenant column is text. The check is the same SQL on each
-    /// database:
+    /// and in SQL of your own too. The check is the same SQL on each database:
     ///
     /// ```sql
-    /// substr(id, 1, length(tenant_id)) = tenant_id and substr(id, length(tenant_id) + 1, 1) = '.'
+    /// substr(id, 1, length(concat(tenant_id, ''))) = concat(tenant_id, '')
+    ///     and substr(id, length(concat(tenant_id, '')) + 1, 1) = '.'
     /// ```
+    ///
+    /// `concat` gives the tenant column as text, so the tenant column can be text or an integer.
     ///
     /// It compares a prefix, and not a `like` pattern, because `_` matches any character in a
     /// pattern and a tenant's ID can hold `_`.
@@ -155,9 +157,10 @@ impl TenantKey {
         use laravel::db::AssertSqlSafe;
 
         let separator = Self::SEPARATOR;
+        let tenant = format!("concat({column}, '')");
         db::raw!(AssertSqlSafe(format!(
-            "substr({key}, 1, length({column})) = {column} and \
-             substr({key}, length({column}) + 1, 1) = '{separator}'"
+            "substr({key}, 1, length({tenant})) = {tenant} and \
+             substr({key}, length({tenant}) + 1, 1) = '{separator}'"
         )))
     }
 

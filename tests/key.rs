@@ -559,6 +559,38 @@ async fn the_database_refuses_a_row_whose_key_names_another_tenant(
     Ok(())
 }
 
+/// `numbered_boards` has an integer tenant column, as an app whose tenants have numbers.
+#[laravel::test(app = app)]
+async fn the_check_takes_a_tenant_column_of_integers(_app: Application) -> laravel::Result<()> {
+    let random = "01jf3k5f0v8xg1m7c9q2r4t6yw";
+    let insert = |id: String, tenant: i64| {
+        let row = values! { id: id, tenant_id: tenant, name: "Numbered" };
+        central(|| db::table("numbered_boards").insert(row))
+    };
+
+    for key in [
+        format!("8.{random}"),
+        format!("70.{random}"),
+        format!("7{random}"),
+    ] {
+        let error = insert(key.clone(), 7).await.unwrap_err();
+        assert!(
+            error.to_string().contains("numbered_boards_tenant_key"),
+            "{key}: {error}"
+        );
+    }
+
+    insert(format!("7.{random}"), 7).await?;
+    let names: Vec<String> = central(|| {
+        db::table("numbered_boards")
+            .filter(col("tenant_id").eq(7))
+            .pluck("name")
+    })
+    .await?;
+    assert_eq!(names, ["Numbered"]);
+    Ok(())
+}
+
 #[test]
 fn a_key_with_a_quote_a_space_or_a_semicolon_fails_to_parse() {
     let random = "01jf3k5f0v8xg1m7c9q2r4t6yw";
