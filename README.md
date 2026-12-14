@@ -496,7 +496,7 @@ tx.schema()
     .await
 ```
 
-The check is the same SQL on each database, `substr(id, 1, length(tenant_id)) = tenant_id and substr(id, length(tenant_id) + 1, 1) = '.'`. So the database refuses a row whose key names another tenant, in `central` and in SQL of your own too. MySQL names checks across the whole database, so give each table's check a name of its own. The check needs a text tenant column: PostgreSQL has no `length` of an integer.
+The check is the same SQL on each database, `substr(id, 1, length(concat(tenant_id, ''))) = concat(tenant_id, '') and substr(id, length(concat(tenant_id, '')) + 1, 1) = '.'`. So the database refuses a row whose key names another tenant, in `central` and in SQL of your own too. `concat` gives the tenant column as text, so the tenant column can be text or an integer. MySQL names checks across the whole database, so give each table's check a name of its own.
 
 The guard checks the key of each row that an insert in `run` writes, so there a key of another tenant writes nothing, even without the check. The check refuses the rows that the guard doesn't check:
 
