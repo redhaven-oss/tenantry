@@ -68,7 +68,8 @@ const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
     (
         "registry::generation_of",
         "One read of the tenant's generation, for `key`, in the step that calls it. It changes \
-         nothing that the model keeps, and the work runs without it.",
+         nothing that the model keeps. Only an error of the database fails it, and then the work \
+         doesn't run. The model has no such error.",
     ),
     (
         "registry::integer_column",

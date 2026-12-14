@@ -20,6 +20,7 @@ use laravel_tenantry::{
     tenants,
 };
 use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 async fn notes() -> laravel::Result<u64> {
     Note::query().count().await
@@ -318,16 +319,16 @@ async fn a_tenant_without_a_generation_keeps_its_keys(_app: Application) -> lara
     let earlier = values! { id: "acme", data: &json!({}) };
     central(|| db::table("tenants").insert(earlier)).await?;
     cache::put("tenant:acme:greeting", "hello from 0.7", 10.minutes()).await?;
-    let greeting = || async { key("greeting") };
+    let greeting = || async { Ok(key("greeting")) };
 
     assert_eq!(
-        run(tenant_id("acme"), greeting).await,
+        run(tenant_id("acme"), greeting).await?,
         "tenant:acme:greeting"
     );
     let kept = run(tenant_id("acme"), cached).await?;
     assert_eq!(kept, [Some("hello from 0.7".to_owned()), None]);
     assert_eq!(
-        run(tenant_id("globex"), greeting).await,
+        run(tenant_id("globex"), greeting).await?,
         "tenant:globex:greeting",
         "an ID that the `tenants` table doesn't have gets no generation"
     );
@@ -362,16 +363,16 @@ fn with_a_listener_that_keeps_a_key() -> Application {
 #[laravel::test(app = with_a_listener_that_keeps_a_key)]
 async fn a_tenant_keeps_its_keys_from_its_create_on(_app: Application) -> laravel::Result<()> {
     let entered = || cache::get::<String>("entered:acme");
-    let greeting = || async { key("greeting") };
+    let greeting = || async { Ok(key("greeting")) };
     tenants::create().id(tenant_id("globex")).await?;
-    let before = run(tenant_id("acme"), greeting).await;
+    let before = run(tenant_id("acme"), greeting).await?;
 
     tenants::create().id(tenant_id("acme")).await?;
     let built = entered().await?;
-    let ran = run(tenant_id("acme"), greeting).await;
+    let ran = run(tenant_id("acme"), greeting).await?;
     migrate(tenant_id("acme")).await?;
     let migrated = entered().await?;
-    let nested = run(tenant_id("globex"), || run(tenant_id("acme"), greeting)).await;
+    let nested = run(tenant_id("globex"), || run(tenant_id("acme"), greeting)).await?;
 
     let generation = ran
         .strip_prefix("tenant:acme:")
@@ -395,7 +396,8 @@ async fn a_tenant_keeps_its_keys_from_its_create_on(_app: Application) -> larave
 static REPORTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// An application whose database has no `tenants` table yet, as before its `migrate`. It keeps
-/// each error that it reports in `REPORTED`.
+/// each error that it reports in `REPORTED`. Its one connection keeps the tables that a test
+/// makes.
 fn without_the_tenants_table() -> Application {
     common::configure()
         .with_config(|config, _| {
@@ -412,16 +414,61 @@ fn without_the_tenants_table() -> Application {
         .create()
 }
 
-#[laravel::test(app = without_the_tenants_table)]
-async fn run_reports_a_read_of_the_generation_that_fails(_app: Application) {
-    let greeting = run(tenant_id("acme"), || async { key("greeting") }).await;
+/// Work as `acme` that keeps whether it ran in `ran`, and gives `key("greeting")`.
+async fn greeting_of_acme(ran: &AtomicBool) -> laravel::Result<String> {
+    let greeting = async || {
+        ran.store(true, Ordering::SeqCst);
+        Ok(key("greeting"))
+    };
+    run(tenant_id("acme"), greeting).await
+}
 
-    assert_eq!(greeting, "tenant:acme:greeting");
+#[laravel::test(app = without_the_tenants_table)]
+async fn work_whose_generation_cant_be_read_fails_and_doesnt_run(
+    _app: Application,
+) -> laravel::Result<()> {
+    let ran = AtomicBool::new(false);
+    let error = greeting_of_acme(&ran).await.unwrap_err();
+
+    assert!(format!("{error:#}").contains("tenants"), "{error:#}");
+    assert!(!ran.load(Ordering::SeqCst), "the work ran");
     let reported = REPORTED.lock().unwrap().clone();
-    assert!(
-        reported.iter().any(|error| error.contains("tenants")),
-        "{reported:?}"
+    assert!(reported.is_empty(), "{reported:?}");
+    Ok(())
+}
+
+/// An upgrade that hasn't run `migrate` has the `tenants` table of 0.7, without the `generation`
+/// column. Each work of a tenant fails until `migrate` adds it. The next run reads the generation
+/// again.
+#[laravel::test(app = without_the_tenants_table)]
+async fn work_fails_until_migrate_adds_the_generation(_app: Application) -> laravel::Result<()> {
+    let connection = db::default_connection()?;
+    let of_0_7 = connection.schema().create("tenants", |table| {
+        table.string("id").primary();
+        table.json("data");
+        table.boolean("down").default(false);
+        table.timestamp("created_at").use_current();
+    });
+    of_0_7.await?;
+    central(|| db::table("tenants").insert(values! { id: "acme", data: &json!({}) })).await?;
+    let ran = AtomicBool::new(false);
+
+    let error = greeting_of_acme(&ran).await.unwrap_err();
+    assert!(format!("{error:#}").contains("generation"), "{error:#}");
+    assert!(!ran.load(Ordering::SeqCst), "the work ran");
+
+    let migrated = connection.schema().alter("tenants", |table| {
+        table.string("generation").length(26).nullable();
+    });
+    migrated.await?;
+    let generation = values! { generation: "01jf3k5f0v8xg1m7c9q2r4t6yw" };
+    central(|| db::table("tenants").update(generation)).await?;
+    assert_eq!(
+        greeting_of_acme(&ran).await?,
+        "tenant:acme:01jf3k5f0v8xg1m7c9q2r4t6yw:greeting"
     );
+    assert!(ran.load(Ordering::SeqCst));
+    Ok(())
 }
 
 /// A file where the root of the disk `blocked` needs a directory, so the disk fails.

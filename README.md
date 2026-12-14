@@ -43,7 +43,7 @@ Application::configure()
 
 With `identify` or `tenant_database`, Tenantry adds the `tenants` and `domains` tables to the application's migrations. Run `laravel migrate` once.
 
-A release of Tenantry can add a migration of these tables. Run `laravel migrate` after the upgrade, before the new version serves the application. The `generation` column of the `tenants` table is one. Until it is there, `tenants::create` fails, and `run` reports the error in each request, job, or command.
+A release of Tenantry can add a migration of these tables. Run `laravel migrate` before you deploy the new version. The `generation` column of the `tenants` table is one. Until it is there, each work of a tenant fails before it runs: `run`, each request and job of a tenant, `migrate`, and `tenants:migrate`. `tenants::create` fails too.
 
 An application that calls only `tenant_model` or `tenant_table` gets no tables, no middleware, and no commands. It names the tenant itself, with `run`.
 
@@ -341,7 +341,7 @@ let query = Project::ours();
 run(&tenant.id, || query.get()).await?;
 
 // This query was built in tenant 1, so it names tenant 1, and it fails in tenant 2.
-let query = run(1, || async { Project::ours() }).await;
+let query = run(1, || async { Ok(Project::ours()) }).await?;
 run(2, || query.get()).await?;
 ```
 
@@ -680,7 +680,7 @@ let link = tenant().await?.url(&link);                        // Some("https://a
 
 `Tenant::url` puts a path, or a URL of the application, on the tenant's first domain. It keeps the scheme and the port of `APP_URL`. It returns `None` for a tenant without a domain.
 
-A key holds the tenant's ID and its generation: a ULID that `tenants::create` writes in the tenant's row. `run` reads the generation once in each request, job, or command, so `key` sends no query. A `run` inside a `run` of the same tenant reads nothing. Work keeps the generation that it read, so work of the old tenant that runs on after the delete keeps the old keys. A tenant whose row has no generation, such as one that an earlier version created, keeps its keys as they were, as `tenant:acme:greeting`. So does work as an ID that the `tenants` table doesn't have.
+A key holds the tenant's ID and its generation: a ULID that `tenants::create` writes in the tenant's row. `run` reads the generation once in each request, job, or command, so `key` sends no query. A `run` inside a `run` of the same tenant reads nothing. Work keeps the generation that it read, so work of the old tenant that runs on after the delete keeps the old keys. A tenant whose row has no generation, such as one that an earlier version created, keeps its keys as they were, as `tenant:acme:greeting`. So does work as an ID that the `tenants` table doesn't have. A `run` that can't read the generation returns the error, and its work doesn't run, so a lock or a rate limiter never gets another key of the same tenant.
 
 `tenants::delete` deletes the directory that `path` uses, so keep each file of a tenant under `path`. It can't remove a tenant's `key` values from a shared store, because the framework's cache has no removal by prefix. Those values stay until they expire, or until the store is flushed. A new tenant with the same ID gets another generation, so it reads none of them. To remove them sooner, keep the tenants' values in a cache store of their own, such as one named `tenants`, and flush it with `laravel cache:clear tenants`. A flush removes the values of each tenant in the store, so give the store only values that can be lost. A key that your code builds without `key` stays where the new tenant reads it.
 

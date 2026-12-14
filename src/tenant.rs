@@ -456,8 +456,8 @@ where
 ///
 /// A tenant whose row has no generation, such as one that an earlier version of Tenantry
 /// created, keeps its keys as they were, such as `tenant:acme:settings`. So does work as an ID
-/// that the `tenants` table doesn't have, and work whose `run` can't read the generation. That
-/// `run` reports the error.
+/// that the `tenants` table doesn't have. A `run` that can't read the generation returns the
+/// error, and its work doesn't run, so no work gets another key of its tenant.
 ///
 /// Outside a tenant, it returns `name`. A tenant's key starts with `tenant:`, so keep that
 /// prefix out of the names of the central application.

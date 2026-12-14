@@ -255,7 +255,7 @@ impl Create {
             }
             None => write(&tenant, &generation).await?,
         }
-        CREATES_IN_THIS_PROCESS.fetch_add(1, Ordering::SeqCst);
+        STALE_READS.fetch_add(1, Ordering::SeqCst);
         TenantCreated {
             tenant: tenant.clone(),
         }
@@ -732,20 +732,29 @@ async fn set_down(id: &TenantId, down: bool) -> laravel::Result<()> {
 ///
 /// Only work awaited inside `work` runs as the tenant. A task spawned from `work` does not, so
 /// spawn it with [`spawn`](crate::spawn).
-pub async fn run<T, F, W>(tenant: impl Into<TenantId>, work: F) -> T
+///
+/// # Errors
+///
+/// Returns the error of `work`. With the `tenants` table, it also returns the error of the read
+/// of the tenant's generation, and then `work` doesn't run.
+pub async fn run<T, F, W>(tenant: impl Into<TenantId>, work: F) -> laravel::Result<T>
 where
     F: FnOnce() -> W,
-    W: IntoFuture<Output = T>,
+    W: IntoFuture<Output = laravel::Result<T>>,
 {
-    run_as(tenant.into(), None, work).await
+    run_as(tenant.into(), None, work).await?
 }
 
-pub(crate) async fn run_as<T, F, W>(id: TenantId, mut tenant: Option<Arc<Tenant>>, work: F) -> T
+pub(crate) async fn run_as<T, F, W>(
+    id: TenantId,
+    mut tenant: Option<Arc<Tenant>>,
+    work: F,
+) -> laravel::Result<T>
 where
     F: FnOnce() -> W,
     W: IntoFuture<Output = T>,
 {
-    let generation = Box::pin(generation_of(&id)).await;
+    let generation = Box::pin(generation_of(&id)).await?;
     if let Some(connection) = tenant::connection(&id)
         && !database::is_registered(&connection)
     {
@@ -762,40 +771,37 @@ where
         }
     }
 
-    tenant::within(id, tenant, generation, work).await
+    Ok(tenant::within(id, tenant, generation, work).await)
 }
 
-async fn generation_of(id: &TenantId) -> Option<Generation> {
+async fn generation_of(id: &TenantId) -> laravel::Result<Option<Generation>> {
     if let Some(Scope::Tenant(current, _, generation)) = Scope::current()
         && current == *id
     {
-        return generation;
+        return Ok(generation);
     }
     if !laravel::config()
         .get::<Tenancy>()
         .is_some_and(Tenancy::keeps_tenants)
     {
-        return None;
+        return Ok(None);
     }
-    let since = CREATES_IN_THIS_PROCESS.load(Ordering::SeqCst);
-    laravel::once_for((id.clone(), since), read_generation).await
+    let stale = STALE_READS.load(Ordering::SeqCst);
+    laravel::once_for((id.clone(), stale), read_generation).await
 }
 
-static CREATES_IN_THIS_PROCESS: AtomicU64 = AtomicU64::new(0);
+static STALE_READS: AtomicU64 = AtomicU64::new(0);
 
-async fn read_generation((id, _): (TenantId, u64)) -> Option<Generation> {
+async fn read_generation((id, _): (TenantId, u64)) -> laravel::Result<Option<Generation>> {
     let read = central(|| {
         db::table("tenants")
             .filter(col("id").eq(id.as_str()))
             .value::<String>("generation")
     });
-    match read.await {
-        Ok(generation) => generation.map(Generation::from),
-        Err(error) => {
-            laravel::report(error);
-            None
-        }
-    }
+    let generation = read.await.inspect_err(|_| {
+        STALE_READS.fetch_add(1, Ordering::SeqCst);
+    })?;
+    Ok(generation.map(Generation::from))
 }
 
 pub(crate) async fn run_read<T, F, W>(tenant: Tenant, work: F) -> laravel::Result<T>
@@ -805,7 +811,7 @@ where
 {
     let id = tenant.id.clone();
 
-    Ok(run_as(id, Some(Arc::new(tenant)), work).await)
+    run_as(id, Some(Arc::new(tenant)), work).await
 }
 
 /// Job middleware that runs a job as the tenant with the ID `tenant`. A worker runs each job with
@@ -837,7 +843,7 @@ where
 /// read before the middleware runs, so carry the ID of a tenant's model, not the model.
 #[middleware]
 pub async fn in_tenant(next: Next, tenant: TenantId) -> laravel::Result<()> {
-    run_as(tenant, None, || next.run()).await
+    run_as(tenant, None, || next.run()).await?
 }
 
 /// Runs the pending tenant migrations on the database of the tenant with the ID `tenant`, and
@@ -857,9 +863,9 @@ pub async fn in_tenant(next: Next, tenant: TenantId) -> laravel::Result<()> {
 ///
 /// Returns an error when the application has no
 /// [tenant database](crate::TenantryServiceProvider::tenant_database), when the tenant doesn't
-/// exist, or when a migration fails. A tenant migration that calls it gets
-/// [`Error::MigratesInMigration`], because the migrations hold the lock on their tenant's
-/// database.
+/// exist, when it can't read the tenant's generation, or when a migration fails. A tenant
+/// migration that calls it gets [`Error::MigratesInMigration`], because the migrations hold the
+/// lock on their tenant's database.
 pub async fn migrate(tenant: impl Into<TenantId>) -> laravel::Result<usize> {
     let id = tenant.into();
     if tenant::central_connection().is_none() {
@@ -874,7 +880,7 @@ pub async fn migrate(tenant: impl Into<TenantId>) -> laravel::Result<usize> {
 }
 
 pub(crate) async fn prepare(tenant: &Tenant) -> laravel::Result<usize> {
-    let generation = generation_of(&tenant.id).await;
+    let generation = generation_of(&tenant.id).await?;
     let building = BUILDING.try_with(|id| *id == tenant.id) == Ok(true);
     let still_known = async {
         if !building {

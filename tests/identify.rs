@@ -535,7 +535,7 @@ async fn a_tenant_that_is_down_gets_a_503(app: Application) -> laravel::Result<(
     app.get("http://app.test/whoami").await.assert_ok();
     // Jobs and commands still reach the tenant.
     assert_eq!(
-        laravel_tenantry::run(tenant_id("acme"), whoami).await,
+        laravel_tenantry::run(tenant_id("acme"), async || Ok(whoami().await)).await?,
         "acme"
     );
     assert!(tenants::find_or_fail(tenant_id("acme")).await?.down);
