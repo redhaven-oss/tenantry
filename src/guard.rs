@@ -41,9 +41,9 @@ pub enum TenantCondition {
     /// value of any unique key, whatever its `unique_by` names, and a replace deletes it. That row
     /// can be another tenant's.
     AnyUniqueKey,
-    /// A bound key of a table with tenant keys, as in `find(&key)`. The SQL doesn't hold the
-    /// key, so the guard can't read its tenant. A [`TenantKey`](crate::TenantKey) itself writes
-    /// its text, as in `find(key)`.
+    /// A bound key of a table with tenant keys, as in `find(&key)`, or in the values of an insert.
+    /// The SQL doesn't hold the key, so the guard can't read its tenant. A
+    /// [`TenantKey`](crate::TenantKey) itself writes its text, as in `find(key)`.
     BoundKey,
 }
 

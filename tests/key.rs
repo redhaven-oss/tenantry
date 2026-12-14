@@ -34,16 +34,27 @@ pub struct Card {
     pub board: BelongsTo<Board>,
 }
 
+/// A tenant model whose table has no check that each key starts with its row's tenant.
+#[laravel_tenantry::tenant_model]
+#[model]
+pub struct Label {
+    pub id: TenantKey,
+    pub tenant_id: String,
+    pub name: String,
+}
+
 laravel::db::migrations!(fn key_migrations = "tests/migrations/keys");
 
-/// An application with one database, in which `boards` and `cards` are tables with tenant keys.
+/// An application with one database, in which `boards`, `cards`, and `labels` are tables with
+/// tenant keys.
 fn app() -> Application {
     common::configure()
         .with_migrations(key_migrations())
         .with_providers(|providers| {
             let tenantry = TenantryServiceProvider::new()
                 .tenant_model::<Board>()
-                .tenant_model::<Card>();
+                .tenant_model::<Card>()
+                .tenant_model::<Label>();
             providers.add(tenantry);
         })
         .refresh_database()
@@ -67,6 +78,7 @@ fn with_routes() -> Application {
             let tenantry = TenantryServiceProvider::new()
                 .tenant_model::<Board>()
                 .tenant_model::<Card>()
+                .tenant_model::<Label>()
                 .identify(by::header("X-Tenant"));
             providers.add(tenantry);
         })
@@ -173,6 +185,236 @@ async fn a_model_with_the_key_of_another_tenant_fails_before_any_write(
     assert_eq!(writes(&statements.lock().unwrap()), [""; 0]);
     assert_eq!(name_of(&globex_board.id).await?, "Globex");
     Ok(())
+}
+
+/// The names of the labels, read in `central`, in order.
+async fn labels() -> laravel::Result<Vec<String>> {
+    let mut names = central(|| Label::query().pluck(Label::name)).await?;
+    names.sort();
+    Ok(names)
+}
+
+/// `labels` has no check, so only the guard keeps a key of another tenant out of it.
+#[laravel::test(app = app)]
+async fn an_insert_with_the_key_of_another_tenant_fails_before_any_write(
+    _app: Application,
+) -> laravel::Result<()> {
+    let theirs = || {
+        row!(Label {
+            id: TenantKey::of(globex()),
+            tenant_id: "acme",
+            name: "Theirs"
+        })
+    };
+    let ours = || {
+        row!(Label {
+            id: TenantKey::of(acme()),
+            tenant_id: "acme",
+            name: "Ours"
+        })
+    };
+    let statements = statements();
+
+    run(acme(), || async {
+        let raw = values! { id: TenantKey::of(globex()), tenant_id: "acme", name: "Theirs" };
+        assert_stopped!(
+            Error::OtherTenant { .. },
+            [
+                create!(Label {
+                    id: TenantKey::of(globex()),
+                    name: "Theirs"
+                }),
+                Label::insert([theirs()]),
+                Label::insert([ours(), theirs()]),
+                Label::upsert([theirs()], [Label::id], [Label::name]),
+                db::table("labels").insert(raw),
+            ]
+        );
+        let error = Label::insert([ours(), theirs()]).await.unwrap_err();
+        let column = match error.downcast_ref::<Error>() {
+            Some(Error::OtherTenant { table, column, .. }) => format!("{table}.{column}"),
+            _ => String::new(),
+        };
+        assert_eq!(column, "labels.id", "{error}");
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    assert_eq!(writes(&statements.lock().unwrap()), [""; 0]);
+    assert_eq!(labels().await?, [""; 0]);
+    Ok(())
+}
+
+/// A key writes its text into the insert, so the guard reads its tenant there too.
+#[laravel::test(app = app)]
+async fn an_insert_with_a_key_of_the_tenant_passes(_app: Application) -> laravel::Result<()> {
+    let statements = statements();
+
+    run(acme(), || async {
+        let created = create!(Label { name: "Created" }).await?;
+        assert_eq!(created.id.tenant(), &acme());
+        create!(Label {
+            id: TenantKey::of(acme()),
+            name: "Given"
+        })
+        .await?;
+        let keys = [TenantKey::of(acme()), TenantKey::of(acme())];
+        let rows = keys.iter().map(|id| {
+            row!(Label {
+                id,
+                tenant_id: "acme",
+                name: "Inserted"
+            })
+        });
+        assert_eq!(Label::insert(rows).await?, 2);
+        let raw = values! { id: TenantKey::of(acme()), tenant_id: "acme", name: "Raw" };
+        db::table("labels").insert(raw).await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    assert_eq!(
+        labels().await?,
+        ["Created", "Given", "Inserted", "Inserted", "Raw"]
+    );
+    let inserts: Vec<String> = writes(&statements.lock().unwrap())
+        .into_iter()
+        .filter(|sql| sql.contains("labels"))
+        .collect();
+    assert_eq!(inserts.len(), 4, "{inserts:#?}");
+    for insert in &inserts {
+        assert!(insert.contains("'acme."), "{insert}");
+    }
+    Ok(())
+}
+
+#[laravel::test(app = app)]
+async fn an_insert_by_a_bound_key_or_without_a_key_is_stopped(
+    _app: Application,
+) -> laravel::Result<()> {
+    run(acme(), || async {
+        let key = TenantKey::of(acme());
+        assert_stopped!(
+            Error::Unscoped {
+                condition: TenantCondition::BoundKey,
+                ..
+            },
+            [
+                db::table("labels").insert(values! { id: &key, tenant_id: "acme", name: "Bound" }),
+                db::table("labels")
+                    .insert(values! { id: key.as_str(), tenant_id: "acme", name: "Bound" }),
+            ]
+        );
+
+        let keyless = db::table("labels").insert(values! { tenant_id: "acme", name: "None" });
+        let error = keyless.await.unwrap_err();
+        let column = match error.downcast_ref::<Error>() {
+            Some(Error::UnscopedInsert { column, .. }) => column.as_str(),
+            _ => "",
+        };
+        assert_eq!(column, "id", "{error}");
+        assert!(
+            error.to_string().ends_with(
+                "into the tenant table `labels` sets no `id`; create the row with `create!` of a \
+                 tenant model, which sets it, or set it in the insert: the tenant column to the \
+                 tenant's ID, which `laravel_tenantry::id` returns, and a tenant key to a key of \
+                 the tenant, which `TenantKey::of` returns"
+            ),
+            "{error}"
+        );
+
+        create!(Board { name: "Roadmap" }).await?;
+        let boards = db::table("boards")
+            .select(["id", "tenant_id", "name"])
+            .filter(laravel_tenantry::scope(col("tenant_id")));
+        let copy = db::table("labels").insert_using(["id", "tenant_id", "name"], boards);
+        assert_stopped!(Error::Unchecked { .. }, [copy]);
+
+        db::table("labels")
+            .insert(values! { id: key, tenant_id: "acme", name: "Text" })
+            .await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    assert_eq!(labels().await?, ["Text"]);
+    Ok(())
+}
+
+/// `central` and the work outside both `run` and `central` don't check the key of an insert, so
+/// only the table's check refuses a key of another tenant there.
+#[laravel::test(app = app)]
+async fn an_insert_outside_a_tenant_writes_any_key(_app: Application) -> laravel::Result<()> {
+    let theirs = |name| {
+        row!(Label {
+            id: TenantKey::of(globex()),
+            tenant_id: "acme",
+            name
+        })
+    };
+    central(|| Label::insert([theirs("Central")])).await?;
+    Label::insert([theirs("Outside")]).await?;
+    assert_eq!(labels().await?, ["Central", "Outside"]);
+
+    let refused = row!(Board {
+        id: TenantKey::of(globex()),
+        tenant_id: "acme",
+        name: "Outside"
+    });
+    let error = Board::insert([refused]).await.unwrap_err();
+    assert!(error.to_string().contains("boards_tenant_key"), "{error}");
+    Ok(())
+}
+
+/// The key of each row is the tenant's, so on PostgreSQL and SQLite an upsert by the key updates
+/// only the row with that key. With the table's check, that row is the tenant's. MySQL and MariaDB
+/// update the row of any unique key.
+#[laravel::test(app = app)]
+async fn an_upsert_by_a_key_of_the_tenant_passes_on_postgres_and_sqlite(
+    _app: Application,
+) -> laravel::Result<()> {
+    let upsert = |id: &TenantKey, name: &'static str| {
+        let row = row!(Board {
+            id,
+            tenant_id: "acme",
+            name
+        });
+        Board::upsert([row], [Board::id], [Board::name])
+    };
+    let driver = db::default_connection()?.driver();
+
+    run(acme(), || async {
+        let board = create!(Board { name: "Roadmap" }).await?;
+        let upserted = upsert(&board.id, "Plan").await;
+        let added = upsert(&TenantKey::of(acme()), "Added").await;
+        let names = || Board::ours().pluck(Board::name);
+        match driver {
+            db::Driver::Postgres | db::Driver::Sqlite => {
+                upserted?;
+                added?;
+                let mut names = names().await?;
+                names.sort();
+                assert_eq!(names, ["Added", "Plan"]);
+            }
+            db::Driver::MySql | db::Driver::MariaDb => {
+                for error in [upserted.unwrap_err(), added.unwrap_err()] {
+                    assert!(
+                        matches!(
+                            error.downcast_ref::<Error>(),
+                            Some(Error::Unscoped {
+                                condition: TenantCondition::AnyUniqueKey,
+                                ..
+                            })
+                        ),
+                        "{error}"
+                    );
+                }
+                assert_eq!(names().await?, ["Roadmap"]);
+            }
+        }
+        Ok::<_, laravel::Error>(())
+    })
+    .await
 }
 
 #[laravel::test(app = app)]

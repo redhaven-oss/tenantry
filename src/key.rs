@@ -35,9 +35,10 @@ use crate::tenant::{self, TenantId};
 ///
 /// The key writes itself into the SQL as text, as `id = 'acme.01jf…'`, and not as a bound value.
 /// So the guard reads the tenant of each statement by key, such as a model's `find`, `save`,
-/// `delete`, `refresh`, and `update_values`. In tenant `acme`, a statement by a key of `acme`
-/// passes, and a statement by a key of another tenant fails with
-/// [`Error::OtherTenant`](crate::Error::OtherTenant), before it reaches the database.
+/// `delete`, `refresh`, and `update_values`, and of each row that a create or an insert writes.
+/// In tenant `acme`, a statement by a key of `acme` passes, and a statement by a key of another
+/// tenant fails with [`Error::OtherTenant`](crate::Error::OtherTenant), before it reaches the
+/// database.
 ///
 /// A reference binds the key, as `find(&key)` does, so the guard can't read its tenant. On a table
 /// with tenant keys, it stops such a statement with [`Error::Unscoped`](crate::Error::Unscoped),

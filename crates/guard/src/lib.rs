@@ -87,7 +87,8 @@ impl TenantTable {
     ///
     /// Then a statement on the table passes by a key of the current tenant alone, as
     /// `id = 'acme.01jf…'`, and a key of another tenant is stopped. A bound key is stopped,
-    /// because the SQL doesn't hold its tenant, and so is an update that sets the key.
+    /// because the SQL doesn't hold its tenant, and so is an update that sets the key. An insert
+    /// in a tenant writes the key of each row as text, and the guard checks it too.
     #[must_use]
     pub fn tenant_key(mut self) -> Self {
         self.tenant_keys = true;
@@ -142,9 +143,11 @@ pub enum Violation {
     /// It compares the tenant column with a literal that isn't the ID of the current tenant as
     /// text, such as the ID of another tenant, or a number. Or it compares the key of a table with
     /// [tenant keys](TenantTable::tenant_key) with a literal that isn't a key of the current
-    /// tenant, and then [`Stopped::column`] is the key.
+    /// tenant, or inserts such a key, and then [`Stopped::column`] is the key.
     OtherTenant,
-    /// It inserts into a tenant table without the tenant column.
+    /// It inserts into a tenant table without the tenant column. Or it inserts into a table with
+    /// [tenant keys](TenantTable::tenant_key) in a tenant without the key, and then
+    /// [`Stopped::column`] is the key.
     Insert,
     /// It sets the tenant column in an update, or in the update of an upsert. That can move rows
     /// to another tenant.
@@ -153,7 +156,9 @@ pub enum Violation {
     /// the update of an upsert. The key names its tenant, so that can move rows to another tenant.
     /// [`Stopped::column`] is the key.
     MoveKey,
-    /// It names a tenant table, and the guard can't parse it.
+    /// It names a tenant table, and the guard can't parse it. Or it inserts the rows of a query
+    /// into a table with [tenant keys](TenantTable::tenant_key) in a tenant, and the SQL doesn't
+    /// hold their keys.
     Unchecked,
 }
 
@@ -176,8 +181,8 @@ pub enum Unscoped {
     /// Any unique key of the table: an upsert on MySQL or MariaDB updates the row with the same
     /// value of any unique key, and a replace deletes it. That row can be a row of another tenant.
     AnyUniqueKey,
-    /// A bound key of a table with [tenant keys](TenantTable::tenant_key), as `id = ?`. The SQL
-    /// doesn't hold its tenant.
+    /// A bound key of a table with [tenant keys](TenantTable::tenant_key), as `id = ?`, or a key
+    /// of an insert that isn't text. The SQL doesn't hold its tenant.
     BoundKey,
 }
 
@@ -189,7 +194,8 @@ pub struct Stopped {
     /// The tenant table.
     pub table: String,
     /// The column that the statement compared or set: the tenant column of the table, or its key
-    /// for [`Violation::MoveKey`] and for [`Violation::OtherTenant`] by a key of another tenant.
+    /// for [`Violation::MoveKey`], for [`Violation::OtherTenant`] by a key of another tenant, and
+    /// for [`Violation::Insert`] without the key.
     pub column: String,
 }
 
@@ -267,9 +273,16 @@ impl Guard {
     /// a write too, unless MySQL reads back the row that the code at `location` inserted. An
     /// update that sets the key is stopped, whatever the value.
     ///
+    /// On such a table, an insert with a `tenant` must write the key of each row as a key of
+    /// `tenant`, as `values ('acme.01jf…', ?)`. A key of another tenant is stopped, and so is a
+    /// bound key, an insert without the key, and an insert of the rows of a query, whose keys the
+    /// SQL doesn't hold. With no tenant, an insert passes as on each tenant table.
+    ///
     /// An upsert finds its row by a unique key. It passes when its conflict target holds the tenant
-    /// column, or the `where` of its `do update` has the tenant condition. An upsert on MySQL or
-    /// MariaDB is stopped, because it can update the row of any unique key, and so is a replace.
+    /// column, or the `where` of its `do update` has the tenant condition. On a table with tenant
+    /// keys and with a `tenant`, it passes when its conflict target holds the key too, because the
+    /// key of each row is then a key of `tenant`. An upsert on MySQL or MariaDB is stopped, because
+    /// it can update the row of any unique key, and so is a replace.
     ///
     /// On SQLite with no tenant, the copy of a rebuild passes: `insert into __temp__t (..) select
     /// .. from t`, with each column from itself, the tenant column among them, and nothing else.
@@ -406,11 +419,43 @@ impl<'a> Checker<'a, '_> {
         if let Some(moved) = moves(updates, table) {
             return ControlFlow::Break(moved);
         }
-        self.upsert(insert, name, table)?;
+        let by_key = table.tenant_keys && self.tenant.is_some();
+        if by_key {
+            self.keys(insert, table)?;
+        }
+        self.upsert(insert, name, table, by_key)?;
         self.inserted = self
             .tables
             .iter()
             .position(|other| std::ptr::eq(other, table));
+
+        ControlFlow::Continue(())
+    }
+
+    fn keys(&self, insert: &Insert, table: &'a TenantTable) -> ControlFlow<Stop<'a>> {
+        use sqlparser::ast::SetExpr;
+
+        let key = &table.key;
+        let Some(at) = insert
+            .columns
+            .iter()
+            .position(|column| last(column).is_some_and(is(key)))
+        else {
+            return ControlFlow::Break((Violation::Insert, table, key));
+        };
+        let Some(SetExpr::Values(values)) = insert.source.as_deref().map(|source| &*source.body)
+        else {
+            return ControlFlow::Break(stop(Violation::Unchecked, table));
+        };
+        for row in &values.rows {
+            match row.get(at).and_then(Compared::with) {
+                Some(compared) if compared.names_a_key_of_another_tenant(self.tenant) => {
+                    return ControlFlow::Break((Violation::OtherTenant, table, key));
+                }
+                Some(Compared::Id(_)) => {}
+                _ => return ControlFlow::Break(stop(Violation::Query(Unscoped::BoundKey), table)),
+            }
+        }
 
         ControlFlow::Continue(())
     }
@@ -420,6 +465,7 @@ impl<'a> Checker<'a, '_> {
         insert: &Insert,
         name: &ObjectName,
         table: &'a TenantTable,
+        by_key: bool,
     ) -> ControlFlow<Stop<'a>> {
         let any_key = ControlFlow::Break(stop(Violation::Query(Unscoped::AnyUniqueKey), table));
         let (target, selection) = match &insert.on {
@@ -447,12 +493,14 @@ impl<'a> Checker<'a, '_> {
         {
             return ControlFlow::Break(stop(Violation::OtherTenant, table));
         }
-        let keyed = matches!(
-            target,
-            Some(ConflictTarget::Columns { columns, .. })
-                if columns.iter().any(|column| is(&table.column)(&column.value))
-        );
-        if tenants.is_empty() && !keyed {
+        let holds = |column: &str| {
+            matches!(
+                target,
+                Some(ConflictTarget::Columns { columns, .. })
+                    if columns.iter().any(|target| is(column)(&target.value))
+            )
+        };
+        if tenants.is_empty() && !holds(&table.column) && !(by_key && holds(&table.key)) {
             return ControlFlow::Break(stop(Violation::Query(Unscoped::UniqueKey), table));
         }
 
@@ -1359,16 +1407,19 @@ mod tests {
 
     fn rebuilt() -> Guard {
         let documents = TenantTable::new("documents").column("team_id").key("uuid");
-        Guard::new(vec!["projects".into(), documents])
+        let boards = TenantTable::new("boards").tenant_key();
+        Guard::new(vec!["projects".into(), documents, boards])
     }
 
     #[test]
     fn the_copy_of_a_sqlite_rebuild_passes_with_no_tenant() {
+        let boards = "insert into __temp__boards (id, tenant_id) select id, tenant_id from boards";
         for sql in [
             REBUILD,
             "insert into __temp__projects (tenant_id) select tenant_id from projects",
             r#"INSERT INTO "__temp__Projects" ("tenant_id") SELECT "tenant_id" FROM "Projects""#,
             "insert into __temp__documents (uuid, team_id) select uuid, team_id from documents",
+            boards,
         ] {
             let passed = rebuilt()
                 .inspect(Driver::Sqlite, sql, None, None)
@@ -1378,6 +1429,10 @@ mod tests {
 
         let in_a_tenant = violation(Driver::Sqlite, Some("1"), REBUILD);
         assert_eq!(in_a_tenant, Some(Violation::Query(Unscoped::Missing)));
+        let guard = rebuilt();
+        let in_a_tenant = guard.inspect(Driver::Sqlite, boards, Some("acme"), None);
+        let stopped = in_a_tenant.err().map(|(violation, ..)| violation);
+        assert_eq!(stopped, Some(Violation::Query(Unscoped::Missing)));
         let unquoted = REBUILD.replace('`', "");
         for driver in [Driver::Postgres, Driver::MySql, Driver::MariaDb] {
             let stopped = violation(driver, None, &unquoted);
@@ -1715,7 +1770,8 @@ mod tests {
     #[test]
     fn mysql_reads_back_the_row_that_it_inserted_by_a_bound_key() {
         let guard = Guard::new(vec![TenantTable::new("projects").tenant_key()]);
-        let insert = "insert into `projects` (`id`, `tenant_id`, `name`) values (?, ?, ?)";
+        let insert =
+            "insert into `projects` (`id`, `tenant_id`, `name`) values ('acme.01jf', ?, ?)";
         let read = "select * from `projects` where `projects`.`id` = ? limit 1";
         let inserted = guard.inspect(Driver::MySql, insert, Some("acme"), None);
         assert!(matches!(inserted, Ok(Some(0))));
@@ -1774,6 +1830,285 @@ mod tests {
         let stopped = guard.check(Driver::Sqlite, set, Location::caller(), Some("acme"));
         let column = stopped.map_err(|stopped| (stopped.violation, stopped.column));
         assert_eq!(column, Err((Violation::MoveKey, "uuid".to_owned())));
+    }
+
+    const KEY: &str = "'acme.01jf3k5f0v8xg1m7c9q2r4t6yw'";
+
+    fn inserts_on_each_driver(keys: &[&str]) -> Vec<(Driver, String)> {
+        let rows = |row: &dyn Fn(usize, &str) -> String| {
+            let rows: Vec<String> = keys
+                .iter()
+                .enumerate()
+                .map(|(at, key)| row(at, key))
+                .collect();
+            rows.join(", ")
+        };
+        vec![
+            (
+                Driver::Sqlite,
+                format!(
+                    "insert into `projects` (`name`, `tenant_id`, `id`) values {}",
+                    rows(&|_, key| format!("(?, ?, {key})"))
+                ),
+            ),
+            (
+                Driver::Postgres,
+                format!(
+                    r#"insert into "projects" ("id", "tenant_id", "name") values {}"#,
+                    rows(&|at, key| format!("({key}, ${}, ${})", 2 * at + 1, 2 * at + 2))
+                ),
+            ),
+            (
+                Driver::MySql,
+                format!(
+                    "insert into `projects` (`tenant_id`, `id`, `name`) values {}",
+                    rows(&|_, key| format!("(?, {key}, ?)"))
+                ),
+            ),
+            (
+                Driver::MariaDb,
+                format!(
+                    "insert into `projects` (`id`, `name`, `tenant_id`) values {}",
+                    rows(&|_, key| format!("({key}, ?, ?)"))
+                ),
+            ),
+        ]
+    }
+
+    #[test]
+    fn an_insert_of_keys_of_the_current_tenant_passes() {
+        for keys in [&[KEY][..], &[KEY, "'acme.01jf3k5f0v8xg1m7c9q2r4t6yz'"]] {
+            for (driver, sql) in inserts_on_each_driver(keys) {
+                assert_eq!(by_key(driver, Some("acme"), &sql), None, "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_insert_of_a_key_of_another_tenant_is_stopped() {
+        for other in [
+            "'globex.01jf3k5f0v8xg1m7c9q2r4t6yw'",
+            "'acme_x.01jf3k5f0v8xg1m7c9q2r4t6yw'",
+            "'ACME.01jf3k5f0v8xg1m7c9q2r4t6yw'",
+            "'.acme.01jf3k5f0v8xg1m7c9q2r4t6yw'",
+            "'acme'",
+            "'acme01jf3k5f0v8xg1m7c9q2r4t6yw'",
+            "7",
+            "-7",
+            "NULL",
+        ] {
+            for keys in [[other, KEY], [KEY, other]] {
+                for (driver, sql) in inserts_on_each_driver(&keys) {
+                    let stopped = by_key(driver, Some("acme"), &sql);
+                    assert_eq!(stopped, Some(Violation::OtherTenant), "{sql}");
+                    assert_eq!(by_key(driver, None, &sql), None, "{sql}");
+                    assert_eq!(violation(driver, Some("acme"), &sql), None, "{sql}");
+                }
+            }
+        }
+
+        let guard = Guard::new(vec![TenantTable::new("projects").key("uuid").tenant_key()]);
+        let insert = "insert into projects (uuid, tenant_id) values ('globex.01jf', ?)";
+        let stopped = guard.check(Driver::Sqlite, insert, Location::caller(), Some("acme"));
+        let column = stopped.map_err(|stopped| (stopped.violation, stopped.column));
+        assert_eq!(column, Err((Violation::OtherTenant, "uuid".to_owned())));
+    }
+
+    #[test]
+    fn an_insert_of_a_key_that_the_guard_cant_read_is_stopped() {
+        for key in [
+            "?",
+            "$9",
+            "lower('acme.01jf')",
+            "'acme.' || 'x'",
+            "(select 'acme.01jf')",
+        ] {
+            for (driver, sql) in inserts_on_each_driver(&[KEY, key]) {
+                if key.starts_with('?') && driver == Driver::Postgres
+                    || key.starts_with('$') && driver != Driver::Postgres
+                {
+                    continue;
+                }
+                let stopped = by_key(driver, Some("acme"), &sql);
+                assert_eq!(stopped, Some(Violation::Query(Unscoped::BoundKey)), "{sql}");
+                assert_eq!(by_key(driver, None, &sql), None, "{sql}");
+                assert_eq!(violation(driver, Some("acme"), &sql), None, "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_insert_without_the_key_is_stopped() {
+        for (driver, sql) in [
+            (
+                Driver::Sqlite,
+                "insert into `projects` (`tenant_id`, `name`) values (?, ?)",
+            ),
+            (
+                Driver::Postgres,
+                r#"insert into "projects" ("tenant_id", "name") values ($1, $2) on conflict ("tenant_id", "name") do update set "name" = "excluded"."name""#,
+            ),
+            (
+                Driver::MySql,
+                "insert into `projects` (`tenant_id`, `name`) values (?, ?), (?, ?)",
+            ),
+        ] {
+            assert_eq!(
+                by_key(driver, Some("acme"), sql),
+                Some(Violation::Insert),
+                "{sql}"
+            );
+            assert_eq!(by_key(driver, None, sql), None, "{sql}");
+            assert_eq!(violation(driver, Some("acme"), sql), None, "{sql}");
+        }
+
+        let guard = Guard::new(vec![TenantTable::new("projects").key("uuid").tenant_key()]);
+        for (sql, column) in [
+            (
+                "insert into projects (tenant_id, name) values (?, ?)",
+                "uuid",
+            ),
+            (
+                "insert into projects (uuid, name) values ('acme.01jf', ?)",
+                "tenant_id",
+            ),
+        ] {
+            let stopped = guard.check(Driver::Sqlite, sql, Location::caller(), Some("acme"));
+            let stopped = stopped.map_err(|stopped| (stopped.violation, stopped.column));
+            assert_eq!(
+                stopped,
+                Err((Violation::Insert, column.to_owned())),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_insert_of_the_rows_of_a_query_into_a_table_with_tenant_keys_is_unchecked() {
+        for (driver, sql) in [
+            (
+                Driver::Sqlite,
+                "insert into `projects` (`id`, `tenant_id`, `name`) select `id`, `tenant_id`, `name` from `users`",
+            ),
+            (
+                Driver::Postgres,
+                r#"insert into "projects" ("id", "tenant_id", "name") select 'acme.01jf', $1, $2"#,
+            ),
+            (
+                Driver::MySql,
+                "insert into `projects` (`id`, `tenant_id`) select `id`, `tenant_id` from `boards` where `tenant_id` = 'acme'",
+            ),
+            (
+                Driver::MariaDb,
+                "insert into `projects` (`id`, `tenant_id`) select * from (select 'acme.01jf', ?) as `copied`",
+            ),
+            (
+                Driver::Postgres,
+                r#"insert into "projects" ("id", "tenant_id") values ('acme.01jf', $1) union select 'acme.02jf', $2"#,
+            ),
+        ] {
+            let stopped = by_key(driver, Some("acme"), sql);
+            assert_eq!(stopped, Some(Violation::Unchecked), "{sql}");
+            assert_eq!(by_key(driver, None, sql), None, "{sql}");
+            assert_eq!(violation(driver, Some("acme"), sql), None, "{sql}");
+        }
+
+        let scoped = "insert into `projects` (`id`, `tenant_id`) select `id`, `tenant_id` from `projects` where `tenant_id` = 'acme'";
+        let stopped = by_key(Driver::Sqlite, Some("acme"), scoped);
+        assert_eq!(stopped, Some(Violation::Unchecked));
+        assert_eq!(violation(Driver::Sqlite, Some("acme"), scoped), None);
+    }
+
+    #[test]
+    fn an_upsert_by_the_key_of_a_table_with_tenant_keys_passes_on_postgres_and_sqlite() {
+        let sqlite = |key: &str, target: &str| {
+            format!(
+                "insert into `projects` (`id`, `tenant_id`, `name`) values ({key}, ?, ?) \
+                 on conflict {target} do update set `name` = `excluded`.`name`"
+            )
+        };
+        let postgres = |key: &str, target: &str| {
+            format!(
+                r#"insert into "projects" ("id", "tenant_id", "name") values ({key}, $1, $2), ('acme.02jf', $3, $4) on conflict {target} do update set "name" = "excluded"."name""#
+            )
+        };
+        let by_the_key = [
+            (Driver::Sqlite, sqlite(KEY, "(`id`)")),
+            (Driver::Sqlite, sqlite(KEY, "(`name`, `id`)")),
+            (Driver::Postgres, postgres(KEY, r#"("id")"#)),
+            (
+                Driver::Postgres,
+                postgres(KEY, r#"("id") where "name" <> 'x'"#),
+            ),
+        ];
+        for (driver, sql) in &by_the_key {
+            assert_eq!(by_key(*driver, Some("acme"), sql), None, "{sql}");
+            let outside = by_key(*driver, None, sql);
+            assert_eq!(
+                outside,
+                Some(Violation::Query(Unscoped::UniqueKey)),
+                "{sql}"
+            );
+            let without_tenant_keys = violation(*driver, Some("acme"), sql);
+            let unscoped = Some(Violation::Query(Unscoped::UniqueKey));
+            assert_eq!(without_tenant_keys, unscoped, "{sql}");
+        }
+
+        for (driver, sql, stopped) in [
+            (
+                Driver::Sqlite,
+                sqlite("'globex.01jf'", "(`id`)"),
+                Violation::OtherTenant,
+            ),
+            (
+                Driver::Postgres,
+                postgres("$5", r#"("id")"#),
+                Violation::Query(Unscoped::BoundKey),
+            ),
+            (
+                Driver::Sqlite,
+                sqlite(KEY, "(`name`)"),
+                Violation::Query(Unscoped::UniqueKey),
+            ),
+            (
+                Driver::Sqlite,
+                format!(
+                    "insert into `projects` (`id`, `tenant_id`, `name`) values ({KEY}, ?, ?) \
+                     on conflict do update set `name` = `excluded`.`name`"
+                ),
+                Violation::Query(Unscoped::UniqueKey),
+            ),
+            (
+                Driver::Postgres,
+                postgres(KEY, "on constraint projects_pkey"),
+                Violation::Query(Unscoped::UniqueKey),
+            ),
+            (
+                Driver::MySql,
+                format!(
+                    "insert into `projects` (`id`, `tenant_id`, `name`) values ({KEY}, ?, ?) \
+                     on duplicate key update `name` = values(`name`)"
+                ),
+                Violation::Query(Unscoped::AnyUniqueKey),
+            ),
+            (
+                Driver::MariaDb,
+                format!(
+                    "insert into `projects` (`id`, `tenant_id`, `name`) values ({KEY}, ?, ?) \
+                     on duplicate key update `name` = values(`name`)"
+                ),
+                Violation::Query(Unscoped::AnyUniqueKey),
+            ),
+            (
+                Driver::Sqlite,
+                format!(
+                    "insert or replace into `projects` (`id`, `tenant_id`, `name`) values ({KEY}, ?, ?)"
+                ),
+                Violation::Query(Unscoped::AnyUniqueKey),
+            ),
+        ] {
+            assert_eq!(by_key(driver, Some("acme"), &sql), Some(stopped), "{sql}");
+        }
     }
 
     fn violation(driver: Driver, tenant: Option<&str>, sql: &str) -> Option<Violation> {
@@ -2042,7 +2377,7 @@ mod tests {
             Select { alias: bool },
             Update { sets: &'static str },
             Delete,
-            Insert(Vec<&'static str>),
+            Insert(Vec<&'static str>, Value),
         }
 
         #[derive(Clone, Debug)]
@@ -2069,9 +2404,7 @@ mod tests {
             fn violation(&self) -> Option<Violation> {
                 let (write, alias) = match &self.kind {
                     _ if !self.tenant => return None,
-                    Kind::Insert(columns) => {
-                        return (!columns.contains(&"tenant_id")).then_some(Violation::Insert);
-                    }
+                    Kind::Insert(columns, key) => return self.inserts(columns, *key),
                     Kind::Update { sets: "tenant_id" } => return Some(Violation::Move),
                     Kind::Update { sets: "id" } if self.tenant_keys => {
                         return Some(Violation::MoveKey);
@@ -2128,6 +2461,22 @@ mod tests {
                 }
 
                 Some(Violation::Query(self.unscoped(alias)))
+            }
+
+            fn inserts(&self, columns: &[&str], key: Value) -> Option<Violation> {
+                if !columns.contains(&"tenant_id") {
+                    Some(Violation::Insert)
+                } else if !self.tenant_keys || self.current.is_none() {
+                    None
+                } else if !columns.contains(&"id") {
+                    Some(Violation::Insert)
+                } else if self.names_a_key_of_another_tenant(key) {
+                    Some(Violation::OtherTenant)
+                } else if matches!(key, Value::Placeholder) {
+                    Some(Violation::Query(Unscoped::BoundKey))
+                } else {
+                    None
+                }
             }
 
             fn names_a_key_of_another_tenant(&self, value: Value) -> bool {
@@ -2271,9 +2620,12 @@ mod tests {
                         format!("UPDATE {table} SET {column} = 'acme'{filter}")
                     }
                     Kind::Delete => format!("DELETE FROM {table}{filter}"),
-                    Kind::Insert(columns) => {
+                    Kind::Insert(columns, key) => {
                         let names: Vec<_> = columns.iter().map(|name| self.ident(name)).collect();
-                        let values = vec!["1"; columns.len()];
+                        let values: Vec<_> = columns
+                            .iter()
+                            .map(|name| if *name == "id" { self.value(*key) } else { "1" })
+                            .collect();
                         format!(
                             "INSERT INTO {table} ({}) VALUES ({})",
                             names.join(", "),
@@ -2335,9 +2687,12 @@ mod tests {
                 prop::sample::select(vec!["name", "tenant_id", "id"])
                     .prop_map(|sets| Kind::Update { sets }),
                 Just(Kind::Delete),
-                prop::sample::subsequence(vec!["tenant_id", "name", "user_id"], 1..=3)
-                    .prop_shuffle()
-                    .prop_map(Kind::Insert),
+                (
+                    prop::sample::subsequence(vec!["tenant_id", "name", "user_id", "id"], 1..=4)
+                        .prop_shuffle(),
+                    value(),
+                )
+                    .prop_map(|(columns, key)| Kind::Insert(columns, key)),
             ];
             (
                 prop::sample::select(DRIVERS.to_vec()),
