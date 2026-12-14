@@ -310,7 +310,7 @@ TenantryServiceProvider::new()
 
 The rest of this section uses `tenant_id` and `id`. For such a table, read them as the names that it gave.
 
-A migration that changes a tenant table runs outside both `run` and `central`, on each database. The guard passes each statement that changes the schema, there and in `run`: `create table`, `alter table`, `create index`, `drop`, and on PostgreSQL `comment on`, which a `comment` and a `change` send. SQLite can't make some changes in place, such as `foreign`, `drop_foreign`, and `change`. For them, the framework copies each row into a new table, `__temp__projects`, drops `projects`, and gives the new table its name. The guard passes that copy outside `run`, because it keeps each column of each row, `tenant_id` too. In `run`, the guard can't tell the copy from a statement that reads the rows of every tenant, so it stops it with `Error::Unscoped`. A tenant migration runs as its tenant, so on SQLite it makes such a change of a tenant table in `central`, as in `central(async || tx.schema().alter(..).await)`. Its `tx` is still the tenant's database there.
+A migration that changes a tenant table runs outside both `run` and `central`, on each database. The guard passes each statement that changes the schema, there and in `run`: `create table`, `alter table`, `create index`, `drop`, and on PostgreSQL `comment on`, which a `comment` and a `change` send. A `create table .. as select` also reads rows, so the guard checks its `select` as a query: from a tenant table, it runs in `central`. SQLite can't make some changes in place, such as `foreign`, `drop_foreign`, and `change`. For them, the framework copies each row into a new table, `__temp__projects`, drops `projects`, and gives the new table its name. The guard passes that copy outside `run`, because it keeps each column of each row, `tenant_id` too. In `run`, the guard can't tell the copy from a statement that reads the rows of every tenant, so it stops it with `Error::Unscoped`. A tenant migration runs as its tenant, so on SQLite it makes such a change of a tenant table in `central`, as in `central(async || tx.schema().alter(..).await)`. Its `tx` is still the tenant's database there.
 
 The guard can't read some statements that the framework sends for a tenant table, so it stops them with `Error::Unchecked`, in `run` and outside it. Make them in `central`: a table's `comment` in an `alter` on MySQL and MariaDB, and on PostgreSQL the `alter sequence` that a `starting_value` sends, and a `change` of an auto-incrementing `big_integer` column, such as `id`.
 
@@ -498,6 +498,22 @@ The check is the same SQL on each database, `substr(id, 1, length(tenant_id)) = 
 In `central`, a create fails with `Error::NoTenant`, as on each tenant model. To insert a row there, as a seeder does, give it a key with `TenantKey::of(&tenant.id)`.
 
 A relationship writes the key as text too: `belongs_to`, `has_many`, their eager loads, `with_count`, and `has`. It still takes `filter = Board::scope()`.
+
+A foreign key that holds a tenant key needs a check of its own. An insert or an update binds the foreign key, so the guard can't read its tenant. Without the check, a card of `acme` can name a board of `globex`, as in `create!(Card { board: &globex_board, .. })` in `acme`. Then `globex` counts no such card, and the delete of `globex` deletes it through a cascade. The same check refuses such a row:
+
+```rust
+table.check("cards_board_tenant_key", TenantKey::check("board_id", "tenant_id"));
+```
+
+To move a table that has rows to tenant keys, make a migration in `central` that does these steps:
+
+1. Copy the rows aside.
+2. Give each row a key with `TenantKey::of` of its `tenant_id`.
+3. Give each foreign key the new key of the row that it names.
+4. Make the table again with the key column, its checks, and its foreign keys.
+5. Copy the rows back, then drop the copy.
+
+The copy reads the rows of every tenant, so the guard stops it outside `central`: a `create table .. as select` from a tenant table fails with `Error::Outside`. On MySQL and MariaDB, each schema statement commits, so keep the copy until the rows are back. A key that `TenantKey::of` makes sorts by the time of the move, not by the time of its row. So sort such a table by a column such as `created_at`.
 
 Limits of tenant keys:
 
