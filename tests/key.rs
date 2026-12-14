@@ -347,6 +347,9 @@ fn a_new_key_starts_with_its_tenant_and_a_ulid_in_lower_case() {
     assert_eq!(random.len(), 26);
     assert_eq!(random, random.to_ascii_lowercase());
     assert_eq!(key.as_str().parse::<TenantKey>().unwrap(), key);
+    assert_eq!(key.tenant(), &tenant_id("acme_x"));
+    assert_eq!(key.as_ref(), key.as_str());
+    assert_eq!(key.to_string(), key.as_str());
     assert_ne!(TenantKey::of(tenant_id("acme_x")), key);
     let longest = TenantKey::of(tenant_id("a".repeat(63)));
     assert_eq!(longest.as_str().len(), TenantKey::MAX_LENGTH as usize);
@@ -356,6 +359,20 @@ fn a_new_key_starts_with_its_tenant_and_a_ulid_in_lower_case() {
 #[should_panic(expected = "`TenantKey::check` takes the names of the key column")]
 fn the_check_takes_names_without_quotes() {
     let _check = TenantKey::check("id", "tenant_id\"; drop table boards; --");
+}
+
+#[test]
+fn a_name_of_the_check_starts_with_a_lower_case_letter_or_an_underscore() {
+    let _check = TenantKey::check("_key", "team_id2");
+    for (key, column) in [
+        ("Id", "tenant_id"),
+        ("1id", "tenant_id"),
+        ("id", "\"tenant_id\""),
+        ("id", ""),
+    ] {
+        let checked = std::panic::catch_unwind(|| TenantKey::check(key, column));
+        assert!(checked.is_err(), "{key:?} and {column:?} need quotes");
+    }
 }
 
 /// The framework writes a `TenantKey` as text in the queries of a relationship too, and the
