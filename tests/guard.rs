@@ -922,9 +922,10 @@ async fn a_table_names_its_tenant_column_and_its_key(_app: Application) -> larav
         let error = stray.await.unwrap_err().to_string();
         assert!(
             error.ends_with(
-                "into the tenant table `documents` sets no `team_id`; set it to the tenant's ID, \
-                 which `laravel_tenantry::id` returns, or create the row with `create!` of a tenant \
-                 model, which sets it"
+                "into the tenant table `documents` sets no `team_id`; create the row with `create!` \
+                 of a tenant model, which sets it, or set it in the insert: the tenant column to the \
+                 tenant's ID, which `laravel_tenantry::id` returns, and a tenant key to a key of the \
+                 tenant, which `TenantKey::of` returns"
             ),
             "{error}"
         );

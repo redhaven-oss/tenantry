@@ -618,14 +618,15 @@ pub enum Error {
     /// as text, such as `tenant_id = '7'`.
     ///
     /// On a table with [tenant keys](TenantKey), it compared the key with a key of another tenant,
-    /// and then `column` is the key. A model read in one tenant and saved in another does, and so
-    /// does a model made by `Deserialize` from a key of another tenant.
+    /// or an insert in [`run`] wrote one, and then `column` is the key. A model read in one tenant
+    /// and saved in another does, and so does a model made by `Deserialize` from a key of another
+    /// tenant, or a create with such a key.
     #[error(
         "the query {} compares `{column}` of the tenant table `{table}` with the ID or a key of another \
-         tenant, or with a number; `scope` writes the tenant that it is called in, as text, so a query built in one \
-         tenant and run in another names the first, and a tenant key names the tenant of its row; read a model by \
-         its key in the tenant that runs it, build the query in the closure of `laravel_tenantry::run` with \
-         `laravel_tenantry::scope`, or run it in `laravel_tenantry::central`",
+         tenant, or with a number, or inserts such a key; `scope` writes the tenant that it is called in, as text, so \
+         a query built in one tenant and run in another names the first, and a tenant key names the tenant of its \
+         row; use a tenant key in the tenant that it names, build the query in the closure of \
+         `laravel_tenantry::run` with `laravel_tenantry::scope`, or run it in `laravel_tenantry::central`",
         guard::At(.location)
     )]
     OtherTenant {
@@ -638,15 +639,19 @@ pub enum Error {
         location: &'static Location<'static>,
     },
     /// An insert into a tenant table didn't set its tenant column.
+    ///
+    /// On a table with [tenant keys](TenantKey), an insert in [`run`] didn't set the key, and then
+    /// `column` is the key. The guard reads the key in the SQL, so the database can't give it.
     #[error(
-        "the insert {} into the tenant table `{table}` sets no `{column}`; set it to the tenant's ID, which \
-         `laravel_tenantry::id` returns, or create the row with `create!` of a tenant model, which sets it",
+        "the insert {} into the tenant table `{table}` sets no `{column}`; create the row with `create!` of a \
+         tenant model, which sets it, or set it in the insert: the tenant column to the tenant's ID, which \
+         `laravel_tenantry::id` returns, and a tenant key to a key of the tenant, which `TenantKey::of` returns",
         guard::At(.location)
     )]
     UnscopedInsert {
         /// The tenant table.
         table: String,
-        /// The tenant column of the table.
+        /// The tenant column of the table, or its key.
         column: String,
         /// Where the statement was built: a line of the application's code, or of the framework for
         /// a function that doesn't pass on its caller, such as a model's `find`.
@@ -674,6 +679,10 @@ pub enum Error {
     },
     /// A statement on a tenant table can't be checked for a tenant, such as a `truncate`. It fails
     /// in [`run`], and outside both [`run`] and [`central`].
+    ///
+    /// On a table with [tenant keys](TenantKey), an insert in [`run`] of the rows of a query is
+    /// such a statement, as `insert into boards (..) select ..`. The guard reads the key of each
+    /// row in the SQL, and a query makes its keys in the database.
     #[error(
         "the statement {} on the tenant table `{table}` can't be checked for a tenant; run it in \
          `laravel_tenantry::central`",
