@@ -407,7 +407,7 @@ The guard reads the ID in the SQL. A condition of another tenant, such as `tenan
 
 An update can't set `tenant_id`, whatever the value, and neither can the update of an upsert. Such an update can move rows to another tenant, so it fails with `Error::MovesRows`. A model's save writes only the columns that changed. So `update!(project { name: .. })` passes, and so does a form that carries the tenant's own `tenant_id`. To move a row to another tenant, update it in `central`.
 
-An upsert finds the row that it updates by a unique key, not by `tenant_id`, and that row can be another tenant's. So on PostgreSQL and SQLite, the guard passes an upsert only when its `unique_by` holds `tenant_id`, such as `(Project::tenant_id, Project::slug)` for a `slug` field that is unique in each tenant. That needs a unique index on those columns. On SQLite, the index can't hold the `id` of `table.id()`. A row with another tenant's `slug` is then a new row of the tenant. In SQL of your own, the `where` of `do update` can hold the tenant condition instead, as in `where projects.tenant_id = '7'`.
+An upsert finds the row that it updates by a unique key, not by `tenant_id`, and that row can be another tenant's. So on PostgreSQL and SQLite, the guard passes an upsert only when its `unique_by` holds `tenant_id`, such as `(Project::tenant_id, Project::slug)` for a `slug` field that is unique in each tenant. That needs a unique index on those columns. On SQLite, the index can't hold the `id` of `table.id()`. A row with another tenant's `slug` is then a new row of the tenant. In SQL of your own, the `where` of `do update` can hold the tenant condition instead, as in `where projects.tenant_id = '7'`. On a table with tenant keys, `unique_by` can hold the key in place of `tenant_id`, as "Tenant keys" says.
 
 MySQL and MariaDB update the row of any unique key, whatever `unique_by` names, so there the guard stops each upsert on a tenant table. A replace deletes the row of any unique key, so the guard stops each one on a tenant table: `replace into`, and SQLite's `insert or replace` and `update or replace`. A stopped upsert or replace fails with `Error::Unscoped`, whose `condition` is `TenantCondition::UniqueKey` or `TenantCondition::AnyUniqueKey`. In its place, update the tenant's rows through `ours`, and insert the new ones.
 
@@ -474,6 +474,9 @@ A key is the tenant's ID, a `.`, and a ULID in lower case, as `acme.01jf3k5f0v8x
 - A statement by a key of another tenant fails with `Error::OtherTenant`, before it reaches the database. So a model of another tenant that `Deserialize` made, from a request's input or a job's payload, writes nothing. Its `column` is the key.
 - A statement by a bound key fails with `Error::Unscoped`, whose `condition` is `TenantCondition::BoundKey`. `find(&key)` binds the key, and `find(key)` writes its text. Pass the key itself, or start from `ours`.
 - An update that sets the key fails with `Error::MovesRows`, as an update that sets `tenant_id` does.
+- An insert in `run` must write the key of each row as text, as a create, `insert`, and `upsert` of the model do. A key of another tenant fails with `Error::OtherTenant`, before any row is written, and a bound key fails with `TenantCondition::BoundKey`. An insert without the key fails with `Error::UnscopedInsert`.
+- An insert of the rows of a query in `run`, as `insert_using` sends, fails with `Error::Unchecked`. The keys of such rows come from the query, so the SQL doesn't hold them. Run the copy in `central`.
+- On PostgreSQL and SQLite, an upsert in `run` whose `unique_by` holds the key passes, as `Board::upsert(rows, [Board::id], [Board::name])`. The key of each row is the tenant's, and the upsert updates only the row with that key. A conflict on another unique key fails the upsert. The row with the key is the tenant's when the table has the check below. MySQL and MariaDB update the row of any unique key, so there the upsert fails with `TenantCondition::AnyUniqueKey`, as on each tenant table.
 - A statement with the tenant condition passes, as on each tenant table.
 
 `Ours<Board>` still turns a key of another tenant into a 404. A handler that takes `Board` itself fails the request with `Error::OtherTenant` then.
@@ -492,6 +495,14 @@ tx.schema()
 ```
 
 The check is the same SQL on each database, `substr(id, 1, length(tenant_id)) = tenant_id and substr(id, length(tenant_id) + 1, 1) = '.'`. So the database refuses a row whose key names another tenant, in `central` and in SQL of your own too. MySQL names checks across the whole database, so give each table's check a name of its own. The check needs a text tenant column: PostgreSQL has no `length` of an integer.
+
+The guard checks the key of each row that an insert in `run` writes, so there a key of another tenant writes nothing, even without the check. The check refuses the rows that the guard doesn't check:
+
+- A row that `central` writes, or that work outside both `run` and `central` writes, such as a seeder.
+- A row whose `tenant_id` names another tenant than its key. The guard reads a row's key, and not its `tenant_id`. `insert` and `upsert` run no hooks, so their rows hold the `tenant_id` that you give them.
+- A row that SQL outside the framework writes.
+
+A statement by a key, and an upsert by a key, reach the row with that key. Without the check, that row can be another tenant's.
 
 `FromStr`, `TryFrom`, `Deserialize`, and the read of a row check a key's text. Text that isn't a tenant's ID, a `.`, and 26 lower case letters and digits fails with `Error::InvalidKey`. A route parameter that isn't a key is a 404. So a key holds no quote, space, or `;`, and its text is safe in SQL.
 
@@ -845,7 +856,7 @@ One test waits up to 130 seconds for an unused connection to close. It runs only
 
 ## Limits
 
-- The guard reads the SQL, not the bound values. It checks the ID that `scope` writes into the SQL. A condition with a bound value, such as `Project::tenant_id.eq(id)`, passes whatever tenant it names. So does the `tenant_id` of an insert, which the framework binds. An update can't set `tenant_id` at all, so its bound value moves no row. An upsert whose `unique_by` holds `tenant_id` updates the rows of the tenant that its rows name, so give each row the current tenant's ID. On a table with tenant keys, the guard stops a bound key.
+- The guard reads the SQL, not the bound values. It checks the ID that `scope` writes into the SQL. A condition with a bound value, such as `Project::tenant_id.eq(id)`, passes whatever tenant it names. So does the `tenant_id` of an insert, which the framework binds. An update can't set `tenant_id` at all, so its bound value moves no row. An upsert whose `unique_by` holds `tenant_id` updates the rows of the tenant that its rows name, so give each row the current tenant's ID. On a table with tenant keys, the guard stops a bound key, in an insert too.
 - `scope` writes the tenant's ID into the SQL, so each tenant's query is a statement of its own. A connection keeps 100 prepared statements by default, so with many tenants it prepares a query again more often. On PostgreSQL, MySQL, and MariaDB, that is one more round trip. `statement_cache_capacity` in the connection's URL raises the number, as in `?statement_cache_capacity=500`. A query log shows each tenant's query apart, too. A tenant key is a statement of its own as well, as "Tenant keys" measures.
 - On a table without tenant keys, an update or delete by `id` alone passes the guard. Read the model through `scope` first, or give the table tenant keys. Such an update still can't set `tenant_id`. An upsert by `id` alone fails.
 - On MySQL and MariaDB, the guard stops each upsert on a tenant table, even when each unique key of the table holds `tenant_id`. The guard reads the SQL, not the table's keys.
