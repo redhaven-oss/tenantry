@@ -1,0 +1,16 @@
+{% extends "laravel::mail.message" %}
+{% import "laravel::mail.components" as mail %}
+
+{# The framework's header links to `APP_URL`, which no tenant serves. #}
+{% block header %}{{ mail.header(app_name, home, logo=mail_logo) }}{% endblock %}
+
+{% block content %}
+    <h1>{{ project }}</h1>
+    <p>{{ count }} open tasks.</p>
+
+    {% call mail.panel() %}
+        {% for task in tasks %}{{ task }}<br>{% endfor %}
+    {% endcall %}
+
+    {{ mail.button("Open the project", url) }}
+{% endblock %}
