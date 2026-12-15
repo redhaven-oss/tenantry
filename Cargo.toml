@@ -1,6 +1,9 @@
 [workspace]
 members = ["crates/database-url", "crates/guard", "crates/host", "crates/macros"]
 default-members = [".", "crates/database-url", "crates/guard", "crates/host", "crates/macros"]
+# The showcase app is a package of its own, with its own lock file and build folder. No check of
+# the crate builds it.
+exclude = ["examples/showcase"]
 
 [workspace.package]
 version = "0.8.1"
@@ -42,6 +45,7 @@ exclude = [
   "CLAUDE.md",
   "CONTRIBUTING.md",
   "clippy.toml",
+  "examples/",
 ]
 
 [dependencies]

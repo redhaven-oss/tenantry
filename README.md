@@ -11,6 +11,8 @@ Tenantry finds the tenant of each request and runs the request as that tenant. A
 
 It needs `laravel-rust` 0.3. Its tests run on PostgreSQL, MySQL, MariaDB, and SQLite.
 
+[`examples/showcase`](examples/showcase) is a project tracker that uses each feature of this README. Its feature map names the line of each one.
+
 ## Installation
 
 ```toml
