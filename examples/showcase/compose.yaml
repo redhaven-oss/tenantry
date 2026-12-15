@@ -1,0 +1,54 @@
+# The database servers and Redis, for a run of the showcase on something other than SQLite.
+# `scripts/dev-setup.sh` starts the one that `.env` names.
+services:
+    postgres:
+        image: postgres:17
+        profiles: [postgres]
+        environment:
+            POSTGRES_PASSWORD: postgres
+        ports:
+            - '127.0.0.1:54330:5432'
+        healthcheck:
+            test: ['CMD', 'pg_isready', '-U', 'postgres']
+            interval: 2s
+            timeout: 3s
+            retries: 30
+
+    mysql:
+        image: mysql:8.4
+        profiles: [mysql]
+        environment:
+            MYSQL_ROOT_PASSWORD: root
+        ports:
+            - '127.0.0.1:54331:3306'
+        healthcheck:
+            test: ['CMD', 'mysqladmin', 'ping', '-h', '127.0.0.1', '-uroot', '-proot']
+            interval: 2s
+            timeout: 3s
+            retries: 60
+
+    mariadb:
+        image: mariadb:11.7
+        profiles: [mariadb]
+        # The framework's `refresh_database` needs it off, for the tests.
+        command: ['--innodb-snapshot-isolation=OFF']
+        environment:
+            MARIADB_ROOT_PASSWORD: root
+        ports:
+            - '127.0.0.1:54332:3306'
+        healthcheck:
+            test: ['CMD', 'healthcheck.sh', '--connect', '--innodb_initialized']
+            interval: 2s
+            timeout: 3s
+            retries: 60
+
+    redis:
+        image: redis:7
+        profiles: [redis]
+        ports:
+            - '127.0.0.1:54333:6379'
+        healthcheck:
+            test: ['CMD', 'redis-cli', 'ping']
+            interval: 2s
+            timeout: 3s
+            retries: 30
