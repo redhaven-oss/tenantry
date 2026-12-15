@@ -1,0 +1,56 @@
+name: Showcase
+
+# Builds and tests the showcase app in examples/showcase, against the crate of the same commit. It
+# runs only when the showcase or the crate changes.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "examples/showcase/**"
+      - "src/**"
+      - "crates/**"
+      - "database/**"
+      - "build.rs"
+      - "Cargo.toml"
+      - ".github/workflows/showcase.yml"
+
+jobs:
+  showcase:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: examples/showcase
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: examples/showcase
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: examples/showcase/package-lock.json
+      - run: npm ci
+      - run: npm run types:check
+      - run: npm run build
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - name: SQLite
+        run: cargo test
+      - name: PostgreSQL
+        run: cargo test
+        env:
+          DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/showcase
