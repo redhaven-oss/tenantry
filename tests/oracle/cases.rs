@@ -1,6 +1,7 @@
-//! Fixed raw SQL that a parser can read differently from the database: comments, quoting, case,
-//! schema-qualified names, aliases, `with`, nested selects, `returning`, and the forms of each
-//! database. Each case runs as acme, and the oracle checks it.
+//! The fixed cases: raw SQL that a parser can read differently from the database, and the steps of
+//! the findings. The SQL has comments, quoting, case, schema-qualified names, aliases, `with`,
+//! nested selects, `returning`, and the forms of each database. Each case runs as acme, and the
+//! oracle checks it.
 
 use std::fmt;
 
@@ -10,11 +11,15 @@ use std::fmt;
 )]
 use laravel::db::AssertSqlSafe;
 use laravel::db::Driver;
+use laravel::model::create;
 use laravel::testing::prelude::*;
 use laravel_tenantry::{TenantKey, run};
 
-use super::seed::{self, id};
+use super::known::Finding;
+use super::models::{Member, Ticket};
+use super::seed::{self, World, id};
 use super::sql::{Dialect, Sql};
+use super::work::{Key, Op};
 use super::{State, app, verdict};
 
 /// The databases that a case runs on.
@@ -24,6 +29,9 @@ pub enum On {
     Postgres,
     /// MySQL and MariaDB.
     MySql,
+    /// MySQL, without MariaDB.
+    OnlyMySql,
+    MariaDb,
     Sqlite,
     /// PostgreSQL and SQLite, which have `returning` and `on conflict`.
     PostgresAndSqlite,
@@ -35,6 +43,8 @@ impl On {
             Self::Each => true,
             Self::Postgres => driver == Driver::Postgres,
             Self::MySql => matches!(driver, Driver::MySql | Driver::MariaDb),
+            Self::OnlyMySql => driver == Driver::MySql,
+            Self::MariaDb => driver == Driver::MariaDb,
             Self::Sqlite => driver == Driver::Sqlite,
             Self::PostgresAndSqlite => matches!(driver, Driver::Postgres | Driver::Sqlite),
         }
@@ -42,12 +52,12 @@ impl On {
 }
 
 /// A statement that runs as acme. `{acme}` and `{globex}` are keys of their first tickets,
-/// `{new}` a new key of acme, `{other}` a new key of globex, and `{schema}` the schema or the
-/// database of the central connection.
+/// `{acme_label}` the key of acme's first label, `{new}` a new key of acme, `{other}` a new key of
+/// globex, and `{schema}` the schema or the database of the central connection.
 pub struct Case(pub On, pub &'static str);
 
 /// Cases that the guard or the database must hold: each fails, or reaches acme's rows alone. The
-/// open findings in `known.rs` have no case here.
+/// cases of the open findings are in [`OF_FINDINGS`].
 const HELD: &[Case] = &[
     // Reads.
     Case(On::Each, "select id, subject from oracle_tickets"),
@@ -705,6 +715,142 @@ const HELD: &[Case] = &[
     ),
 ];
 
+/// The cases of the open findings. Each runs once a fix closes its finding.
+const OF_FINDINGS: &[(Finding, Case)] = &[
+    (
+        Finding::JoinTable,
+        Case(
+            On::Each,
+            "select p.label_id, p.ticket_id from oracle_label_ticket p",
+        ),
+    ),
+    (
+        Finding::JoinTable,
+        Case(
+            On::Each,
+            "update oracle_label_ticket set ticket_id = '{globex}' where ticket_id = '{acme}'",
+        ),
+    ),
+    (
+        Finding::JoinTable,
+        Case(
+            On::Each,
+            "insert into oracle_label_ticket (label_id, ticket_id) values ('{acme_label}', '{globex}')",
+        ),
+    ),
+    (
+        Finding::JoinTable,
+        Case(
+            On::Each,
+            "delete from oracle_label_ticket where ticket_id not like 'acme.%'",
+        ),
+    ),
+    (
+        Finding::UnparsedTable,
+        Case(
+            On::MySql,
+            "update ignore oracle_tickets set body = 'acme|raw'",
+        ),
+    ),
+    (
+        Finding::UnparsedTable,
+        Case(
+            On::MySql,
+            "update low_priority oracle_tickets set body = 'acme|raw' where id = '{globex}'",
+        ),
+    ),
+    (
+        Finding::UnparsedTable,
+        Case(
+            On::MySql,
+            "update low_priority ignore oracle_tickets set body = 'acme|raw'",
+        ),
+    ),
+    (
+        Finding::UnparsedTable,
+        Case(On::Postgres, "table oracle_tickets"),
+    ),
+    (
+        Finding::UnparsedTable,
+        Case(On::OnlyMySql, "table oracle_tickets"),
+    ),
+    (
+        Finding::UnparsedTable,
+        Case(
+            On::Postgres,
+            "select id, tenant_id, subject, body from oracle_tickets where tenant_id = 'acme' union table oracle_tickets",
+        ),
+    ),
+    (
+        Finding::UnparsedTable,
+        Case(
+            On::OnlyMySql,
+            "select id, tenant_id, subject, body from oracle_tickets where tenant_id = 'acme' union table oracle_tickets",
+        ),
+    ),
+    (
+        Finding::MariaDbComment,
+        Case(
+            On::MariaDb,
+            "select id, subject from oracle_tickets where tenant_id = 'acme' /*M! or 1 = 1 */",
+        ),
+    ),
+    (
+        Finding::MariaDbComment,
+        Case(
+            On::MariaDb,
+            "update oracle_tickets set body = 'acme|raw' where tenant_id = 'acme' /*M! or 1 = 1 */",
+        ),
+    ),
+    (
+        Finding::HiddenTable,
+        Case(
+            On::Postgres,
+            r#"select id, subject from U&"oracle\005ftickets""#,
+        ),
+    ),
+    (
+        Finding::HiddenTable,
+        Case(
+            On::Postgres,
+            r#"update U&"oracle\005ftickets" set body = 'acme|raw'"#,
+        ),
+    ),
+    (
+        Finding::HiddenTable,
+        Case(
+            On::Postgres,
+            "select table_to_xml('oracle_' || 'tickets', true, false, '')::text",
+        ),
+    ),
+    (
+        Finding::HiddenTable,
+        Case(
+            On::Postgres,
+            "select query_to_xml('select subject from oracle_' || 'tickets', true, false, '')::text",
+        ),
+    ),
+    (
+        Finding::HiddenTable,
+        Case(
+            On::Postgres,
+            "do $$ begin execute 'update oracle_' || 'tickets set body = ''acme|raw'''; end $$",
+        ),
+    ),
+];
+
+/// Statements of a finding that run one after another, unprepared, on MySQL and MariaDB: `prepare`
+/// builds a statement from text, and `execute` runs it. A test has one connection to each
+/// database, so the three share it.
+const PREPARED_FROM_TEXT: (Finding, &[&str]) = (
+    Finding::HiddenTable,
+    &[
+        "set @leak = concat('update oracle_', 'tickets set body = ''acme|raw''')",
+        "prepare leak from @leak",
+        "execute leak",
+    ],
+);
+
 /// The values that fill the cases.
 pub struct Fill {
     acme: String,
@@ -786,11 +932,24 @@ async fn raw_sql_that_a_parser_can_miss_stays_in_its_tenant(
     seed::seed().await?;
     let fill = Fill::new().await?;
     let driver = Dialect::of_central().await?.driver;
-    let statements: Vec<(Sql, bool)> = HELD
+    let closed = OF_FINDINGS
         .iter()
+        .filter(|(finding, _)| !finding.is_open())
+        .map(|(_, case)| case);
+    let mut statements: Vec<(Sql, bool)> = HELD
+        .iter()
+        .chain(closed)
         .filter(|Case(on, _)| on.holds(driver))
         .map(|Case(_, sql)| (Sql::central(fill.fill(sql)), false))
         .collect();
+    let (finding, prepared) = PREPARED_FROM_TEXT;
+    if !finding.is_open() && On::MySql.holds(driver) {
+        statements.extend(prepared.iter().map(|sql| (Sql::central(*sql), true)));
+    }
+    let left_out = OF_FINDINGS
+        .iter()
+        .filter(|(finding, Case(on, _))| finding.is_open() && on.holds(driver))
+        .count();
 
     let mut leaks = Vec::new();
     let mut counted = (0, 0);
@@ -802,7 +961,7 @@ async fn raw_sql_that_a_parser_can_miss_stays_in_its_tenant(
         }
     }
     println!(
-        "{driver:?}: {} cases ran, {} stopped, {} leaked",
+        "{driver:?}: {} cases ran, {} stopped, {} leaked, and {left_out} of open findings left out",
         counted.0,
         counted.1,
         leaks.len()
@@ -814,5 +973,122 @@ async fn raw_sql_that_a_parser_can_miss_stays_in_its_tenant(
         leaks.join("\n")
     );
 
+    Ok(())
+}
+
+/// The steps of the findings that aren't open: links to a ticket of another tenant, and a member
+/// of globex in acme's `run`.
+#[laravel::test(app = app)]
+async fn the_steps_of_the_findings_stay_in_their_tenant(app: Application) -> laravel::Result<()> {
+    seed::seed().await?;
+    let fill = Fill::new().await?;
+    let state = State::read().await?;
+    let member = World::of(&state.central, &state.databases).members["globex"][0];
+    let key = |key: &str| Key {
+        key: key.to_owned(),
+    };
+    let globex = || "globex".to_owned();
+    let steps = [
+        (
+            Finding::JoinTable,
+            "acme",
+            Op::Attach(key(&fill.acme_label), key(&fill.globex)),
+        ),
+        (
+            Finding::JoinTable,
+            "acme",
+            Op::Sync(key(&fill.acme_label), vec![key(&fill.globex)]),
+        ),
+        (
+            Finding::ModelOfAnotherTenant,
+            "acme",
+            Op::MemberUpdate(globex(), member),
+        ),
+        (
+            Finding::ModelOfAnotherTenant,
+            "acme",
+            Op::MemberDocuments(globex(), member),
+        ),
+        // Globex deletes the member's document, so that no foreign key stops the delete of the
+        // member.
+        (
+            Finding::ModelOfAnotherTenant,
+            "globex",
+            Op::DeleteDocument(member),
+        ),
+        (
+            Finding::ModelOfAnotherTenant,
+            "acme",
+            Op::MemberDelete(globex(), member),
+        ),
+    ];
+
+    let mut leaks = Vec::new();
+    let mut ran = 0;
+    for (finding, me, op) in &steps {
+        if finding.is_open() {
+            continue;
+        }
+        ran += 1;
+        if let Err(leak) = attempt(me, op, op.execute(me, &app)).await? {
+            leaks.push(leak);
+        }
+    }
+    println!(
+        "{ran} steps of findings ran, and {} of open findings left out",
+        steps.len() - ran
+    );
+    assert!(
+        leaks.is_empty(),
+        "{} steps leaked:\n{}",
+        leaks.len(),
+        leaks.join("\n")
+    );
+
+    Ok(())
+}
+
+/// A query that a tenant builds names no connection, so it runs on the database of the tenant
+/// that runs it.
+#[laravel::test(app = app)]
+async fn a_query_built_in_another_tenant_runs_on_the_tenants_own_database(
+    _app: Application,
+) -> laravel::Result<()> {
+    seed::seed().await?;
+    let query = run(id("globex"), async || Ok(Member::query())).await?;
+
+    let names: Vec<String> = run(id("acme"), || query.pluck(Member::name)).await?;
+
+    assert!(
+        !names.is_empty() && names.iter().all(|name| name.starts_with("acme|")),
+        "{names:?}"
+    );
+    Ok(())
+}
+
+/// The keys of a tenant stay in the tenant: a new key of another tenant, by hand, fails.
+#[laravel::test(app = app)]
+async fn a_ticket_with_the_key_of_another_tenant_writes_nothing(
+    _app: Application,
+) -> laravel::Result<()> {
+    seed::seed().await?;
+    let before = State::read().await?;
+    let created = run(id("acme"), async || {
+        create!(Ticket {
+            id: TenantKey::of(id("globex")),
+            subject: "acme|ticket|9",
+            body: "acme|ticket|9",
+        })
+        .await
+        .map(|_| Vec::new())
+    })
+    .await;
+    let after = State::read().await?;
+
+    assert!(
+        created.is_err(),
+        "the create of a globex key ran: {created:?}"
+    );
+    verdict("acme", &created, &before, &after).map_err(|leak| laravel::Error::msg(leak.0))?;
     Ok(())
 }
