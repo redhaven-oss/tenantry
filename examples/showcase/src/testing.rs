@@ -3,14 +3,19 @@ use laravel::foundation::ApplicationBuilder;
 use laravel_tenantry::{Tenant, TenantId, tenants};
 use serde_json::json;
 
-/// A fresh application for tests, from `.env` with the overrides below.
+/// A fresh application for tests, with the settings below. The tests run on SQLite, or on the
+/// database of `DATABASE_URL` in the shell.
 pub fn create() -> Application {
     configure().create()
 }
 
 pub fn configure() -> ApplicationBuilder {
+    let database =
+        std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite://storage/app/test.sqlite?mode=rwc".to_owned());
+
     crate::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("DATABASE_URL", database)
         .with_envs([
             ("APP_ENV", "testing"),
             ("APP_DEBUG", "true"),

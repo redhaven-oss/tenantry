@@ -124,7 +124,7 @@ Each row names a section of Tenantry's README, the line of the showcase that use
 | `in_tenant` | [jobs/digest.rs:24](src/jobs/digest.rs#L24) | "Mail the digest" on a project page, with the queue worker | `jobs.rs`: `the_digest_runs_as_its_tenant_on_a_worker` |
 | `run` in `failed` | [jobs/export.rs:47](src/jobs/export.rs#L47) | The export of a project that was deleted | `jobs.rs`: `a_failed_export_tells_the_tenants_channel` |
 | **Testing** | | | |
-| A prefix for test databases | [testing.rs:29](src/testing.rs#L29) | | Each test |
+| A prefix for test databases | [testing.rs:34](src/testing.rs#L34) | | Each test |
 | An assertion on a tenant's connection | [tests/projects.rs:200](tests/projects.rs#L200) | | `projects.rs`: `a_database_assertion_names_the_tenants_connection` |
 | Fake disks before a `delete` | [tests/admin.rs:195](tests/admin.rs#L195) | | `admin.rs`: `the_admin_deletes_a_company_with_its_rows_and_files` |
 
