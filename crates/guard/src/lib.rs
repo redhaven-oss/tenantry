@@ -106,10 +106,9 @@ impl TenantTable {
         name: impl Into<String>,
         keys: impl IntoIterator<Item = K>,
     ) -> Self {
-        Self {
-            join_keys: keys.into_iter().map(Into::into).collect(),
-            ..Self::new(name)
-        }
+        let mut table = Self::new(name);
+        table.join_keys = keys.into_iter().map(Into::into).collect();
+        table
     }
 
     /// Gives the table tenant keys: each key starts with the ID of its tenant and a `.`, as
