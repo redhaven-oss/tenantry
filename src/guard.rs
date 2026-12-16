@@ -45,6 +45,9 @@ pub enum TenantCondition {
     /// The SQL doesn't hold the key, so the guard can't read its tenant. A
     /// [`TenantKey`](crate::TenantKey) itself writes its text, as in `find(key)`.
     BoundKey,
+    /// No condition that compares a key of a [join table](TenantTable::join) with a key of the
+    /// tenant, as in raw SQL on the join table. A `belongs_to_many` writes `label_id = 'acme.01jf…'`.
+    MissingKey,
 }
 
 pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
@@ -95,6 +98,7 @@ pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
                 Unscoped::UniqueKey => TenantCondition::UniqueKey,
                 Unscoped::AnyUniqueKey => TenantCondition::AnyUniqueKey,
                 Unscoped::BoundKey => TenantCondition::BoundKey,
+                Unscoped::MissingKey => TenantCondition::MissingKey,
             },
         },
         (Violation::OtherTenant, _) => Error::OtherTenant {
@@ -167,6 +171,12 @@ pub(crate) fn unscoped(
              tenant of the key; pass the `TenantKey` itself, which writes its text, such as \
              `find(key)` in place of `find(&key)`, or start the query from the tenant model's \
              `ours()`"
+        ),
+        TenantCondition::MissingKey => format!(
+            "without a condition that compares one of its keys with a key of the tenant, such as \
+             `{column} = <a key of the tenant>`; read and write it through the `belongs_to_many` \
+             of a tenant model, which writes that condition, or run it in \
+             `laravel_tenantry::central`"
         ),
     }
 }

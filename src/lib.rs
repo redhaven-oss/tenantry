@@ -153,6 +153,11 @@ impl TenantryServiceProvider {
     /// connection. It reads the type of the tenant column from the database, and skips a table
     /// that the connection doesn't have.
     ///
+    /// [`TenantTable::join`] names the join table of a `belongs_to_many` between two models with
+    /// tenant keys. It has no tenant column, so a statement on it passes by a key of the current
+    /// tenant, and [`tenants::delete`] deletes each row with a key of the tenant. Name it after
+    /// its models, so that the delete reaches it first.
+    ///
     /// A [`TenantTable`] names other columns:
     ///
     /// ```
@@ -160,7 +165,8 @@ impl TenantryServiceProvider {
     ///
     /// TenantryServiceProvider::new()
     ///     .tenant_table("projects")
-    ///     .tenant_table(TenantTable::new("documents").column("team_id").key("uuid"));
+    ///     .tenant_table(TenantTable::new("documents").column("team_id").key("uuid"))
+    ///     .tenant_table(TenantTable::join("label_ticket", ["label_id", "ticket_id"]));
     /// ```
     #[must_use]
     pub fn tenant_table(self, table: impl Into<TenantTable>) -> Self {
@@ -602,6 +608,9 @@ pub enum Error {
     /// A read, update, or delete of a tenant table had no condition on its tenant column that
     /// the guard reads as the tenant. So did an upsert or a replace that finds its row by a unique
     /// key. The message names what the query has in its place, and the fix for it.
+    ///
+    /// On a [join table](TenantTable::join), it had no condition that compares one of its keys
+    /// with a key of the tenant, and then `column` is the key.
     #[error(
         "the query {} uses the tenant table `{table}` {}",
         guard::At(.location),
@@ -610,7 +619,7 @@ pub enum Error {
     Unscoped {
         /// The tenant table.
         table: String,
-        /// The tenant column of the table.
+        /// The tenant column of the table, or a key of a join table.
         column: String,
         /// Where the statement was built: a line of the application's code, or of the framework for
         /// a function that doesn't pass on its caller, such as a model's `find`.
@@ -647,7 +656,8 @@ pub enum Error {
     /// An insert into a tenant table didn't set its tenant column.
     ///
     /// On a table with [tenant keys](TenantKey), an insert in [`run`] didn't set the key, and then
-    /// `column` is the key. The guard reads the key in the SQL, so the database can't give it.
+    /// `column` is the key. The guard reads the key in the SQL, so the database can't give it. An
+    /// insert into a [join table](TenantTable::join) sets each of its keys.
     #[error(
         "the insert {} into the tenant table `{table}` sets no `{column}`; create the row with `create!` of a \
          tenant model, which sets it, or set it in the insert: the tenant column to the tenant's ID, which \
