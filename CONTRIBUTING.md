@@ -41,6 +41,16 @@ A push after an approval cancels the approval.
 
 A break of the public API needs a new minor version in `Cargo.toml`. The `semver` job fails until it has one.
 
+## The leak oracle
+
+`tests/oracle/` runs random work of four tenants and fixed raw SQL, with tenant tables and with a database for each tenant. After each step, it checks that the step touched only the rows of its own tenant, or that Tenantry stopped it. `cargo test` runs it with a fixed seed, so each run is the same. To run it with another seed and more steps:
+
+```sh
+TENANTRY_ORACLE_SEED=7 TENANTRY_ORACLE_STEPS=1000 cargo test --test oracle
+```
+
+A failure prints the seed, the steps, and the smallest step that still fails. `OPEN` in `tests/oracle/known.rs` lists the open findings, whose forms the oracle leaves out. A fix removes its entry, and the oracle checks those forms from then on.
+
 ## The canary
 
 `.github/workflows/canary.yml` runs `scripts/canary` each Monday. It runs the tests on SQLite with the `0.x` branch of the framework, which becomes its next release. A failure is a break that the next framework release brings. It stops no pull request. Run `scripts/canary` to see the break.
