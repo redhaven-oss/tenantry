@@ -24,11 +24,6 @@ pub enum Finding {
 /// The open findings, each with its cause.
 const OPEN: &[(Finding, &str)] = &[
     (
-        Finding::JoinTable,
-        "a join table of two tenant models has no tenant column, so the guard lets each tenant \
-         read and write each link",
-    ),
-    (
         Finding::UnparsedTable,
         "the guard passes a statement whose text names a tenant table and whose parse holds none",
     ),

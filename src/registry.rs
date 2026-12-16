@@ -372,6 +372,7 @@ async fn free(tenant: &Tenant) -> laravel::Result<()> {
 pub(crate) struct TenantRows {
     table: String,
     column: String,
+    join_keys: Vec<String>,
     connection: Option<&'static str>,
     takes: Option<fn(&TenantId) -> bool>,
 }
@@ -385,9 +386,21 @@ impl TenantRows {
         Self {
             table: table.name().to_owned(),
             column: table.tenant_column().to_owned(),
+            join_keys: table.join_keys().to_vec(),
             connection,
             takes,
         }
+    }
+}
+
+impl TenantRows {
+    fn rows_of(&self, id: &TenantId) -> Condition {
+        if self.join_keys.is_empty() {
+            return tenant::rows_of(id, col(&self.column));
+        }
+        let prefix = format!("{id}.");
+        let keys = self.join_keys.iter();
+        db::any(keys.map(|key| col(key.as_str()).starts_with(&prefix)))
     }
 }
 
@@ -407,15 +420,15 @@ async fn delete_rows(id: &TenantId) -> laravel::Result<()> {
         if in_the_tenants_database_alone {
             continue;
         }
+        let joined = !table.join_keys.is_empty();
         let takes = match table.takes {
             Some(takes) => takes(id),
-            None => id.is_a::<i64>() || !integer_column(&connection, table).await?,
+            None => joined || id.is_a::<i64>() || !integer_column(&connection, table).await?,
         };
         if takes {
-            let rows = tenant::rows_of(id, col(&table.column));
             connection
                 .table(table.table.as_str())
-                .filter(rows)
+                .filter(table.rows_of(id))
                 .delete()
                 .await?;
         }

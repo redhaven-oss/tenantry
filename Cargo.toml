@@ -6,7 +6,7 @@ default-members = [".", "crates/database-url", "crates/guard", "crates/host", "c
 exclude = ["examples/showcase"]
 
 [workspace.package]
-version = "0.8.1"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -50,10 +50,10 @@ exclude = [
 
 [dependencies]
 laravel-rust = { version = "0.3", default-features = false, features = ["database"] }
-laravel-tenantry-database-url = { version = "0.8.1", path = "crates/database-url" }
-laravel-tenantry-guard = { version = "0.8.1", path = "crates/guard" }
-laravel-tenantry-host = { version = "0.8.1", path = "crates/host" }
-laravel-tenantry-macros = { version = "0.8.1", path = "crates/macros" }
+laravel-tenantry-database-url = { version = "0.9.0", path = "crates/database-url" }
+laravel-tenantry-guard = { version = "0.9.0", path = "crates/guard" }
+laravel-tenantry-host = { version = "0.9.0", path = "crates/host" }
+laravel-tenantry-macros = { version = "0.9.0", path = "crates/macros" }
 form_urlencoded = "1"
 inventory = "0.3"
 serde = { version = "1", features = ["derive"] }

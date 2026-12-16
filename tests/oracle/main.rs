@@ -30,7 +30,7 @@ use std::time::Instant;
 
 use laravel::config::database::ConnectionConfig;
 use laravel::testing::prelude::*;
-use laravel_tenantry::{TenantryServiceProvider, by};
+use laravel_tenantry::{TenantTable, TenantryServiceProvider, by};
 
 use self::check::{CENTRAL, Leak, Snapshot, Tally};
 use self::models::{Label, Note, Reply, Ticket};
@@ -61,6 +61,10 @@ fn app() -> Application {
                     .tenant_model::<Ticket>()
                     .tenant_model::<Reply>()
                     .tenant_model::<Label>()
+                    .tenant_table(TenantTable::join(
+                        "oracle_label_ticket",
+                        ["label_id", "ticket_id"],
+                    ))
                     .tenant_model::<Note>(),
             );
         })

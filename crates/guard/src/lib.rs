@@ -32,9 +32,10 @@ use std::sync::{Mutex, PoisonError};
 
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, ConflictTarget, Delete, Expr, FromTable, Ident,
-    Insert, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OnConflict, OnConflictAction,
-    OnInsert, Query, Select, SqliteOnConflict, Statement, TableFactor, TableObject, TableWithJoins,
-    UnaryOperator, Update, UpdateTableFromKind, Value, ValueWithSpan, Visit, Visitor,
+    InTarget, Insert, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OnConflict,
+    OnConflictAction, OnInsert, Query, Select, SqliteOnConflict, Statement, TableFactor,
+    TableObject, TableWithJoins, UnaryOperator, Update, UpdateTableFromKind, Value, ValueWithSpan,
+    Visit, Visitor,
 };
 use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
@@ -62,12 +63,15 @@ pub enum Driver {
 ///
 /// TenantTable::new("documents").column("team_id").key("uuid");
 /// ```
+///
+/// A [join table](Self::join) has no tenant column, and a tenant key in each of its keys.
 #[derive(Clone, Debug)]
 pub struct TenantTable {
     name: String,
     column: String,
     key: String,
     tenant_keys: bool,
+    join_keys: Vec<String>,
 }
 
 impl TenantTable {
@@ -79,7 +83,32 @@ impl TenantTable {
             column: "tenant_id".to_owned(),
             key: "id".to_owned(),
             tenant_keys: false,
+            join_keys: Vec::new(),
         }
+    }
+
+    /// The join table `name` of a `belongs_to_many` between two tenant models with
+    /// [tenant keys](Self::tenant_key). It has no tenant column, and a tenant key in each of the
+    /// columns `keys`, as `label_id` and `ticket_id`.
+    ///
+    /// In a tenant, a read, update, or delete passes by a key of the tenant in one of `keys`, as
+    /// `label_id = 'acme.01jf…'`. A key of another tenant in any of them is stopped, and so is a
+    /// bound key. An insert writes each of `keys` as a key of the tenant, as text. An update that
+    /// sets one of `keys` is stopped.
+    ///
+    /// ```
+    /// use laravel_tenantry_guard::TenantTable;
+    ///
+    /// TenantTable::join("label_ticket", ["label_id", "ticket_id"]);
+    /// ```
+    #[must_use]
+    pub fn join<K: Into<String>>(
+        name: impl Into<String>,
+        keys: impl IntoIterator<Item = K>,
+    ) -> Self {
+        let mut table = Self::new(name);
+        table.join_keys = keys.into_iter().map(Into::into).collect();
+        table
     }
 
     /// Gives the table tenant keys: each key starts with the ID of its tenant and a `.`, as
@@ -119,6 +148,26 @@ impl TenantTable {
     #[must_use]
     pub fn tenant_column(&self) -> &str {
         &self.column
+    }
+
+    /// The tenant keys of a [join table](Self::join). Another table has none.
+    #[must_use]
+    pub fn join_keys(&self) -> &[String] {
+        &self.join_keys
+    }
+
+    fn is_join(&self) -> bool {
+        !self.join_keys.is_empty()
+    }
+
+    fn has_tenant_keys(&self) -> bool {
+        self.tenant_keys || self.is_join()
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &str> {
+        let key = (!self.is_join()).then_some(self.key.as_str());
+        key.into_iter()
+            .chain(self.join_keys.iter().map(String::as_str))
     }
 }
 
@@ -184,6 +233,9 @@ pub enum Unscoped {
     /// A bound key of a table with [tenant keys](TenantTable::tenant_key), as `id = ?`, or a key
     /// of an insert that isn't text. The SQL doesn't hold its tenant.
     BoundKey,
+    /// No condition that compares a key of a [join table](TenantTable::join) with a key of the
+    /// tenant, as `label_id = 'acme.01jf…'`. [`Stopped::column`] is the join table's first key.
+    MissingKey,
 }
 
 /// A statement that the guard stopped: what it did wrong, and to which tenant table.
@@ -195,14 +247,19 @@ pub struct Stopped {
     pub table: String,
     /// The column that the statement compared or set: the tenant column of the table, or its key
     /// for [`Violation::MoveKey`], for [`Violation::OtherTenant`] by a key of another tenant, and
-    /// for [`Violation::Insert`] without the key.
+    /// for [`Violation::Insert`] without the key. A [join table](TenantTable::join) has no tenant
+    /// column, so there it is one of the keys.
     pub column: String,
 }
 
 type Stop<'a> = (Violation, &'a TenantTable, &'a str);
 
 fn stop(violation: Violation, table: &TenantTable) -> Stop<'_> {
-    (violation, table, &table.column)
+    let column = match table.join_keys.first() {
+        Some(key) => key,
+        None => &table.column,
+    };
+    (violation, table, column)
 }
 
 /// Checks each statement against the tenant tables.
@@ -401,9 +458,10 @@ impl<'a> Checker<'a, '_> {
             return ControlFlow::Continue(());
         };
         let columns = &insert.columns;
-        if !columns
-            .iter()
-            .any(|column| last(column).is_some_and(is(&table.column)))
+        if !table.is_join()
+            && !columns
+                .iter()
+                .any(|column| last(column).is_some_and(is(&table.column)))
         {
             return ControlFlow::Break(stop(Violation::Insert, table));
         }
@@ -419,9 +477,11 @@ impl<'a> Checker<'a, '_> {
         if let Some(moved) = moves(updates, table) {
             return ControlFlow::Break(moved);
         }
-        let by_key = table.tenant_keys && self.tenant.is_some();
+        let by_key = table.has_tenant_keys() && self.tenant.is_some();
         if by_key {
-            self.keys(insert, table)?;
+            for key in table.keys() {
+                self.keys(insert, table, key)?;
+            }
         }
         self.upsert(insert, name, table, by_key)?;
         self.inserted = self
@@ -432,10 +492,9 @@ impl<'a> Checker<'a, '_> {
         ControlFlow::Continue(())
     }
 
-    fn keys(&self, insert: &Insert, table: &'a TenantTable) -> ControlFlow<Stop<'a>> {
+    fn keys(&self, insert: &Insert, table: &'a TenantTable, key: &'a str) -> ControlFlow<Stop<'a>> {
         use sqlparser::ast::SetExpr;
 
-        let key = &table.key;
         let Some(at) = insert
             .columns
             .iter()
@@ -453,7 +512,7 @@ impl<'a> Checker<'a, '_> {
                     return ControlFlow::Break((Violation::OtherTenant, table, key));
                 }
                 Some(Compared::Id(_)) => {}
-                _ => return ControlFlow::Break(stop(Violation::Query(Unscoped::BoundKey), table)),
+                _ => return ControlFlow::Break((Violation::Query(Unscoped::BoundKey), table, key)),
             }
         }
 
@@ -500,7 +559,7 @@ impl<'a> Checker<'a, '_> {
                     if columns.iter().any(|target| is(column)(&target.value))
             )
         };
-        if tenants.is_empty() && !holds(&table.column) && !(by_key && holds(&table.key)) {
+        if tenants.is_empty() && !holds(&table.column) && !(by_key && table.keys().any(holds)) {
             return ControlFlow::Break(stop(Violation::Query(Unscoped::UniqueKey), table));
         }
 
@@ -569,6 +628,23 @@ impl<'a> Checker<'a, '_> {
                     .filter_map(|condition| compared(condition, column, source, sole))
                     .collect()
             };
+            if table.is_join() {
+                let listed = |column: &str| -> Vec<Compared<'_>> {
+                    conjuncts(selection)
+                        .chain(conjuncts(source.on))
+                        .flat_map(|condition| listed(condition, column, source, sole))
+                        .collect()
+                };
+                let joins_a_tenant_row = table.keys().any(|key| {
+                    conjuncts(selection)
+                        .chain(conjuncts(source.on))
+                        .any(|condition| self.joins(condition, key, source, sole, &sources))
+                });
+                if !joins_a_tenant_row {
+                    self.joined(table, listed)?;
+                }
+                continue;
+            }
             let tenants = values(&table.column);
             if tenants
                 .iter()
@@ -614,6 +690,62 @@ impl<'a> Checker<'a, '_> {
         }
 
         ControlFlow::Continue(())
+    }
+
+    fn joins(
+        &self,
+        condition: &Expr,
+        key: &str,
+        source: &Source<'_>,
+        sole: bool,
+        sources: &[Source<'_>],
+    ) -> bool {
+        let Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } = condition
+        else {
+            return false;
+        };
+        let rows_of_a_tenant = |side: &Expr| {
+            sources.iter().any(|other| {
+                !std::ptr::eq(other, source)
+                    && self.tenant_table(other.name).is_some_and(|table| {
+                        !table.is_join() && refers(side, &table.key, other, false)
+                    })
+            })
+        };
+        [(left, right), (right, left)]
+            .into_iter()
+            .any(|(side, other)| refers(side, key, source, sole) && rows_of_a_tenant(other))
+    }
+
+    fn joined<'e>(
+        &self,
+        table: &'a TenantTable,
+        values: impl Fn(&str) -> Vec<Compared<'e>>,
+    ) -> ControlFlow<Stop<'a>> {
+        let mut by_key = false;
+        let mut bound = None;
+        for key in table.keys() {
+            for value in values(key) {
+                if value.names_a_key_of_another_tenant(self.tenant) {
+                    return ControlFlow::Break((Violation::OtherTenant, table, key));
+                }
+                match value {
+                    Compared::Id(_) => by_key = true,
+                    _ => bound = bound.or(Some(key)),
+                }
+            }
+        }
+        if by_key {
+            return ControlFlow::Continue(());
+        }
+        ControlFlow::Break(match bound {
+            Some(key) => (Violation::Query(Unscoped::BoundKey), table, key),
+            None => stop(Violation::Query(Unscoped::MissingKey), table),
+        })
     }
 
     fn tenant_table(&self, name: &ObjectName) -> Option<&'a TenantTable> {
@@ -793,13 +925,16 @@ fn collect<'a>(table: &'a TableWithJoins, sources: &mut Vec<Source<'a>>, others:
 }
 
 fn moves<'a>(assignments: &[Assignment], table: &'a TenantTable) -> Option<Stop<'a>> {
-    if sets(assignments, &table.column) {
-        Some(stop(Violation::Move, table))
-    } else if table.tenant_keys && sets(assignments, &table.key) {
-        Some((Violation::MoveKey, table, &table.key))
-    } else {
-        None
+    if !table.is_join() && sets(assignments, &table.column) {
+        return Some(stop(Violation::Move, table));
     }
+    if !table.has_tenant_keys() {
+        return None;
+    }
+    table
+        .keys()
+        .find(|key| sets(assignments, key))
+        .map(|key| (Violation::MoveKey, table, key))
 }
 
 fn sets(assignments: &[Assignment], column: &str) -> bool {
@@ -822,6 +957,28 @@ fn conjuncts<'a>(expr: Option<&'a Expr>) -> Box<dyn Iterator<Item = &'a Expr> + 
             right,
         }) => Box::new(conjuncts(Some(left)).chain(conjuncts(Some(right)))),
         Some(expr) => Box::new(std::iter::once(expr)),
+    }
+}
+
+fn listed<'e>(
+    condition: &'e Expr,
+    column: &str,
+    source: &Source<'_>,
+    sole: bool,
+) -> Vec<Compared<'e>> {
+    match condition {
+        Expr::In {
+            expr,
+            target: InTarget::List(list),
+            negated: false,
+            ..
+        } if refers(expr, column, source, sole) => list
+            .iter()
+            .map(|value| Compared::with(value).unwrap_or(Compared::Other))
+            .collect(),
+        _ => compared(condition, column, source, sole)
+            .into_iter()
+            .collect(),
     }
 }
 
@@ -2802,5 +2959,175 @@ mod tests {
                 on_each_driver(&format!("{before}projects{after}"))?;
             }
         }
+    }
+
+    fn joined(driver: Driver, tenant: Option<&str>, sql: &str) -> Option<(Violation, String)> {
+        let guard = Guard::new(vec![
+            TenantTable::new("labels").tenant_key(),
+            TenantTable::new("tickets").tenant_key(),
+            TenantTable::join("label_ticket", ["label_id", "ticket_id"]),
+            TenantTable::new("documents").column("team_id").key("uuid"),
+        ]);
+        guard
+            .inspect(driver, sql, tenant, None)
+            .err()
+            .map(|(violation, _, column)| (violation, column.to_owned()))
+    }
+
+    const ACME: &str = "'acme.01jf3k5f0v8xg1m7c9q2r4t6yw'";
+    const OTHER_ACME: &str = "'acme.01jf3k5f0v8xg1m7c9q2r4t6yx'";
+    const GLOBEX: &str = "'globex.01jf3k5f0v8xg1m7c9q2r4t6yw'";
+
+    #[test]
+    fn a_statement_on_a_join_table_by_a_key_of_the_tenant_passes() {
+        for (driver, sql) in [
+            (
+                Driver::Sqlite,
+                format!("select * from label_ticket where label_id = {ACME}"),
+            ),
+            (
+                Driver::Postgres,
+                format!(r#"delete from "label_ticket" where "label_ticket"."label_id" = {ACME} and "label_ticket"."ticket_id" in ({ACME}, {OTHER_ACME})"#),
+            ),
+            (
+                Driver::MySql,
+                format!("update `label_ticket` set `note` = ? where `ticket_id` = {ACME}"),
+            ),
+            (
+                Driver::MariaDb,
+                format!("select `tickets`.*, `label_ticket`.`label_id` as `laravel_through_key` from `tickets` inner join `label_ticket` on `label_ticket`.`ticket_id` = `tickets`.`id` where `tickets`.`tenant_id` = 'acme' and `label_ticket`.`label_id` in ({ACME}, {OTHER_ACME})"),
+            ),
+            (
+                Driver::Sqlite,
+                "select count(*) as `aggregate` from `labels` where `labels`.`tenant_id` = 'acme' and exists (select * from `tickets` inner join `label_ticket` on `label_ticket`.`ticket_id` = `tickets`.`id` where `tickets`.`tenant_id` = 'acme' and `label_ticket`.`label_id` = `labels`.`id`)".to_owned(),
+            ),
+            (
+                Driver::Postgres,
+                r#"delete from "label_ticket" using "tickets" where "label_ticket"."ticket_id" = "tickets"."id" and "tickets"."tenant_id" = 'acme'"#.to_owned(),
+            ),
+        ] {
+            assert_eq!(joined(driver, Some("acme"), &sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_statement_on_a_join_table_without_a_key_of_the_tenant_is_stopped() {
+        let missing =
+            |column: &str| Some((Violation::Query(Unscoped::MissingKey), column.to_owned()));
+        let other = |column: &str| Some((Violation::OtherTenant, column.to_owned()));
+        let bound = |column: &str| Some((Violation::Query(Unscoped::BoundKey), column.to_owned()));
+        for (driver, sql, stopped) in [
+            (Driver::Sqlite, "select label_id, ticket_id from label_ticket".to_owned(), missing("label_id")),
+            (Driver::MySql, "delete from label_ticket where ticket_id not like 'acme.%'".to_owned(), missing("label_id")),
+            (Driver::Postgres, format!("select * from label_ticket where label_id = {ACME} or ticket_id = {GLOBEX}"), missing("label_id")),
+            (Driver::Postgres, format!("select * from label_ticket where label_id not in ({ACME})"), missing("label_id")),
+            (Driver::Sqlite, format!("select * from label_ticket where ticket_id = {GLOBEX}"), other("ticket_id")),
+            (Driver::MariaDb, format!("delete from label_ticket where label_id = {ACME} and ticket_id = {GLOBEX}"), other("ticket_id")),
+            (Driver::MySql, format!("select * from label_ticket where label_id in ({ACME}, {GLOBEX})"), other("label_id")),
+            (Driver::Sqlite, format!("select * from label_ticket where label_id in ({ACME}, 7)"), other("label_id")),
+            (Driver::Sqlite, "select * from label_ticket where label_id = ?".to_owned(), bound("label_id")),
+            (Driver::Postgres, "select * from label_ticket where ticket_id in ($1)".to_owned(), bound("ticket_id")),
+            (
+                Driver::Sqlite,
+                "select * from tickets inner join label_ticket on label_ticket.ticket_id = tickets.name where tickets.tenant_id = 'acme'".to_owned(),
+                missing("label_id"),
+            ),
+            (
+                Driver::Sqlite,
+                "select * from documents inner join label_ticket on label_ticket.ticket_id = documents.uuid where documents.team_id = 'acme'".to_owned(),
+                None,
+            ),
+            (
+                Driver::Sqlite,
+                "select * from label_ticket a inner join label_ticket b on a.ticket_id = b.label_id where b.label_id = 'acme.01jf3k5f0v8xg1m7c9q2r4t6yw'".to_owned(),
+                missing("label_id"),
+            ),
+            (
+                Driver::Sqlite,
+                "select * from tickets inner join label_ticket on ticket_id = id where tickets.tenant_id = 'acme'".to_owned(),
+                missing("label_id"),
+            ),
+        ] {
+            assert_eq!(joined(driver, Some("acme"), &sql), stopped, "{sql}");
+        }
+        let sql = format!("select * from label_ticket where label_id = {ACME}");
+        assert_eq!(joined(Driver::Sqlite, None, &sql), other("label_id"));
+    }
+
+    #[test]
+    fn an_insert_into_a_join_table_writes_keys_of_the_tenant() {
+        let insert = |label: &str, ticket: &str| {
+            format!(
+                "insert into `label_ticket` (`label_id`, `ticket_id`) values ({label}, {ticket})"
+            )
+        };
+        assert_eq!(
+            joined(Driver::Sqlite, Some("acme"), &insert(ACME, OTHER_ACME)),
+            None
+        );
+        assert_eq!(joined(Driver::Sqlite, None, &insert(ACME, GLOBEX)), None);
+        for (sql, stopped) in [
+            (insert(ACME, GLOBEX), (Violation::OtherTenant, "ticket_id")),
+            (insert(GLOBEX, ACME), (Violation::OtherTenant, "label_id")),
+            (
+                insert("?", ACME),
+                (Violation::Query(Unscoped::BoundKey), "label_id"),
+            ),
+            (
+                format!("insert into `label_ticket` (`label_id`) values ({ACME})"),
+                (Violation::Insert, "ticket_id"),
+            ),
+            (
+                format!(
+                    "insert into `label_ticket` (`label_id`, `ticket_id`) select {ACME}, `id` from `tickets`"
+                ),
+                (Violation::Unchecked, "label_id"),
+            ),
+            (
+                format!(
+                    "update `label_ticket` set `ticket_id` = {OTHER_ACME} where `label_id` = {ACME}"
+                ),
+                (Violation::MoveKey, "ticket_id"),
+            ),
+            (
+                format!(
+                    "replace into `label_ticket` (`label_id`, `ticket_id`) values ({ACME}, {OTHER_ACME})"
+                ),
+                (Violation::Query(Unscoped::AnyUniqueKey), "label_id"),
+            ),
+        ] {
+            let stopped = Some((stopped.0, stopped.1.to_owned()));
+            assert_eq!(joined(Driver::MySql, Some("acme"), &sql), stopped, "{sql}");
+        }
+        let upsert = |target: &str| {
+            format!(
+                r#"insert into "label_ticket" ("label_id", "ticket_id", "note") values ({ACME}, {OTHER_ACME}, $1) on conflict ({target}) do update set "note" = excluded."note""#
+            )
+        };
+        assert_eq!(
+            joined(
+                Driver::Postgres,
+                Some("acme"),
+                &upsert(r#""label_id", "ticket_id""#)
+            ),
+            None
+        );
+        assert_eq!(
+            joined(Driver::Postgres, Some("acme"), &upsert(r#""note""#)),
+            Some((Violation::Query(Unscoped::UniqueKey), "label_id".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_join_table_has_its_keys_and_no_tenant_column() {
+        let join = TenantTable::join("label_ticket", ["label_id", "ticket_id"]);
+        assert_eq!(join.join_keys(), ["label_id", "ticket_id"]);
+        assert_eq!(TenantTable::new("tickets").join_keys(), [""; 0]);
+        let sql =
+            format!("select * from label_ticket where tenant_id = 'acme' and label_id = {GLOBEX}");
+        assert_eq!(
+            joined(Driver::Sqlite, Some("acme"), &sql),
+            Some((Violation::OtherTenant, "label_id".to_owned()))
+        );
     }
 }

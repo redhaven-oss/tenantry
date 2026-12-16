@@ -70,8 +70,15 @@ if [ -n "$shard" ]; then
   fi
   only=(--re "^($(printf '%s\n' "$names" | sed -E 's/[][\.*+?(){}^$|]/\\&/g' | paste -sd '|'))\$")
   # A name that the pattern doesn't match would drop its mutant without a word.
-  if [ "$("${list[@]}" "${only[@]}" | sort)" != "$names" ]; then
+  picked=$("${list[@]}" "${only[@]}" | sort)
+  if [ "$picked" != "$names" ]; then
     echo "The pattern of shard $shard doesn't pick the shard's mutants. Fix it in $0." >&2
+    echo "It picks these mutants outside the shard:" >&2
+    comm -13 <(printf '%s\n' "$names") <(printf '%s\n' "$picked") >&2
+    echo "It misses these mutants of the shard:" >&2
+    comm -23 <(printf '%s\n' "$names") <(printf '%s\n' "$picked") >&2
+    echo "cargo-mutants 27 picks a \`delete field\` mutant of a struct with \`..\` whatever \`--re\` says." >&2
+    echo "Then write the struct without \`..\`." >&2
     exit 1
   fi
 fi

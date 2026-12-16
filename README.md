@@ -18,7 +18,7 @@ It needs `laravel-rust` 0.3. Its tests run on PostgreSQL, MySQL, MariaDB, and SQ
 ```toml
 [dependencies]
 laravel-rust = { version = "0.3", features = ["database-postgres"] }
-laravel-tenantry = "0.8"
+laravel-tenantry = "0.9"
 ```
 
 Your application's `laravel-rust` selects the database driver: `database-postgres`, `database-mysql`, or `database-sqlite`. Tenantry uses that driver. Without one, the framework's database crate doesn't compile, and its errors don't name the cause.
@@ -371,6 +371,8 @@ On a tenant model, `#[laravel_tenantry::tenant_model]` checks each relationship 
 
 The check doesn't write the filter, and it runs nothing. The filter stays in the attribute, where the query is built.
 
+The filter of a `belongs_to_many` keeps the other tenant's models out of a read. Its join table holds the links, and the guard checks it only when the provider names it, as "Tenant keys" says.
+
 It checks `has_one`, `has_many`, `belongs_to`, `belongs_to_many`, `morph_one`, `morph_many`, `morph_to_many`, and `morphed_by_many`. A through relationship reads the tenant model's rows through the intermediate model's relationship. That relationship takes the filter, and the intermediate model's attribute checks it. The guard checks the rest when they run: a `morph_to`, and each relationship of a model that isn't a tenant model.
 
 ### New models
@@ -519,6 +521,36 @@ A foreign key that holds a tenant key needs a check of its own. An insert or an 
 ```rust
 table.check("cards_board_tenant_key", TenantKey::check("board_id", "tenant_id"));
 ```
+
+A `belongs_to_many` between two models with tenant keys keeps its links in a join table. The join table has a tenant key of each model, and no tenant column. Name it with `TenantTable::join`, after its models:
+
+```rust
+use laravel_tenantry::{TenantTable, TenantryServiceProvider};
+
+TenantryServiceProvider::new()
+    .tenant_model::<Label>()
+    .tenant_model::<Ticket>()
+    .tenant_table(TenantTable::join("label_ticket", ["label_id", "ticket_id"]));
+```
+
+Then, in `run`:
+
+- The relationship's work passes: its query, `attach`, `sync`, `toggle`, and `detach` of the tenant's models, and its eager load, `with_count`, and `has`. Each compares a key of the join table with a key of the tenant, or joins the join table to the key of a tenant table.
+- An `attach`, `sync`, or `toggle` of a model of another tenant fails with `Error::OtherTenant`, before any link is written. So does a statement that compares a key with a key of another tenant. Its `column` is the key.
+- A statement without such a key fails with `Error::Unscoped`, whose `condition` is `TenantCondition::MissingKey`, such as raw SQL that reads each link. A bound key fails with `TenantCondition::BoundKey`.
+- An insert writes each key as a key of the tenant, as `attach` does. An insert without one of the keys fails with `Error::UnscopedInsert`. An update that sets a key fails with `Error::MovesRows`.
+
+Give the join table a check that its keys name the same tenant, so the database refuses a link of two tenants, in `central` and in SQL of your own too:
+
+```rust
+table.check("label_ticket_tenant_key", TenantKey::same_tenant("label_id", "ticket_id"));
+```
+
+The check is the same SQL on each database, `substr(label_id, 1, length(label_id) - 26) = substr(ticket_id, 1, length(ticket_id) - 26)`. A key ends with 26 characters, so the rest of it is its tenant and the `.`.
+
+`tenants::delete` deletes each link with a key of the tenant. It deletes the links before the rows of the models, when the provider names the join table after them, so the join table's foreign keys need no cascade.
+
+The provider doesn't find a join table by itself. Without `TenantTable::join`, the guard doesn't check the join table, and each tenant reads and writes each link, as `label.tickets().attach(globex_ticket.id)` in `acme`.
 
 To move a table that has rows to tenant keys, make a migration in `central` that does these steps:
 

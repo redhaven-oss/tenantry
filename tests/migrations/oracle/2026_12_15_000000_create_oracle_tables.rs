@@ -55,6 +55,10 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
                 .references("oracle_tickets", ["id"])
                 .cascade_on_delete();
             table.unique(["label_id", "ticket_id"]);
+            table.check(
+                "oracle_label_ticket_tenant_key",
+                TenantKey::same_tenant("label_id", "ticket_id"),
+            );
         })
         .await?;
 

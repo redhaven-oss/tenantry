@@ -140,6 +140,51 @@ impl TenantKey {
         Self::prefix_check(key, column).into()
     }
 
+    /// Returns the condition that the tenant keys `key` and `other` start with the same tenant,
+    /// for the check of a [join table](crate::TenantTable::join) in a migration:
+    ///
+    /// ```no_run
+    /// # async fn example(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
+    /// use laravel_tenantry::TenantKey;
+    ///
+    /// tx.schema()
+    ///     .create("label_ticket", |table| {
+    ///         table.string("label_id").length(TenantKey::MAX_LENGTH);
+    ///         table.string("ticket_id").length(TenantKey::MAX_LENGTH);
+    ///         table.check(
+    ///             "label_ticket_tenant_key",
+    ///             TenantKey::same_tenant("label_id", "ticket_id"),
+    ///         );
+    ///     })
+    ///     .await
+    /// # }
+    /// ```
+    ///
+    /// The database refuses a row that links the rows of two tenants, in
+    /// [`central`](crate::central) and in SQL of your own too. The check is the same SQL on each
+    /// database. A key ends with 26 characters, so the rest of it is its tenant and the `.`:
+    ///
+    /// ```sql
+    /// substr(label_id, 1, length(label_id) - 26) = substr(ticket_id, 1, length(ticket_id) - 26)
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics when `key` or `other` isn't a name that SQL holds without quotes, as
+    /// [`check`](Self::check) does.
+    #[must_use]
+    pub fn same_tenant(key: &str, other: &str) -> Condition {
+        let names = [key, other];
+        assert!(
+            names.iter().all(|name| Self::needs_no_quotes(name)),
+            "`TenantKey::same_tenant` takes the names of two key columns, as \
+             `TenantKey::same_tenant(\"label_id\", \"ticket_id\")`: lower case letters, digits, \
+             and `_`, so that the check holds them without quotes on each database; it got \
+             {names:?}"
+        );
+        Self::tenant_check(key, other).into()
+    }
+
     fn needs_no_quotes(name: &str) -> bool {
         let mut bytes = name.bytes();
         bytes
@@ -161,6 +206,23 @@ impl TenantKey {
         db::raw!(AssertSqlSafe(format!(
             "substr({key}, 1, length({tenant})) = {tenant} and \
              substr({key}, length({tenant}) + 1, 1) = '{separator}'"
+        )))
+    }
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the check holds the names of two columns, which `same_tenant` allows only \
+                  without quotes, and no value"
+    )]
+    fn tenant_check(key: &str, other: &str) -> db::Raw {
+        use laravel::db::AssertSqlSafe;
+
+        let random = Self::RANDOM_LENGTH;
+        let tenant = |key: &str| format!("substr({key}, 1, length({key}) - {random})");
+        db::raw!(AssertSqlSafe(format!(
+            "{} = {}",
+            tenant(key),
+            tenant(other)
         )))
     }
 
