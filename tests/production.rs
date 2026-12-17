@@ -682,6 +682,63 @@ async fn an_unused_connection_to_a_tenants_database_closes() -> laravel::Result<
     deployment.run(deployment.with_databases(), test).await
 }
 
+/// The tenants' databases share the application's account, which opens each of them. A statement
+/// that moves acme's connection to globex's database fails, so acme's next queries read acme's
+/// rows. The rows commit, so another connection would see them.
+#[laravel::test]
+async fn a_statement_that_moves_a_tenants_connection_to_another_database_fails()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("moved");
+    let test = async |_| {
+        for id in ["acme", "globex"] {
+            tenants::create().id(tenant_id(id)).await?;
+            run(tenant_id(id), || create!(Note { body: id })).await?;
+        }
+        let globex = format!("{}globex", deployment.prefix());
+        let (moves, reads_globex) = match db::connection("app")?.driver() {
+            Driver::MySql | Driver::MariaDb => (
+                format!("USE `{globex}`"),
+                format!("SELECT body FROM `{globex}`.notes"),
+            ),
+            Driver::Sqlite => (
+                format!(
+                    "ATTACH DATABASE '{}/{globex}.sqlite' AS globex",
+                    deployment.directory()
+                ),
+                "SELECT body FROM globex.notes".to_owned(),
+            ),
+            Driver::Postgres => return Ok(()),
+        };
+        let sent = |sql: &String| {
+            let sql = AssertSqlSafe(sql.clone());
+            async move { db::default_connection()?.query(sql).unprepared().await }
+        };
+        let bodies = || Note::query().pluck(Note::body);
+
+        assert_stopped!(
+            Error::MovesConnection { .. },
+            [run(tenant_id("acme"), || sent(&moves))]
+        );
+        assert_eq!(run(tenant_id("acme"), bodies).await?, ["acme"]);
+        // On MySQL and MariaDB, the name of globex's database still reaches it, as the README
+        // says. On SQLite, acme's connection has no database of globex.
+        let read = run(tenant_id("acme"), async || {
+            db::default_connection()?
+                .query(AssertSqlSafe(reads_globex.clone()))
+                .select_as::<String>()
+                .await
+        });
+        match db::connection("app")?.driver() {
+            Driver::Sqlite => assert!(read.await.is_err()),
+            _ => assert_eq!(read.await?, ["globex"]),
+        }
+        assert_eq!(run(tenant_id("globex"), bodies).await?, ["globex"]);
+        Ok(())
+    };
+
+    deployment.run(deployment.with_databases(), test).await
+}
+
 /// Stops statements of the application before they reach the database, as a database that is
 /// away does. It doesn't stop a commit, or a statement that the framework sends through `SQLx`.
 #[derive(Default)]

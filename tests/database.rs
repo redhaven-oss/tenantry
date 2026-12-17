@@ -6,6 +6,11 @@ use std::future::IntoFuture;
 
 use common::{Note, Ticket, assert_stopped, statements, with_databases as create};
 use laravel::config::database::ConnectionConfig;
+#[expect(
+    clippy::disallowed_types,
+    reason = "a test names the application's database by hand"
+)]
+use laravel::db::AssertSqlSafe;
 use laravel::db::{self, Driver, col, values};
 use laravel::model::{create, model};
 use laravel::storage;
@@ -337,6 +342,56 @@ async fn a_tenants_connection_to_the_applications_database_is_checked(
         Error::Unscoped { .. },
         [run(&id, || db::table("replies").count())]
     );
+    Ok(())
+}
+
+/// The pool keeps a tenant's connection for the tenant's later work. So a statement that moves it
+/// to another database fails wherever it runs: `use` on MySQL and MariaDB, and `attach` on SQLite.
+/// The application's connection is the application's own, so the statement passes there, in a
+/// tenant's work too.
+#[laravel::test(app = create)]
+async fn a_statement_that_moves_a_connection_fails_only_on_a_tenants_connection(
+    _app: Application,
+) -> laravel::Result<()> {
+    tenants::create().id(tenant_id("acme")).await?;
+    let (moves, back) = match db::default_connection()?.driver() {
+        Driver::MySql | Driver::MariaDb => {
+            let database = database_name()
+                .await?
+                .expect("the application has a database");
+            (format!("/* its own */ USE `{database}`"), None)
+        }
+        Driver::Sqlite => (
+            "ATTACH DATABASE ':memory:' AS scratch".to_owned(),
+            Some("DETACH DATABASE scratch"),
+        ),
+        Driver::Postgres => return Ok(()),
+    };
+    let on = |connection: &'static str| {
+        let sql = AssertSqlSafe(moves.clone());
+        async move { db::connection(connection)?.query(sql).unprepared().await }
+    };
+
+    assert_stopped!(
+        Error::MovesConnection { .. },
+        [
+            run(tenant_id("acme"), || on("tenant_acme")),
+            central(|| on("tenant_acme")),
+        ]
+    );
+    let outside = on("tenant_acme").await.unwrap_err();
+    assert!(
+        matches!(
+            outside.downcast_ref(),
+            Some(Error::MovesConnection { connection, .. }) if connection == "tenant_acme"
+        ),
+        "{outside}"
+    );
+    run(tenant_id("acme"), || on("app")).await?;
+    if let Some(back) = back {
+        db::connection("app")?.query(back).unprepared().await?;
+    }
+    assert_eq!(run(tenant_id("acme"), bodies).await?, [""; 0]);
     Ok(())
 }
 

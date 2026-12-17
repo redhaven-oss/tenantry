@@ -18,7 +18,7 @@ It needs `laravel-rust` 0.3. Its tests run on PostgreSQL, MySQL, MariaDB, and SQ
 ```toml
 [dependencies]
 laravel-rust = { version = "0.3", features = ["database-postgres"] }
-laravel-tenantry = "0.9"
+laravel-tenantry = "0.10"
 ```
 
 Your application's `laravel-rust` selects the database driver: `database-postgres`, `database-mysql`, or `database-sqlite`. Tenantry uses that driver. Without one, the framework's database crate doesn't compile, and its errors don't name the cause.
@@ -624,6 +624,8 @@ Things to know:
 - Only a tenant in the `tenants` table gets a connection. `run` with any other ID opens no connection, and each query of its work on the default connection fails. `laravel_tenantry::migrate` is the exception: it builds the database of the ID that you give it.
 - One process opens as many connections to a tenant's database as to the application's own. `TENANT_DATABASE_MAX_CONNECTIONS` gives another number, 1 or more. It doesn't change a connection from `tenant_connection`. An unused connection closes after 60 seconds.
 - A process keeps a tenant's connection until it ends. After you change what `tenant_connection` reads, restart each server. When one process deletes a tenant, the other processes keep the connection, and its queries fail.
+- The tenants' databases share the application's account, and the account opens each of them. So on MySQL and MariaDB, raw SQL on a tenant's connection reaches the other tenants' databases by their names, as in `select body from tenant_globex.notes`. A `tenant_connection` with an account for each tenant, with rights on its own database alone, closes that. On SQLite, a connection reaches another file only through `attach`, which fails, as the next point says. On PostgreSQL, a query can't name another database.
+- A statement that moves a tenant's connection to another database fails with `Error::MovesConnection`: `use` on MySQL and MariaDB, and `attach` on SQLite. The pool keeps the connection, so the tenant's later queries on it would reach the other database. Such a statement fails in `central` too. A `use` or an `attach` on the application's connection passes, and so does a `detach`. Open a connection of its own to another database, with `db::manager().connect`. On MariaDB, a `use` that `prepare` or `execute immediate` builds from text still runs: an account for each tenant closes that too.
 
 ## Tenant tables beside tenant databases
 
@@ -900,6 +902,7 @@ One test waits up to 130 seconds for an unused connection to close. It runs only
 - On MySQL and MariaDB, the guard stops each upsert on a tenant table, even when each unique key of the table holds `tenant_id`. The guard reads the SQL, not the table's keys.
 - On MySQL, the guard knows the read of a new model only by its place in your code: the line and column of the insert.
 - The guard doesn't see queries that you send through a database driver directly, such as `tokio-postgres`.
+- On MySQL and MariaDB, the guard doesn't read the database part of a name. So raw SQL on a tenant's connection reaches another tenant's database by its name, as in `tenant_globex.notes`. A `tenant_connection` with an account for each tenant closes that, as "A database for each tenant" says.
 - An application without `TenantryServiceProvider` has no guard. There, a query of a tenant model without `ours` reads each tenant's rows.
 - One-database mode still needs a filter and a `central` wrapper by hand. The framework has no model-wide scopes, so each query names its condition. [`ROADMAP.md`](ROADMAP.md) says which parts Tenantry writes, and which parts stay yours.
 - A deleted tenant's values in a shared cache store or in Redis stay until they expire, or until the store is flushed. A new tenant with the same ID reads none of them. See the framework limits.

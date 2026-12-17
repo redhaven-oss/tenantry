@@ -338,6 +338,10 @@ pub(crate) fn connection(id: &TenantId) -> Option<String> {
     central_connection().map(|_| format!("tenant_{id}"))
 }
 
+pub(crate) fn is_a_tenants_connection(name: &str) -> bool {
+    name.strip_prefix("tenant_").is_some_and(TenantId::can_be)
+}
+
 pub(crate) fn central_connection() -> Option<String> {
     let config = laravel::config();
     config.get::<Tenancy>()?.database.as_ref()?;
