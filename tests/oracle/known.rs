@@ -22,17 +22,11 @@ pub enum Finding {
 }
 
 /// The open findings, each with its cause.
-const OPEN: &[(Finding, &str)] = &[
-    (
-        Finding::HiddenTable,
-        "the guard checks a statement only when its text names a tenant table",
-    ),
-    (
-        Finding::ModelOfAnotherTenant,
-        "a model of a tenant's database keeps the connection that read it, so another tenant's \
+const OPEN: &[(Finding, &str)] = &[(
+    Finding::ModelOfAnotherTenant,
+    "a model of a tenant's database keeps the connection that read it, so another tenant's \
          `run` writes in the first tenant's database",
-    ),
-];
+)];
 
 impl Finding {
     /// Whether the finding is open, so that the oracle leaves its forms out.
