@@ -178,12 +178,7 @@ impl By {
             Source::Subdomain => of_host(&request.host(), true, false),
             Source::DomainOrSubdomain => of_host(&request.host(), true, true),
             Source::Origin => match request.header("origin").and_then(host::host_of) {
-                Some(host) => match (of_host(host, true, true)?, of_host(host, false, true)?) {
-                    (Some(Named::Domain(label)), Some(Named::Domain(host))) if label != host => {
-                        Ok(Some(Named::LabelOrDomain(label, host)))
-                    }
-                    (named, _) => Ok(named),
-                },
+                Some(host) => Ok(of_origin(host)),
                 None => Ok(None),
             },
             Source::Route(name) => id(request.route(name).map(str::to_owned)),
@@ -214,6 +209,20 @@ impl Resolver for By {
 
         tenant.map(Some).ok_or_else(|| Error::Unidentified.into())
     }
+}
+
+fn of_origin(host: &str) -> Option<Named> {
+    let host = Host::of_request(host);
+    let central = host::central_domains();
+    if central.contains(&host) {
+        return None;
+    }
+
+    let label = central.iter().find_map(|central| host.label_below(central));
+    Some(match label {
+        Some(label) => Named::LabelOrDomain(label, host),
+        None => Named::Domain(host),
+    })
 }
 
 fn of_host(host: &str, subdomains: bool, domains: bool) -> Result<Option<Named>, Error> {
