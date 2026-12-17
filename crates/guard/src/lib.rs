@@ -4,7 +4,7 @@
 //! The SQL check of `laravel-tenantry`. It stops a statement on a tenant table unless the
 //! statement filters on the tenant, a statement that names another tenant, and an update that sets
 //! the tenant column. In a tenant, it stops a statement that can run SQL from a text too, whatever
-//! its text names.
+//! its text names. It also finds a statement that moves its connection to another database.
 //!
 //! The crate knows SQL, the tenant tables, and the ID of the current tenant, and nothing else of
 //! tenants or of the framework. So the compiler keeps the rest of `laravel-tenantry` out of it.
@@ -823,6 +823,39 @@ fn dialect(driver: Driver) -> Box<dyn Dialect> {
         Driver::MySql | Driver::MariaDb => Box::new(MySqlDialect {}),
         Driver::Sqlite => Box::new(SQLiteDialect {}),
     }
+}
+
+/// Whether a statement of `sql` moves its connection to another database: `use` on MySQL and
+/// MariaDB, and `attach` on SQLite. The connection keeps that database for its later statements.
+/// PostgreSQL has no such statement.
+///
+/// It reads the first word of each statement, after the comments. On MySQL and MariaDB, it reads
+/// the SQL of a `/*! */` comment too, and on MariaDB of a `/*M! */` comment. A word in a string or
+/// a name, such as `'use'` or `user_id`, starts no statement. A text that the guard can't read
+/// moves the connection when it holds the word.
+#[must_use]
+pub fn moves_the_connection(driver: Driver, sql: &str) -> bool {
+    let (verb, text) = match driver {
+        Driver::MySql | Driver::MariaDb => (Keyword::USE, "use"),
+        Driver::Sqlite => (Keyword::ATTACH, "attach"),
+        Driver::Postgres => return false,
+    };
+    if !sql.to_ascii_lowercase().contains(text) {
+        return false;
+    }
+    let Some(tokens) = tokens(driver, sql) else {
+        return true;
+    };
+    let mut starts_a_statement = true;
+    for token in tokens {
+        match token {
+            Token::Whitespace(_) => {}
+            Token::SemiColon => starts_a_statement = true,
+            Token::Word(word) if starts_a_statement && word.keyword == verb => return true,
+            _ => starts_a_statement = false,
+        }
+    }
+    false
 }
 
 fn tokens(driver: Driver, sql: &str) -> Option<Vec<Token>> {
@@ -3608,5 +3641,60 @@ mod tests {
             stopped(Driver::MySql, prepared),
             unchecked("projects", "tenant_id")
         );
+    }
+
+    #[test]
+    fn a_statement_that_starts_with_use_or_attach_moves_the_connection() {
+        for (driver, sql) in [
+            (Driver::MySql, "use tenant_globex"),
+            (Driver::MariaDb, "USE `tenant_globex`"),
+            (Driver::MySql, " \n\tUse tenant_globex"),
+            (Driver::MySql, "/* globex */ use tenant_globex"),
+            (Driver::MySql, "-- globex\nuse tenant_globex"),
+            (Driver::MariaDb, "# globex\nuse tenant_globex"),
+            (Driver::MySql, "select 1; use tenant_globex; select 2"),
+            (Driver::MariaDb, "select ';';use tenant_globex"),
+            (Driver::MySql, "/*! use tenant_globex */"),
+            (Driver::MariaDb, "/*!80000 use tenant_globex */"),
+            (Driver::MariaDb, "/*M! use tenant_globex */"),
+            (Driver::MariaDb, "select 1; /*M!100100 use tenant_globex */"),
+            (Driver::MySql, "select 'unterminated; use tenant_globex"),
+            (
+                Driver::Sqlite,
+                "attach database 'tenant_globex.sqlite' as globex",
+            ),
+            (Driver::Sqlite, "ATTACH 'tenant_globex.sqlite' AS globex"),
+            (
+                Driver::Sqlite,
+                "/* globex */ select 1;\n  attach 'tenant_globex.sqlite' as globex",
+            ),
+            (Driver::Sqlite, "select 'unterminated; attach"),
+        ] {
+            assert!(moves_the_connection(driver, sql), "{driver:?} {sql}");
+        }
+    }
+
+    #[test]
+    fn a_use_or_an_attach_that_starts_no_statement_moves_no_connection() {
+        for (driver, sql) in [
+            (Driver::MySql, "select user_id from projects"),
+            (Driver::MariaDb, "select 'use tenant_globex'"),
+            (Driver::MySql, "select `use` from projects"),
+            (Driver::MySql, "select 1 /* use tenant_globex */"),
+            (Driver::MySql, "-- use tenant_globex\nselect 1"),
+            (Driver::MySql, "select 1; select ';use tenant_globex'"),
+            (Driver::MySql, "/*M! use tenant_globex */"),
+            (Driver::MySql, "select 'unterminated"),
+            (
+                Driver::MySql,
+                "attach database 'tenant_globex.sqlite' as globex",
+            ),
+            (Driver::Sqlite, "use tenant_globex"),
+            (Driver::Sqlite, "select attached from projects"),
+            (Driver::Sqlite, "select 'attach'; detach database globex"),
+            (Driver::Postgres, "use tenant_globex"),
+        ] {
+            assert!(!moves_the_connection(driver, sql), "{driver:?} {sql}");
+        }
     }
 }

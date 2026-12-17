@@ -354,6 +354,11 @@ pub(crate) fn in_another_tenant(connection: &str) -> Option<(TenantId, TenantId)
     Some((current.ok().flatten()?, TenantId::new(of).ok()?))
 }
 
+pub(crate) fn is_a_tenants_connection(name: &str) -> bool {
+    name.strip_prefix(A_TENANTS_CONNECTION_STARTS_WITH)
+        .is_some_and(TenantId::can_be)
+}
+
 pub(crate) fn central_connection() -> Option<String> {
     let config = laravel::config();
     config.get::<Tenancy>()?.database.as_ref()?;

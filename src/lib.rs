@@ -274,6 +274,12 @@ impl TenantryServiceProvider {
     /// be a URL, as `DATABASE_URL` is. For another connection, call
     /// [`tenant_connection`](Self::tenant_connection).
     ///
+    /// The tenant's connection has the application's account, which opens the database of each
+    /// tenant. So on MySQL and MariaDB, raw SQL on it reaches another tenant's database by its
+    /// name, as in `tenant_globex.notes`. A `tenant_connection` with an account for each tenant
+    /// closes that. A statement that moves a tenant's connection to another database fails with
+    /// [`Error::MovesConnection`]: `use` on MySQL and MariaDB, and `attach` on SQLite.
+    ///
     /// [`tenants::create`] creates and migrates the database of a new tenant.
     ///
     /// In [`run`], the tenant's database is the default connection. So a [tenant model](TenantModel)
@@ -308,6 +314,9 @@ impl TenantryServiceProvider {
     ///
     /// `connection` runs once for each tenant, when the tenant's database is first used. The
     /// tenant must be in the `tenants` table.
+    ///
+    /// An account for each tenant, with rights on the tenant's database alone, keeps raw SQL on
+    /// the tenant's connection out of the other tenants' databases.
     #[must_use]
     pub fn tenant_connection(
         mut self,
@@ -414,7 +423,10 @@ impl ServiceProvider for TenantryServiceProvider {
         if self.tenancy.database.is_some() {
             app.resolve::<DatabaseManager>()
                 .await?
-                .before_executing(guard::check_connection);
+                .before_executing(|query| {
+                    guard::check_connection(query)?;
+                    guard::keep_the_database(query)
+                });
         }
         if let Some(guard) = guard::of(self.tenancy.tables.clone()) {
             app.resolve::<DatabaseManager>()
@@ -764,6 +776,23 @@ pub enum Error {
         model: &'static str,
         /// The model's table.
         table: String,
+        /// Where the statement was built: a line of the application's code, or of the framework for
+        /// a function that doesn't pass on its caller, such as a model's `find`.
+        location: &'static Location<'static>,
+    },
+    /// A statement on a tenant's connection moves it to another database: `use` on MySQL and
+    /// MariaDB, or `attach` on SQLite. The pool keeps the connection, so the tenant's later work
+    /// on it would reach that database. The statement fails in [`run`], in [`central`], and
+    /// outside both.
+    #[error(
+        "the statement {} moves `{connection}`, the connection of a tenant's database, to another database, and \
+         the tenant's later work on the connection would reach that database; open a connection of its own to the \
+         other database, with `laravel::db::manager().connect`",
+        guard::At(.location)
+    )]
+    MovesConnection {
+        /// The tenant's connection, such as `tenant_acme`.
+        connection: String,
         /// Where the statement was built: a line of the application's code, or of the framework for
         /// a function that doesn't pass on its caller, such as a model's `find`.
         location: &'static Location<'static>,
