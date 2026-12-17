@@ -382,10 +382,11 @@ fn by_origin() -> Application {
     app(TenantryServiceProvider::new().identify(by::origin()))
 }
 
-/// An `Origin` one level below a central domain names the tenant of its label, as a request's
-/// host does for `by::domain_or_subdomain`. A host further below is a domain.
+/// An `Origin` one level below a central domain names the tenant of its label, then the tenant
+/// of its whole host. A host further below is a domain.
 #[laravel::test(app = by_origin)]
 async fn an_origin_below_a_central_domain_names_its_subdomain(app: Application) {
+    tenants::add_domain(7, "seven.app.test").await.unwrap();
     let origin = |origin| app.get("/api/whoami").header("origin", origin);
 
     origin("https://acme.app.test")
@@ -396,6 +397,10 @@ async fn an_origin_below_a_central_domain_names_its_subdomain(app: Application) 
         .await
         .assert_ok()
         .assert_see("acme");
+    origin("https://seven.app.test")
+        .await
+        .assert_ok()
+        .assert_see("7");
     origin("https://nobody.app.test").await.assert_not_found();
     origin("https://www.acme.app.test").await.assert_not_found();
 }
