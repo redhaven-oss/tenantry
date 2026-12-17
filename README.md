@@ -89,11 +89,11 @@ The tenant belongs to the work that you give to `run`, so two requests on one th
 | `by::route(name)` | The route parameter `name`, in the path or the domain of the route. |
 | `by::request_data()` | The header `X-Tenant`, then the query parameter `tenant`, then the cookie `tenant`. |
 | `by::header(name)`, `by::query(name)`, `by::cookie(name)` | One of those, with your name. |
-| `by::origin()` | The host of the `Origin` header. For a host below a central domain, the label, then the host. The host for any other host. |
+| `by::origin()` | The host of the `Origin` header. For a host below a central domain, the label, then the host. The host for any other host. A host without a tenant names no tenant, so a request from another site runs in `central`. |
 
 The host resolvers match a domain. The others read a tenant ID.
 
-- A request that names a tenant that doesn't exist gets a 404.
+- A request that names a tenant that doesn't exist gets a 404. `by::origin()` is the exception: a browser sends `Origin` with a request from any other site, so an `Origin` without a tenant names no tenant.
 - An ID with an upper case letter, such as `/ACME/projects`, names no tenant, so it gets a 404.
 - A request that names no tenant runs in `central`.
 - The central domains serve the application itself. They are the host of `APP_URL`, or the hosts in `CENTRAL_DOMAINS`, with commas between them.
