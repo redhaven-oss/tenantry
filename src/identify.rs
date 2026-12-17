@@ -128,7 +128,8 @@ pub mod by {
     }
 
     /// The host of the `Origin` header, for an API that the tenants' sites call from a browser.
-    /// A central domain names no tenant.
+    /// It reads the host as [`domain_or_subdomain`] does: the label for a host one level below a
+    /// central domain, and the host for any other host. A central domain names no tenant.
     #[must_use]
     pub fn origin() -> By {
         By(Source::Origin)
@@ -175,7 +176,7 @@ impl By {
             Source::Subdomain => of_host(&request.host(), true, false),
             Source::DomainOrSubdomain => of_host(&request.host(), true, true),
             Source::Origin => match request.header("origin").and_then(host::host_of) {
-                Some(host) => of_host(host, false, true),
+                Some(host) => of_host(host, true, true),
                 None => Ok(None),
             },
             Source::Route(name) => id(request.route(name).map(str::to_owned)),

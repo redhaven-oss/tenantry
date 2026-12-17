@@ -88,6 +88,20 @@ async fn a_tenant_site_reads_its_roadmap_by_its_origin(app: Application) -> lara
 }
 
 #[laravel::test]
+async fn a_subdomain_site_reads_its_roadmap_by_its_origin(app: Application) -> laravel::Result<()> {
+    tenant("acme").await?;
+
+    // `acme.localhost` is one level below the central domain `localhost`, so its label names acme.
+    app.get(central_url("/api/roadmap"))
+        .header("origin", "http://acme.localhost:8000")
+        .await
+        .assert_ok()
+        .assert_json_path("tenant", "acme");
+
+    Ok(())
+}
+
+#[laravel::test]
 async fn the_roadmap_feed_needs_a_tenant(app: Application) {
     app.get(central_url("/api/roadmap")).await.assert_not_found();
     app.get(central_url("/api/roadmap"))
