@@ -131,6 +131,11 @@ pub mod by {
     /// For a host one level below a central domain, it reads the label, as [`subdomain`] does,
     /// then the whole host, as [`domain`] does. It reads any other host as [`domain`] does. A
     /// central domain names no tenant.
+    ///
+    /// A host without a tenant names no tenant either, so the next resolver runs. A browser sends
+    /// `Origin` with a request from any other site, such as the post of a login provider. Put
+    /// [`require_tenant`](crate::require_tenant) on the routes of the tenants, which answers such
+    /// a request with a 404.
     #[must_use]
     pub fn origin() -> By {
         By(Source::Origin)
@@ -207,7 +212,11 @@ impl Resolver for By {
             },
         };
 
-        tenant.map(Some).ok_or_else(|| Error::Unidentified.into())
+        match (tenant, &self.0) {
+            (Some(tenant), _) => Ok(Some(tenant)),
+            (None, Source::Origin) => Ok(None),
+            (None, _) => Err(Error::Unidentified.into()),
+        }
     }
 }
 

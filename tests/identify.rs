@@ -371,7 +371,8 @@ async fn resolvers_run_in_order(app: Application) {
     origin("null").await.assert_ok().assert_see("7");
     origin("https://nobody.example.com")
         .await
-        .assert_not_found();
+        .assert_ok()
+        .assert_see("7");
     app.get("/api/whoami")
         .await
         .assert_ok()
@@ -401,8 +402,31 @@ async fn an_origin_below_a_central_domain_names_its_subdomain(app: Application) 
         .await
         .assert_ok()
         .assert_see("7");
-    origin("https://nobody.app.test").await.assert_not_found();
-    origin("https://www.acme.app.test").await.assert_not_found();
+    origin("https://nobody.app.test")
+        .await
+        .assert_ok()
+        .assert_see("central");
+    origin("https://www.acme.app.test")
+        .await
+        .assert_ok()
+        .assert_see("central");
+}
+
+/// A browser sends `Origin` with a request from any other site, such as the post of a login
+/// provider. Such a site names no tenant, so the request runs in `central`.
+#[laravel::test(app = by_origin)]
+async fn a_request_from_a_site_without_a_tenant_runs_in_central(app: Application) {
+    for route in ["/whoami", "/api/whoami"] {
+        app.get(route)
+            .header("origin", "https://appleid.apple.com")
+            .await
+            .assert_ok()
+            .assert_see("central");
+    }
+    app.get("/tenant-only")
+        .header("origin", "https://appleid.apple.com")
+        .await
+        .assert_not_found();
 }
 
 /// In the `production` environment, the framework serves the host of `APP_URL` and its
