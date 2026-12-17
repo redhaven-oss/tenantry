@@ -33,12 +33,14 @@ use std::sync::{Mutex, PoisonError};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, ConflictTarget, Delete, Expr, FromTable, Ident,
     InTarget, Insert, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OnConflict,
-    OnConflictAction, OnInsert, Query, Select, SqliteOnConflict, Statement, TableFactor,
+    OnConflictAction, OnInsert, Query, Select, SetExpr, SqliteOnConflict, Statement, TableFactor,
     TableObject, TableWithJoins, UnaryOperator, Update, UpdateTableFromKind, Value, ValueWithSpan,
     Visit, Visitor,
 };
 use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 
 /// The database whose SQL a statement is written in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,7 +302,7 @@ impl Guard {
             .closed
             .iter()
             .find(|table| lowercase.contains(&table.to_ascii_lowercase()))?;
-        let Ok(statements) = Parser::parse_sql(dialect(driver).as_ref(), sql) else {
+        let Some(statements) = parse(driver, sql) else {
             return Some(named);
         };
         let mut uses = Uses(&self.closed);
@@ -315,6 +317,12 @@ impl Guard {
     ///
     /// A statement that changes the schema passes, such as `alter table`, or `comment on` on
     /// PostgreSQL.
+    ///
+    /// The guard reads the SQL that the database runs. On MySQL and MariaDB, it reads an `update`
+    /// or a `delete` without `low_priority`, `ignore`, and `quick`. These change none of the rows
+    /// that it reaches. On MariaDB, it reads the SQL of a `/*M! */` comment, as of a `/*! */` comment. A
+    /// `table` of a tenant table in a query is stopped, as in `.. union table projects`, because
+    /// it reads each row.
     ///
     /// A condition that compares the tenant column with a literal must name `tenant` as text, such
     /// as `tenant_id = '7'`. A number, such as `tenant_id = 7`, is stopped: MySQL and MariaDB
@@ -396,7 +404,7 @@ impl Guard {
         else {
             return Ok(None);
         };
-        let Ok(statements) = Parser::parse_sql(dialect(driver).as_ref(), sql) else {
+        let Some(statements) = parse(driver, sql) else {
             return Err(stop(Violation::Unchecked, named));
         };
         if driver == Driver::Sqlite && tenant.is_none() && rebuilds(&self.tables, &statements) {
@@ -447,6 +455,32 @@ impl<'a> Visitor for Checker<'a, '_> {
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Stop<'a>> {
         self.scoped(&select.from, select.selection.as_ref(), false)
     }
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Stop<'a>> {
+        let whole = whole_tables(&query.body)
+            .into_iter()
+            .find_map(|name| self.tables.iter().find(|table| is(name)(&table.name)));
+        match whole {
+            Some(table) => ControlFlow::Break(stop(Violation::Unchecked, table)),
+            None => ControlFlow::Continue(()),
+        }
+    }
+}
+
+fn whole_tables(body: &SetExpr) -> Vec<&str> {
+    match body {
+        SetExpr::Table(table) => table
+            .table_name
+            .iter()
+            .map(|name| name.value.as_str())
+            .collect(),
+        SetExpr::SetOperation { left, right, .. } => {
+            let mut tables = whole_tables(left);
+            tables.extend(whole_tables(right));
+            tables
+        }
+        _ => Vec::new(),
+    }
 }
 
 impl<'a> Checker<'a, '_> {
@@ -493,8 +527,6 @@ impl<'a> Checker<'a, '_> {
     }
 
     fn keys(&self, insert: &Insert, table: &'a TenantTable, key: &'a str) -> ControlFlow<Stop<'a>> {
-        use sqlparser::ast::SetExpr;
-
         let Some(at) = insert
             .columns
             .iter()
@@ -764,6 +796,75 @@ fn dialect(driver: Driver) -> Box<dyn Dialect> {
     }
 }
 
+fn parse(driver: Driver, sql: &str) -> Option<Vec<Statement>> {
+    let dialect = dialect(driver);
+    let mut tokens = Tokenizer::new(dialect.as_ref(), sql).tokenize().ok()?;
+    if driver == Driver::MariaDb {
+        tokens = with_mariadb_comments_run(dialect.as_ref(), tokens)?;
+    }
+    if matches!(driver, Driver::MySql | Driver::MariaDb) {
+        tokens = without_modifiers(tokens);
+    }
+    Parser::new(dialect.as_ref())
+        .with_tokens(tokens)
+        .parse_statements()
+        .ok()
+}
+
+fn with_mariadb_comments_run(dialect: &dyn Dialect, tokens: Vec<Token>) -> Option<Vec<Token>> {
+    let mut run = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        let hint = match &token {
+            Token::Whitespace(Whitespace::MultiLineComment(comment)) => comment
+                .strip_prefix(['M', 'm'])
+                .filter(|hint| hint.starts_with('!')),
+            _ => None,
+        };
+        match hint {
+            Some(hint) => run.extend(
+                Tokenizer::new(dialect, &format!("/*{hint}*/"))
+                    .tokenize()
+                    .ok()?,
+            ),
+            None => run.push(token),
+        }
+    }
+    Some(run)
+}
+
+fn without_modifiers(tokens: Vec<Token>) -> Vec<Token> {
+    let mut kept = Vec::with_capacity(tokens.len());
+    let mut verb = None;
+    for token in tokens {
+        match &token {
+            Token::Word(word)
+                if word.quote_style.is_none()
+                    && verb.is_some_and(|verb| modifies(verb, &word.value)) =>
+            {
+                continue;
+            }
+            Token::Word(word) => {
+                verb = Some(word.keyword)
+                    .filter(|keyword| matches!(keyword, Keyword::UPDATE | Keyword::DELETE));
+            }
+            Token::Whitespace(_) => {}
+            _ => verb = None,
+        }
+        kept.push(token);
+    }
+    kept
+}
+
+fn modifies(verb: Keyword, word: &str) -> bool {
+    let modifiers: &[&str] = match verb {
+        Keyword::DELETE => &["low_priority", "quick", "ignore"],
+        _ => &["low_priority", "ignore"],
+    };
+    modifiers
+        .iter()
+        .any(|modifier| word.eq_ignore_ascii_case(modifier))
+}
+
 fn changes_the_schema(statement: &Statement) -> bool {
     matches!(
         statement,
@@ -776,7 +877,7 @@ fn changes_the_schema(statement: &Statement) -> bool {
 }
 
 fn rebuilds(tables: &[TenantTable], statements: &[Statement]) -> bool {
-    use sqlparser::ast::{SelectItem, SetExpr};
+    use sqlparser::ast::SelectItem;
 
     let [statement @ Statement::Insert(insert)] = statements else {
         return false;
@@ -824,6 +925,16 @@ impl<'a> Visitor for Uses<'a> {
 
     fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<&'a str> {
         let used = last(relation).and_then(|name| self.0.iter().find(|table| is(name)(table)));
+        match used {
+            Some(table) => ControlFlow::Break(table),
+            None => ControlFlow::Continue(()),
+        }
+    }
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<&'a str> {
+        let used = whole_tables(&query.body)
+            .into_iter()
+            .find_map(|name| self.0.iter().find(|table| is(name)(table)));
         match used {
             Some(table) => ControlFlow::Break(table),
             None => ControlFlow::Continue(()),
@@ -3129,5 +3240,86 @@ mod tests {
             joined(Driver::Sqlite, Some("acme"), &sql),
             Some((Violation::OtherTenant, "label_id".to_owned()))
         );
+    }
+
+    #[test]
+    fn a_modifier_of_an_update_or_a_delete_on_mysql_keeps_its_table() {
+        for driver in [Driver::MySql, Driver::MariaDb] {
+            for sql in [
+                "update ignore projects set name = 'x'",
+                "update low_priority projects set name = 'x'",
+                "update low_priority ignore projects set name = 'x'",
+                "UPDATE IGNORE `projects` SET `name` = 'x'",
+                "delete quick from projects",
+                "delete low_priority quick ignore from projects where name = 'x'",
+            ] {
+                let stopped = violation(driver, Some("1"), sql);
+                assert_eq!(
+                    stopped,
+                    Some(Violation::Query(Unscoped::Missing)),
+                    "{driver:?} {sql}"
+                );
+                assert!(violation(driver, None, sql).is_some(), "{driver:?} {sql}");
+            }
+            for sql in [
+                "update ignore projects set name = 'x' where tenant_id = '1'",
+                "update low_priority ignore projects set name = 'x' where tenant_id = '1'",
+                "delete low_priority quick ignore from projects where tenant_id = '1'",
+                "update `ignore` projects set name = 'x'",
+            ] {
+                assert_eq!(violation(driver, Some("1"), sql), None, "{driver:?} {sql}");
+            }
+            for sql in [
+                "update low_priority `projects` set `name` = 'x' where `id` = 'globex.01jf'",
+                "delete quick from `projects` where `id` = 'globex.01jf'",
+            ] {
+                let stopped = by_key(driver, Some("acme"), sql);
+                assert_eq!(stopped, Some(Violation::OtherTenant), "{driver:?} {sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_statement_in_a_query_is_stopped() {
+        for driver in [Driver::Postgres, Driver::MySql] {
+            for sql in [
+                "select id from projects where tenant_id = '1' union table projects",
+                "table boards union all table projects",
+                "select * from (table projects) as p where p.tenant_id = '1'",
+            ] {
+                for tenant in [Some("1"), None] {
+                    let stopped = violation(driver, tenant, sql);
+                    assert_eq!(stopped, Some(Violation::Unchecked), "{driver:?} {sql}");
+                }
+            }
+            let other = "select id from projects where tenant_id = '1' union table boards";
+            assert_eq!(violation(driver, Some("1"), other), None, "{driver:?}");
+            let closed = Guard::new(Vec::new()).close("secrets");
+            let sql = "select 1 union table secrets";
+            assert_eq!(closed.closed(driver, sql), Some("secrets"), "{driver:?}");
+        }
+    }
+
+    #[test]
+    fn a_mariadb_comment_is_checked_as_the_sql_that_mariadb_runs() {
+        for sql in [
+            "select id from projects where tenant_id = '1' /*M! or 1 = 1 */",
+            "select id from projects where tenant_id = '1' /*M!100100 or 1 = 1 */",
+            "update projects set name = 'x' where tenant_id = '1' /*M! or 1 = 1 */",
+        ] {
+            for tenant in [Some("1"), None] {
+                assert!(
+                    violation(Driver::MariaDb, tenant, sql).is_some(),
+                    "{tenant:?} {sql}"
+                );
+            }
+            assert_eq!(violation(Driver::MySql, Some("1"), sql), None, "{sql}");
+        }
+        for sql in [
+            "select id from projects where tenant_id = '1' /*M! and 1 = 1 */",
+            "select id from projects where tenant_id = '1' and name = '/*M! or 1 = 1 */'",
+        ] {
+            assert_eq!(violation(Driver::MariaDb, Some("1"), sql), None, "{sql}");
+        }
     }
 }

@@ -699,6 +699,9 @@ pub enum Error {
     /// On a table with [tenant keys](TenantKey), an insert in [`run`] of the rows of a query is
     /// such a statement, as `insert into boards (..) select ..`. The guard reads the key of each
     /// row in the SQL, and a query makes its keys in the database.
+    ///
+    /// A `table` of a tenant table in a query is such a statement too, as `.. union table boards`.
+    /// Write it as a `select` with the tenant condition.
     #[error(
         "the statement {} on the tenant table `{table}` can't be checked for a tenant; run it in \
          `laravel_tenantry::central`",

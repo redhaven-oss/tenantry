@@ -24,14 +24,6 @@ pub enum Finding {
 /// The open findings, each with its cause.
 const OPEN: &[(Finding, &str)] = &[
     (
-        Finding::UnparsedTable,
-        "the guard passes a statement whose text names a tenant table and whose parse holds none",
-    ),
-    (
-        Finding::MariaDbComment,
-        "MariaDB runs the SQL of a `/*M! */` comment, and the guard reads it as a comment",
-    ),
-    (
         Finding::HiddenTable,
         "the guard checks a statement only when its text names a tenant table",
     ),

@@ -2293,7 +2293,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-tenantry"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "form_urlencoded",
  "inventory",
@@ -2317,11 +2317,11 @@ dependencies = [
 
 [[package]]
 name = "laravel-tenantry-database-url"
-version = "0.9.0"
+version = "0.9.1"
 
 [[package]]
 name = "laravel-tenantry-guard"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "proptest",
  "sqlparser",
@@ -2329,14 +2329,14 @@ dependencies = [
 
 [[package]]
 name = "laravel-tenantry-host"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "laravel-tenantry-macros"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "proc-macro2",
  "quote",
