@@ -87,6 +87,36 @@ async fn a_second_create_keeps_the_connection_of_the_first(
     Ok(())
 }
 
+/// In a test, a delete keeps the tenant's database, and the create of a new acme uses its tables.
+/// A run of the old acme that started before the delete fails at its next statement there, so the
+/// new acme reads nothing of it. The old acme has no generation, as a tenant of an earlier version.
+#[laravel::test(app = create)]
+async fn a_run_of_a_tenant_without_a_generation_that_started_before_its_delete_writes_nothing(
+    _app: Application,
+) -> laravel::Result<()> {
+    storage::fake("local")?;
+    storage::fake("public")?;
+    let earlier = values! { id: "acme", data: &serde_json::json!({}) };
+    central(|| db::table("tenants").insert(earlier)).await?;
+    migrate(tenant_id("acme")).await?;
+    let (started, has_started) = tokio::sync::oneshot::channel();
+    let (go, goes) = tokio::sync::oneshot::channel::<()>();
+    let old = laravel_tenantry::spawn(run(tenant_id("acme"), async move || {
+        started.send(()).unwrap();
+        goes.await.unwrap();
+        create!(Note { body: "old acme" }).await
+    }));
+    has_started.await.unwrap();
+
+    tenants::delete(tenant_id("acme")).await?;
+    tenants::create().id(tenant_id("acme")).await?;
+    go.send(()).unwrap();
+
+    assert_stopped!(Error::Deleted { .. }, [async { old.await.unwrap() }]);
+    assert_eq!(run(tenant_id("acme"), bodies).await?, [""; 0]);
+    Ok(())
+}
+
 #[laravel::test(app = create)]
 async fn each_tenant_reads_and_writes_its_own_database(_app: Application) -> laravel::Result<()> {
     tenants::create().id(tenant_id("acme")).await?;

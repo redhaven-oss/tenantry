@@ -18,7 +18,7 @@ It needs `laravel-rust` 0.3. Its tests run on PostgreSQL, MySQL, MariaDB, and SQ
 ```toml
 [dependencies]
 laravel-rust = { version = "0.3", features = ["database-postgres"] }
-laravel-tenantry = "0.9"
+laravel-tenantry = "0.10"
 ```
 
 Your application's `laravel-rust` selects the database driver: `database-postgres`, `database-mysql`, or `database-sqlite`. Tenantry uses that driver. Without one, the framework's database crate doesn't compile, and its errors don't name the cause.
@@ -45,7 +45,7 @@ Application::configure()
 
 With `identify` or `tenant_database`, Tenantry adds the `tenants` and `domains` tables to the application's migrations. Run `laravel migrate` once.
 
-A release of Tenantry can add a migration of these tables. Run `laravel migrate` before you deploy the new version. The `generation` column of the `tenants` table is one. Until it is there, each work of a tenant fails before it runs: `run`, each request and job of a tenant, `migrate`, and `tenants:migrate`. `tenants::create` fails too.
+A release of Tenantry can add a migration of these tables. Run `laravel migrate` before you deploy the new version. The `generation` column of the `tenants` table is one. Until it is there, each work of a tenant fails before it runs: `run`, each request and job of a tenant, `migrate`, and `tenants:migrate`. `tenants::create` fails too. `tenants::delete` drops the tenant's database and directories, then fails before it removes the tenant's row. The tenant stays down, and a `delete` after `laravel migrate` removes it.
 
 An application that calls only `tenant_model` or `tenant_table` gets no tables, no middleware, and no commands. It names the tenant itself, with `run`.
 
@@ -623,7 +623,8 @@ Things to know:
 - Sessions, the database cache, and the feature flags follow the default connection, so each tenant keeps its own. Their tables belong in the tenant migrations and in the application's migrations.
 - Only a tenant in the `tenants` table gets a connection. `run` with any other ID opens no connection, and each query of its work on the default connection fails. `laravel_tenantry::migrate` is the exception: it builds the database of the ID that you give it.
 - One process opens as many connections to a tenant's database as to the application's own. `TENANT_DATABASE_MAX_CONNECTIONS` gives another number, 1 or more. It doesn't change a connection from `tenant_connection`. An unused connection closes after 60 seconds.
-- A process keeps a tenant's connection until it ends. After you change what `tenant_connection` reads, restart each server. When one process deletes a tenant, the other processes keep the connection, and its queries fail.
+- A process keeps a tenant's connection until it ends. After you change what `tenant_connection` reads, restart each server. When one process deletes a tenant, the other processes keep the connection, and its queries fail. After a `create` of the same ID, they reach the new tenant's database. See the limits.
+- Work that started as a tenant before the tenant's `delete` still runs, such as a job. In the process that deleted the tenant, each statement of that work on the tenant's database fails with `Error::Deleted` once the tenant's row is gone, in a `run` inside the work too. So the work writes nothing in the database of a new tenant with the same ID. Its statements on the application's database still run. The process keeps the ID and the generation of each tenant that it deletes until it ends.
 
 ## Tenant tables beside tenant databases
 
@@ -906,6 +907,7 @@ One test waits up to 130 seconds for an unused connection to close. It runs only
 - `delete` sends one statement for each tenant table, in one transaction. A tenant with many rows holds the transaction until each statement ends. On MySQL and MariaDB, a statement locks the rows that it reads, so other tenants' writes to the same table can wait for the end.
 - A tenant model on a connection that isn't the application's loses its rows in a statement on that connection, which commits apart from the transaction. A `delete` that fails after that statement keeps the tenant without those rows.
 - In one database, work as a tenant needs no row in the `tenants` table. It reads the generation of the row for `key`, and runs without a row. So a job, or a request that started before the `delete`, can write a row after the `delete` removes the rows, and a new tenant with the same ID reads it. A foreign key from the tenant column to `tenants.id` refuses such a row.
+- With a database for each tenant, a `delete` stops the work of the old tenant only in its own process. A job, or a request that started before the `delete` in another process, reaches the tenant's database by its name. So it can write a row in the database of a new tenant with the same ID. On a server, the new database takes longer to build, so such a statement usually fails first.
 - On PostgreSQL, the `delete` of an ID beyond the range of a `tenant_table`'s integer column fails, such as `3000000000` on an `integer` column. Name the table with `tenant_model`, whose field gives the type.
 - `delete` skips a tenant table that isn't there at that moment. On MySQL and MariaDB, a migration that renames a tenant table and creates it again commits each step, so a `delete` between the steps skips the table. Run such a migration while no tenant is deleted.
 - MySQL and MariaDB commit each schema statement on its own. When a tenant migration stops after it made a table, and before Tenantry records the migration, each later run fails with "Table already exists". A `create` without `.id` drops that database, so call `create` again. With `.id`, drop the tenant's database first. For a tenant with data, remove what the migration made, and run `tenants:migrate` again. PostgreSQL and SQLite undo the whole migration.

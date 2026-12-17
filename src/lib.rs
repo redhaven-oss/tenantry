@@ -286,6 +286,7 @@ impl TenantryServiceProvider {
             connection: self.connection_before_tenant_database.take(),
             prefix: "tenant_".to_owned(),
             max_connections: None,
+            deleted: Arc::default(),
         });
         self
     }
@@ -412,6 +413,12 @@ impl ServiceProvider for TenantryServiceProvider {
                 .await?
                 .before_executing(move |query| guard::check(&guard, query));
         }
+        if let Some(database) = &self.tenancy.database {
+            let deleted = Arc::clone(&database.deleted);
+            app.resolve::<DatabaseManager>()
+                .await?
+                .before_executing(move |query| database::check_deleted(&deleted, query));
+        }
 
         Ok(())
     }
@@ -485,6 +492,20 @@ pub enum Error {
     #[error("the tenant is down for maintenance")]
     #[status(503)]
     Down,
+    /// Work as a tenant sent a statement to the tenant's database after this process
+    /// [deleted](tenants::delete) the tenant. The work started before the delete, and a new
+    /// tenant with the same ID can have the database by then, so the statement doesn't run. A
+    /// statement on another connection still runs. Work in another process isn't stopped.
+    #[error(
+        "the work started as the tenant `{id}` before this process deleted it, so it can't reach the \
+         tenant's database, which a new tenant with that ID can have; start the work again, in a new \
+         request, job, or command"
+    )]
+    #[status(404)]
+    Deleted {
+        /// The ID of the deleted tenant.
+        id: TenantId,
+    },
     /// [`impersonation::finish`] got a token that doesn't exist, that expired, that was used, or
     /// that is for another tenant.
     #[error("the impersonation token isn't valid")]
