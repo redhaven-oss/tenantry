@@ -3,7 +3,8 @@
 //!
 //! The SQL check of `laravel-tenantry`. It stops a statement on a tenant table unless the
 //! statement filters on the tenant, a statement that names another tenant, and an update that sets
-//! the tenant column.
+//! the tenant column. In a tenant, it stops a statement that can run SQL from a text too, whatever
+//! its text names.
 //!
 //! The crate knows SQL, the tenant tables, and the ID of the current tenant, and nothing else of
 //! tenants or of the framework. So the compiler keeps the rest of `laravel-tenantry` out of it.
@@ -40,7 +41,7 @@ use sqlparser::ast::{
 use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
+use sqlparser::tokenizer::{Token, Tokenizer, Whitespace, Word};
 
 /// The database whose SQL a statement is written in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +211,10 @@ pub enum Violation {
     /// It names a tenant table, and the guard can't parse it. Or it inserts the rows of a query
     /// into a table with [tenant keys](TenantTable::tenant_key) in a tenant, and the SQL doesn't
     /// hold their keys.
+    ///
+    /// Or it can run SQL from a text in a tenant, which can reach each tenant table, as
+    /// [`Guard::check`] lists. Then [`Stopped::table`] is the tenant table that its text names, or
+    /// else the first tenant table of the guard.
     Unchecked,
 }
 
@@ -354,6 +359,24 @@ impl Guard {
     /// The framework sends it to change the tenant table `t` in a way that SQLite can't make in
     /// place, and then renames `__temp__t` to `t`.
     ///
+    /// The guard reads the names in the text of the SQL. SQL that runs SQL from a text can build a
+    /// name that the text doesn't hold, as `'projects_' || 'archive'`. So with a `tenant`, a
+    /// statement that can run SQL from a text is stopped, whatever its text names, when the guard
+    /// has a tenant table:
+    ///
+    /// - On PostgreSQL, a `do` block, `prepare`, and `execute` of a prepared statement, also in
+    ///   `explain` and `create table .. as`. A call of a function that runs a query from a text, or
+    ///   reads a table by a name in a text: `query_to_xml`, `table_to_xml`, `cursor_to_xml`,
+    ///   `schema_to_xml`, `database_to_xml`, and their `_and_xmlschema` forms, `ts_stat`, `dblink`,
+    ///   `dblink_exec`, `dblink_open`, `dblink_send_query`, `crosstab`, `crosstab2`, `crosstab3`,
+    ///   `crosstab4`, and `connectby`. And a name in `U&"…"`, which the text spells with escapes.
+    /// - On MySQL and MariaDB, `prepare`, `execute`, and a call of `sys.execute_prepared_stmt`.
+    ///
+    /// The list isn't complete. A function or a procedure of the database that runs SQL from a
+    /// text passes, as a PL/pgSQL function with `execute`. The `execute` of a trigger and of a
+    /// `grant` passes, because it runs no text. A name `execute` without quotes is stopped, as a
+    /// column of that name.
+    ///
     /// # Errors
     ///
     /// Returns what the statement did wrong, and the tenant table that it did it to.
@@ -397,11 +420,17 @@ impl Guard {
         created: Option<&'a TenantTable>,
     ) -> Result<Option<usize>, Stop<'a>> {
         let lowercase = sql.to_ascii_lowercase();
-        let Some(named) = self
+        let named = self
             .tables
             .iter()
-            .find(|table| lowercase.contains(&table.name.to_ascii_lowercase()))
-        else {
+            .find(|table| lowercase.contains(&table.name.to_ascii_lowercase()));
+        if tenant.is_some()
+            && let Some(table) = named.or(self.tables.first())
+            && runs_sql_from_text(driver, sql)
+        {
+            return Err(stop(Violation::Unchecked, table));
+        }
+        let Some(named) = named else {
             return Ok(None);
         };
         let Some(statements) = parse(driver, sql) else {
@@ -796,19 +825,94 @@ fn dialect(driver: Driver) -> Box<dyn Dialect> {
     }
 }
 
-fn parse(driver: Driver, sql: &str) -> Option<Vec<Statement>> {
+fn tokens(driver: Driver, sql: &str) -> Option<Vec<Token>> {
     let dialect = dialect(driver);
-    let mut tokens = Tokenizer::new(dialect.as_ref(), sql).tokenize().ok()?;
-    if driver == Driver::MariaDb {
-        tokens = with_mariadb_comments_run(dialect.as_ref(), tokens)?;
+    let tokens = Tokenizer::new(dialect.as_ref(), sql).tokenize().ok()?;
+    match driver {
+        Driver::MariaDb => with_mariadb_comments_run(dialect.as_ref(), tokens),
+        _ => Some(tokens),
     }
+}
+
+fn parse(driver: Driver, sql: &str) -> Option<Vec<Statement>> {
+    let mut tokens = tokens(driver, sql)?;
     if matches!(driver, Driver::MySql | Driver::MariaDb) {
         tokens = without_modifiers(tokens);
     }
-    Parser::new(dialect.as_ref())
+    Parser::new(dialect(driver).as_ref())
         .with_tokens(tokens)
         .parse_statements()
         .ok()
+}
+
+const POSTGRES_RUNS_TEXT: &[&str] = &[
+    "table_to_xml",
+    "table_to_xml_and_xmlschema",
+    "query_to_xml",
+    "query_to_xml_and_xmlschema",
+    "cursor_to_xml",
+    "schema_to_xml",
+    "schema_to_xml_and_xmlschema",
+    "database_to_xml",
+    "database_to_xml_and_xmlschema",
+    "ts_stat",
+    "dblink",
+    "dblink_exec",
+    "dblink_open",
+    "dblink_send_query",
+    "crosstab",
+    "crosstab2",
+    "crosstab3",
+    "crosstab4",
+    "connectby",
+];
+
+fn runs_sql_from_text(driver: Driver, sql: &str) -> bool {
+    let functions: &[&str] = match driver {
+        Driver::Postgres => POSTGRES_RUNS_TEXT,
+        Driver::MySql | Driver::MariaDb => &["execute_prepared_stmt"],
+        Driver::Sqlite => return false,
+    };
+    let Some(tokens) = tokens(driver, sql) else {
+        return false;
+    };
+    let unicode_name = |three: &[Token]| {
+        matches!(three, [Token::Word(u), Token::Ampersand, Token::Word(name)]
+            if is("u")(&u.value) && name.quote_style.is_some())
+    };
+    let words: Vec<&Token> = std::iter::once(&Token::SemiColon)
+        .chain(
+            tokens
+                .iter()
+                .filter(|token| !matches!(token, Token::Whitespace(_))),
+        )
+        .chain(std::iter::once(&Token::EOF))
+        .collect();
+    let runs = |three: &[&Token]| match three {
+        [before, Token::Word(word), after] => {
+            runs_a_statement(driver, before, word, after)
+                || functions.iter().copied().any(is(&word.value))
+        }
+        _ => false,
+    };
+    (driver == Driver::Postgres && tokens.windows(3).any(unicode_name))
+        || words.windows(3).any(runs)
+}
+
+fn runs_a_statement(driver: Driver, before: &Token, word: &Word, after: &Token) -> bool {
+    let starts = *before == Token::SemiColon;
+    match word.keyword {
+        Keyword::DO => starts && driver == Driver::Postgres,
+        Keyword::PREPARE => starts,
+        Keyword::EXECUTE => !matches!(
+            after,
+            Token::Word(Word {
+                keyword: Keyword::FUNCTION | Keyword::PROCEDURE | Keyword::ON,
+                ..
+            })
+        ),
+        _ => false,
+    }
 }
 
 fn with_mariadb_comments_run(dialect: &dyn Dialect, tokens: Vec<Token>) -> Option<Vec<Token>> {
@@ -1209,6 +1313,13 @@ fn is(expected: &str) -> impl Fn(&str) -> bool + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DRIVERS: [Driver; 4] = [
+        Driver::Sqlite,
+        Driver::Postgres,
+        Driver::MySql,
+        Driver::MariaDb,
+    ];
 
     fn renamed() -> Guard {
         let projects = TenantTable::new("projects").column("team_id").key("uuid");
@@ -2549,13 +2660,6 @@ mod tests {
 
         use super::*;
 
-        const DRIVERS: [Driver; 4] = [
-            Driver::Sqlite,
-            Driver::Postgres,
-            Driver::MySql,
-            Driver::MariaDb,
-        ];
-
         #[derive(Clone, Copy, Debug)]
         enum Qualifier {
             None,
@@ -2989,7 +3093,8 @@ mod tests {
             let named = sql.to_ascii_lowercase().contains("projects");
             for driver in DRIVERS {
                 let stopped = guard.inspect(driver, sql, Some("1"), None).is_err();
-                prop_assert!(named || !stopped, "{:?} stops {}", driver, sql);
+                let from_text = runs_sql_from_text(driver, sql);
+                prop_assert!(named || from_text || !stopped, "{:?} stops {}", driver, sql);
             }
             Ok(())
         }
@@ -3321,5 +3426,187 @@ mod tests {
         ] {
             assert_eq!(violation(Driver::MariaDb, Some("1"), sql), None, "{sql}");
         }
+    }
+
+    #[test]
+    fn sql_that_can_run_sql_from_a_text_is_stopped_in_a_tenant() {
+        let guard = Guard::new(vec![TenantTable::new("oracle_tickets").tenant_key()]);
+        let check = |driver, sql: &str| guard.check(driver, sql, Location::caller(), Some("acme"));
+        let unchecked = Err(Stopped {
+            violation: Violation::Unchecked,
+            table: "oracle_tickets".to_owned(),
+            column: "tenant_id".to_owned(),
+        });
+        let mysql = [
+            "prepare leak from @leak",
+            "PREPARE leak FROM 'update oracle_' 'tickets set body = 1'",
+            "set @leak = concat('update oracle_', 'tickets set body = 1'); prepare leak from @leak",
+            "execute leak",
+            "execute leak using @tenant",
+            "/*!80000 prepare leak from @leak */",
+            "call sys.execute_prepared_stmt(concat('update oracle_', 'tickets set body = 1'))",
+            "create procedure leak() begin prepare leak from @leak; execute leak; end",
+        ];
+        let forms = [
+            (Driver::Postgres, r#"select id from U&"oracle\005ftickets""#),
+            (
+                Driver::Postgres,
+                r#"update U&"oracle\005ftickets" set body = 'x'"#,
+            ),
+            (
+                Driver::Postgres,
+                "select table_to_xml('oracle_' || 'tickets', true, false, '')",
+            ),
+            (
+                Driver::Postgres,
+                "select query_to_xml('select subject from oracle_' || 'tickets', true, false, '')::text",
+            ),
+            (
+                Driver::Postgres,
+                "do $$ begin execute 'update oracle_' || 'tickets set body = ''x'''; end $$",
+            ),
+            (
+                Driver::Postgres,
+                "DO LANGUAGE plpgsql $leak$ BEGIN PERFORM 1; END $leak$",
+            ),
+            (
+                Driver::Postgres,
+                "/* a block */ do $$ begin perform 1; end $$",
+            ),
+            (Driver::Postgres, "select 1; do $$ begin perform 1; end $$"),
+            (Driver::Postgres, "prepare leak(text) as select 1"),
+            (Driver::Postgres, "execute leak('globex')"),
+            (Driver::Postgres, "explain analyze execute leak('globex')"),
+            (
+                Driver::Postgres,
+                "explain (analyze, verbose) execute leak('globex')",
+            ),
+            (
+                Driver::Postgres,
+                "create table copied as execute leak('globex')",
+            ),
+            (
+                Driver::Postgres,
+                "select * from pg_catalog.query_to_xml('select 1', true, false, '')",
+            ),
+            (
+                Driver::Postgres,
+                r#"select "TABLE_TO_XML"('oracle_' || 'tickets', true, false, '')"#,
+            ),
+            (
+                Driver::MariaDb,
+                "execute immediate concat('update oracle_', 'tickets set body = 1')",
+            ),
+            (Driver::MariaDb, "/*M! prepare leak from @leak */"),
+        ];
+        let mysql = mysql
+            .into_iter()
+            .flat_map(|sql| [(Driver::MySql, sql), (Driver::MariaDb, sql)]);
+        for (driver, sql) in forms.into_iter().chain(mysql) {
+            assert_eq!(check(driver, sql), unchecked, "{driver:?} {sql}");
+        }
+        for name in POSTGRES_RUNS_TEXT {
+            let sql = format!("select * from {name}('select 1')");
+            assert_eq!(check(Driver::Postgres, &sql), unchecked, "{sql}");
+        }
+    }
+
+    #[test]
+    fn sql_that_runs_no_sql_from_a_text_passes_in_a_tenant() {
+        let named = "select id from projects where tenant_id = '1'";
+        let each_driver = DRIVERS.map(|driver| (driver, named));
+        for (driver, sql) in each_driver.into_iter().chain([
+            (
+                Driver::Postgres,
+                r#"insert into "projects" ("tenant_id", "slug") values ('1', 'a') on conflict ("tenant_id", "slug") do update set "slug" = "excluded"."slug""#,
+            ),
+            (
+                Driver::Postgres,
+                r#"insert into "projects" ("tenant_id") values ('1') on conflict do nothing"#,
+            ),
+            (
+                Driver::Postgres,
+                "select execute_at, prepared_at, do_by from projects where tenant_id = '1'",
+            ),
+            (
+                Driver::Postgres,
+                r#"select "execute", "prepare", "do" from projects where tenant_id = '1'"#,
+            ),
+            (
+                Driver::Postgres,
+                "select 'do $$ begin end $$', 'execute leak' from projects where tenant_id = '1'",
+            ),
+            (
+                Driver::Postgres,
+                "select 1 /* execute leak */ -- prepare leak",
+            ),
+            (Driver::Postgres, "select 1 as prepare"),
+            (
+                Driver::Postgres,
+                "create trigger touch before update on users for each row execute function touch()",
+            ),
+            (
+                Driver::Postgres,
+                "create trigger touch before update on users for each row when (old.name <> new.name) execute procedure touch()",
+            ),
+            (Driver::Postgres, "grant execute on function touch() to app"),
+            (Driver::Postgres, "deallocate leak"),
+            (Driver::Postgres, r#"select a&"b", u & "b", u&b from users"#),
+            (Driver::MySql, "do sleep(0)"),
+            (Driver::MariaDb, "do 1"),
+            (Driver::MySql, "deallocate prepare leak"),
+            (Driver::MariaDb, "grant execute on procedure touch to app"),
+            (
+                Driver::MySql,
+                "select `execute`, execute_at from projects where tenant_id = '1'",
+            ),
+            (Driver::MySql, r#"select u&"b" from users"#),
+            (
+                Driver::Sqlite,
+                "select query_to_xml('select 1', true, false, '')",
+            ),
+            (Driver::Sqlite, r#"select u&"b" from users"#),
+        ]) {
+            assert_eq!(violation(driver, Some("1"), sql), None, "{driver:?} {sql}");
+        }
+    }
+
+    #[test]
+    fn sql_from_a_text_passes_with_no_tenant_or_no_tenant_table() {
+        let block = "do $$ begin execute 'update oracle_' || 'tickets set body = ''x'''; end $$";
+        for (driver, sql) in [
+            (Driver::Postgres, block),
+            (Driver::Postgres, r#"select id from U&"oracle\005ftickets""#),
+            (Driver::MySql, "prepare leak from @leak"),
+            (Driver::MariaDb, "execute leak"),
+        ] {
+            assert_eq!(violation(driver, None, sql), None, "{driver:?} {sql}");
+        }
+        let no_tenant_table = Guard::new(Vec::new()).close("oracle_tickets");
+        let passed = no_tenant_table.inspect(Driver::Postgres, block, Some("1"), None);
+        assert!(matches!(passed, Ok(None)));
+    }
+
+    #[test]
+    fn sql_from_a_text_names_the_tenant_table_that_its_text_names_or_the_first() {
+        let tasks = TenantTable::new("tasks").column("team_id");
+        let guard = Guard::new(vec!["projects".into(), tasks]);
+        let stopped = |driver, sql: &str| {
+            let stopped = guard.check(driver, sql, Location::caller(), Some("1"));
+            stopped.map_err(|stopped| (stopped.violation, stopped.table, stopped.column))
+        };
+        let unchecked = |table: &str, column: &str| {
+            Err((Violation::Unchecked, table.to_owned(), column.to_owned()))
+        };
+        let block = "do $$ begin update tasks set name = 'x'; end $$";
+        assert_eq!(
+            stopped(Driver::Postgres, block),
+            unchecked("tasks", "team_id")
+        );
+        let prepared = "prepare leak from @leak";
+        assert_eq!(
+            stopped(Driver::MySql, prepared),
+            unchecked("projects", "tenant_id")
+        );
     }
 }
