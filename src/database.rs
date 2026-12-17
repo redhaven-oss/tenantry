@@ -186,7 +186,7 @@ pub(crate) async fn register(tenant: &Tenant) -> laravel::Result<String> {
         .get::<Tenancy>()
         .and_then(|tenancy| tenancy.database.as_ref())
         .ok_or(Error::NoTenantDatabase)?;
-    let name = format!("tenant_{id}");
+    let name = tenant::connection_of(id);
     let manager = db::manager();
     if manager.connection(&name).is_ok() {
         return Ok(name);

@@ -334,12 +334,33 @@ where
     .await
 }
 
+const A_TENANTS_CONNECTION_STARTS_WITH: &str = "tenant_";
+
 pub(crate) fn connection(id: &TenantId) -> Option<String> {
-    central_connection().map(|_| format!("tenant_{id}"))
+    central_connection().map(|_| connection_of(id))
+}
+
+pub(crate) fn connection_of(id: &TenantId) -> String {
+    format!("{A_TENANTS_CONNECTION_STARTS_WITH}{id}")
+}
+
+pub(crate) fn in_another_tenant(connection: &str) -> Option<(TenantId, TenantId)> {
+    let of = connection.strip_prefix(A_TENANTS_CONNECTION_STARTS_WITH)?;
+    let current = SCOPE.try_with(|scope| match scope {
+        Scope::Tenant(id, ..) if id != of => Some(id.clone()),
+        _ => None,
+    });
+
+    Some((current.ok().flatten()?, TenantId::new(of).ok()?))
+}
+
+pub(crate) fn is_a_tenants_connection(name: &str) -> bool {
+    name.strip_prefix(A_TENANTS_CONNECTION_STARTS_WITH)
+        .is_some_and(TenantId::can_be)
 }
 
 pub(crate) fn is_the_connection_of(id: &TenantId, connection: &str) -> bool {
-    connection.strip_prefix("tenant_") == Some(id.as_str())
+    connection.strip_prefix(A_TENANTS_CONNECTION_STARTS_WITH) == Some(id.as_str())
 }
 
 pub(crate) fn central_connection() -> Option<String> {

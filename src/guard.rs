@@ -1,14 +1,14 @@
-//! The guard on each statement: the check of `laravel_tenantry_guard`, in the scope of the work
-//! that sends the statement.
+//! The guard on each statement: the check of `laravel_tenantry_guard`, and the check of the
+//! tenant of its connection, in the scope of the work that sends the statement.
 
 use std::fmt;
 use std::panic::Location;
 
 use laravel::db::{self, QueryInfo};
 pub use laravel_tenantry_guard::TenantTable;
-use laravel_tenantry_guard::{Driver, Guard, Stopped, Unscoped, Violation};
+use laravel_tenantry_guard::{Driver, Guard, Stopped, Unscoped, Violation, moves_the_connection};
 
-use crate::tenant::Scope;
+use crate::tenant::{self, Scope};
 use crate::{Error, model};
 
 pub(crate) fn of(tables: Vec<TenantTable>) -> Option<Guard> {
@@ -50,13 +50,22 @@ pub enum TenantCondition {
     MissingKey,
 }
 
-pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
-    let driver = match query.driver {
-        db::Driver::Sqlite => Driver::Sqlite,
-        db::Driver::Postgres => Driver::Postgres,
-        db::Driver::MySql => Driver::MySql,
-        db::Driver::MariaDb => Driver::MariaDb,
+pub(crate) fn check_connection(query: &QueryInfo) -> laravel::Result<()> {
+    let Some((tenant, other)) = tenant::in_another_tenant(&query.connection) else {
+        return Ok(());
     };
+    let location = query.location;
+
+    Err(Error::OtherTenantDatabase {
+        tenant,
+        other,
+        location,
+    }
+    .into())
+}
+
+pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
+    let driver = driver(query.driver);
     if let Some(table) = guard.closed(driver, &query.sql) {
         let model = model::of_table(table);
         let (table, location) = (table.to_owned(), query.location);
@@ -118,6 +127,28 @@ pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
         },
     }
     .into())
+}
+
+fn driver(driver: db::Driver) -> Driver {
+    match driver {
+        db::Driver::Sqlite => Driver::Sqlite,
+        db::Driver::Postgres => Driver::Postgres,
+        db::Driver::MySql => Driver::MySql,
+        db::Driver::MariaDb => Driver::MariaDb,
+    }
+}
+
+pub(crate) fn keep_the_database(query: &QueryInfo) -> laravel::Result<()> {
+    let on_a_tenants_connection = tenant::is_a_tenants_connection(&query.connection);
+    if on_a_tenants_connection && moves_the_connection(driver(query.driver), &query.sql) {
+        let (connection, location) = (query.connection.clone(), query.location);
+        return Err(Error::MovesConnection {
+            connection,
+            location,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 pub(crate) fn unscoped(
