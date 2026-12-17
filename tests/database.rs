@@ -12,7 +12,7 @@ use laravel::config::database::ConnectionConfig;
 )]
 use laravel::db::AssertSqlSafe;
 use laravel::db::{self, Driver, col, values};
-use laravel::model::{create, model};
+use laravel::model::{HasMany, create, model, update};
 use laravel::storage;
 use laravel::testing::prelude::*;
 use laravel_tenantry::{
@@ -419,6 +419,113 @@ async fn the_default_connection_follows_the_tenant(_app: Application) -> laravel
         Ok(())
     })
     .await
+}
+
+laravel_tenantry::tenant_migrations!(fn member_migrations = "tests/migrations/members");
+
+/// A member, in a tenant's database.
+#[model]
+struct Member {
+    id: i64,
+    name: String,
+    #[has_many]
+    documents: HasMany<Document>,
+}
+
+/// A member's document, in a tenant's database.
+#[model]
+struct Document {
+    id: i64,
+    member_id: i64,
+    title: String,
+}
+
+/// An application in which each tenant's database has members and their documents. Its tenant
+/// databases have a prefix of their own, so they stay apart from the databases of the other tests.
+fn with_members() -> Application {
+    let provider = TenantryServiceProvider::new().tenant_database(member_migrations());
+    common::configure()
+        .with_env("TENANT_DATABASE_PREFIX", "members_")
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .refresh_database()
+        .create()
+}
+
+/// The names of the current tenant's members, and the titles of their documents.
+async fn members() -> laravel::Result<(Vec<String>, Vec<String>)> {
+    let names = Member::query().order_by(Member::id).pluck(Member::name);
+    let titles = Document::query()
+        .order_by(Document::id)
+        .pluck(Document::title);
+    Ok((names.await?, titles.await?))
+}
+
+/// A model keeps the connection that read it. So in the `run` of another tenant, each statement
+/// of a model of globex's database fails, and globex's database keeps its rows.
+#[laravel::test(app = with_members)]
+async fn a_model_of_a_tenants_database_stays_out_of_another_tenants_run(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (acme, globex) = (|| tenant_id("acme"), || tenant_id("globex"));
+    for id in [acme(), globex()] {
+        tenants::create().id(&id).await?;
+        let write = async || {
+            let member = create!(Member { name: id.as_str() }).await?;
+            create!(Document {
+                member_id: member.id,
+                title: id.as_str()
+            })
+            .await
+        };
+        run(&id, write).await?;
+    }
+    let mut member = run(globex(), || Member::query().first_or_fail()).await?;
+
+    let stopped = [
+        run(acme(), async || update!(member { name: "moved" }).await).await,
+        run(acme(), || member.clone().delete()).await,
+        run(acme(), async || member.documents().get().await.map(drop)).await,
+    ];
+    for work in stopped {
+        let error = work.expect_err("a statement of globex's model ran in acme");
+        let Some(Error::OtherTenantDatabase { tenant, other, .. }) = error.downcast_ref() else {
+            panic!("{error}");
+        };
+        assert_eq!((tenant.as_str(), other.as_str()), ("acme", "globex"));
+    }
+    let kept = |id: &str| (vec![id.to_owned()], vec![id.to_owned()]);
+    assert_eq!(run(globex(), members).await?, kept("globex"));
+    assert_eq!(run(acme(), members).await?, kept("acme"));
+
+    // A `run` of globex inside acme's `run` uses the model's connection.
+    let saved = async || update!(member { name: "renamed" }).await;
+    run(acme(), || run(globex(), saved)).await?;
+    assert_eq!(run(globex(), members).await?.0, ["renamed"]);
+    Ok(())
+}
+
+/// On SQLite, `up` and `delete` read the database of their tenant through its connection. So
+/// they work on it in `central`, and a tenant's `run` can bring up and delete another tenant.
+#[laravel::test(app = create)]
+async fn a_tenants_run_can_bring_up_and_delete_another_tenant(
+    _app: Application,
+) -> laravel::Result<()> {
+    storage::fake("local")?;
+    storage::fake("public")?;
+    let (acme, globex) = (|| tenant_id("acme"), || tenant_id("globex"));
+    tenants::create().id(acme()).await?;
+    tenants::create().id(globex()).await?;
+
+    let maintain = async || {
+        tenants::down(globex()).await?;
+        tenants::up(globex()).await?;
+        tenants::delete(globex()).await
+    };
+    run(acme(), maintain).await?;
+    assert_eq!(tenants::find(globex()).await?, None);
+    Ok(())
 }
 
 #[laravel::test(app = create)]

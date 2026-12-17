@@ -159,7 +159,7 @@ const AWAITS: &[(&str, &[&str])] = &[
     ),
     (
         "registry::build",
-        &["central(free)", "scope", "write", "destroy"],
+        &["central(free)", "scope", "write", "central(destroy)"],
     ),
     ("registry::create", &[]),
     (
@@ -168,7 +168,7 @@ const AWAITS: &[(&str, &[&str])] = &[
             "known",
             "delete_files",
             "central(remove)",
-            "destroy(set_down)",
+            "central(destroy(set_down))",
             "dispatch",
         ],
     ),
@@ -191,7 +191,10 @@ const AWAITS: &[(&str, &[&str])] = &[
         &["generation_of", "known", "register", "async", "within"],
     ),
     ("registry::set_down", &["central(update)"]),
-    ("registry::up", &["known", "when_migrated(set_down)"]),
+    (
+        "registry::up",
+        &["known", "central(when_migrated(set_down))"],
+    ),
     (
         "registry::write",
         &[

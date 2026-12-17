@@ -1,5 +1,5 @@
-//! The guard on each statement: the check of `laravel_tenantry_guard`, in the scope of the work
-//! that sends the statement.
+//! The guard on each statement: the check of `laravel_tenantry_guard`, and the check of the
+//! tenant of its connection, in the scope of the work that sends the statement.
 
 use std::fmt;
 use std::panic::Location;
@@ -48,6 +48,20 @@ pub enum TenantCondition {
     /// No condition that compares a key of a [join table](TenantTable::join) with a key of the
     /// tenant, as in raw SQL on the join table. A `belongs_to_many` writes `label_id = 'acme.01jf…'`.
     MissingKey,
+}
+
+pub(crate) fn check_connection(query: &QueryInfo) -> laravel::Result<()> {
+    let Some((tenant, other)) = tenant::in_another_tenant(&query.connection) else {
+        return Ok(());
+    };
+    let location = query.location;
+
+    Err(Error::OtherTenantDatabase {
+        tenant,
+        other,
+        location,
+    }
+    .into())
 }
 
 pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
