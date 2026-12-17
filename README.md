@@ -89,11 +89,11 @@ The tenant belongs to the work that you give to `run`, so two requests on one th
 | `by::route(name)` | The route parameter `name`, in the path or the domain of the route. |
 | `by::request_data()` | The header `X-Tenant`, then the query parameter `tenant`, then the cookie `tenant`. |
 | `by::header(name)`, `by::query(name)`, `by::cookie(name)` | One of those, with your name. |
-| `by::origin()` | The host of the `Origin` header. For a host below a central domain, the label, then the host. The host for any other host. |
+| `by::origin()` | The host of the `Origin` header. For a host below a central domain, the label, then the host. The host for any other host. A host without a tenant names no tenant, so a request from another site runs in `central`. |
 
 The host resolvers match a domain. The others read a tenant ID.
 
-- A request that names a tenant that doesn't exist gets a 404.
+- A request that names a tenant that doesn't exist gets a 404. `by::origin()` is the exception: a browser sends `Origin` with a request from any other site, so an `Origin` without a tenant names no tenant.
 - An ID with an upper case letter, such as `/ACME/projects`, names no tenant, so it gets a 404.
 - A request that names no tenant runs in `central`.
 - The central domains serve the application itself. They are the host of `APP_URL`, or the hosts in `CENTRAL_DOMAINS`, with commas between them.
@@ -418,6 +418,13 @@ An upsert finds the row that it updates by a unique key, not by `tenant_id`, and
 MySQL and MariaDB update the row of any unique key, whatever `unique_by` names, so there the guard stops each upsert on a tenant table. A replace deletes the row of any unique key, so the guard stops each one on a tenant table: `replace into`, and SQLite's `insert or replace` and `update or replace`. A stopped upsert or replace fails with `Error::Unscoped`, whose `condition` is `TenantCondition::UniqueKey` or `TenantCondition::AnyUniqueKey`. In its place, update the tenant's rows through `ours`, and insert the new ones.
 
 The guard also passes an update or delete of one row by its `id`, because that is how a model saves and deletes itself. Such an update still can't set `tenant_id`. On a table with tenant keys, it passes only a key of the current tenant, as "Tenant keys" says. The guard doesn't check statements in `central`.
+
+The guard reads the names of the tables in the SQL. SQL that runs SQL from a text can build a name that the text doesn't hold, as `'projects_' || 'archive'`, and reach the rows of each tenant. So in `run`, a statement that can run SQL from a text fails with `Error::Unchecked`, whatever its text names, when the provider names a tenant table:
+
+- On PostgreSQL: a `do` block, `prepare`, and `execute`, also in `explain` and `create table .. as`. A function that runs a query from a text, or reads a table by a name in a text: `query_to_xml`, `table_to_xml`, `cursor_to_xml`, `schema_to_xml`, `database_to_xml`, and their `_and_xmlschema` forms, `ts_stat`, `dblink`, `dblink_exec`, `dblink_open`, `dblink_send_query`, `crosstab`, `crosstab2` to `crosstab4`, and `connectby`. And a name in `U&"…"`, whose text spells it with escapes.
+- On MySQL and MariaDB: `prepare`, `execute`, and `sys.execute_prepared_stmt`.
+
+The `execute` of a trigger and of a `grant` passes, and so does a `do` of an upsert. A tenant's migrations run as the tenant, so a `do` block there fails too. Run such a statement in `central`, which the guard doesn't check. Outside both `run` and `central`, it passes.
 
 MySQL returns no inserted row, so there the framework reads a new model back by its `id`. The guard passes that read: a read of one row by its `id`, from the place in your code that inserted into the table.
 
@@ -904,6 +911,7 @@ One test waits up to 130 seconds for an unused connection to close. It runs only
 - On a table without tenant keys, an update or delete by `id` alone passes the guard. Read the model through `scope` first, or give the table tenant keys. Such an update still can't set `tenant_id`. An upsert by `id` alone fails.
 - On MySQL and MariaDB, the guard stops each upsert on a tenant table, even when each unique key of the table holds `tenant_id`. The guard reads the SQL, not the table's keys.
 - On MySQL, the guard knows the read of a new model only by its place in your code: the line and column of the insert.
+- The guard reads the names in the text of the SQL. SQL that builds a name from a text passes, unless "The guard" lists the statement or the function that runs it. That list isn't complete. A function or a procedure of your database that runs SQL from a text passes, as a PL/pgSQL function with `execute`, and so does a function of an extension that isn't in the list. Each can reach the rows of each tenant.
 - The guard doesn't see queries that you send through a database driver directly, such as `tokio-postgres`.
 - On MySQL and MariaDB, the guard doesn't read the database part of a name. So raw SQL on a tenant's connection reaches another tenant's database by its name, as in `tenant_globex.notes`. A `tenant_connection` with an account for each tenant closes that, as "A database for each tenant" says.
 - An application without `TenantryServiceProvider` has no guard. There, a query of a tenant model without `ours` reads each tenant's rows.
