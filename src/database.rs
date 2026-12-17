@@ -1,17 +1,19 @@
 //! A database of its own for each tenant.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use laravel::config::app::Environment;
 use laravel::config::database::{ConnectionConfig, Host, Source};
-use laravel::db::{self, Connection, Driver};
+use laravel::db::{self, Connection, Driver, QueryInfo};
 use laravel_tenantry_database_url::{database_of, file_stem, with_database, with_suffix};
 use tokio::sync::Mutex;
 
 use crate::migrator::{self, TenantMigrations};
-use crate::tenant::{self, Generation, Tenant};
-use crate::{Error, Tenancy};
+use crate::tenant::{self, Generation, Scope, Tenant};
+use crate::{Error, Tenancy, TenantId};
 
 pub(crate) type Resolver = Arc<dyn Fn(&Tenant) -> ConnectionConfig + Send + Sync>;
 
@@ -21,6 +23,54 @@ pub(crate) struct Database {
     pub(crate) connection: Option<Resolver>,
     pub(crate) prefix: String,
     pub(crate) max_connections: Option<u32>,
+    pub(crate) deleted: Arc<Deleted>,
+}
+
+#[derive(Default)]
+pub(crate) struct Deleted {
+    any: AtomicBool,
+    generations: RwLock<HashMap<TenantId, Vec<Option<Generation>>>>,
+}
+
+pub(crate) fn deleted(id: &TenantId, generation: Option<Generation>) {
+    let config = laravel::config();
+    let Some(database) = config
+        .get::<Tenancy>()
+        .and_then(|tenancy| tenancy.database.as_ref())
+    else {
+        return;
+    };
+    let deleted = &database.deleted;
+    let mut generations = deleted
+        .generations
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    generations.entry(id.clone()).or_default().push(generation);
+    deleted.any.store(true, Ordering::SeqCst);
+}
+
+pub(crate) fn check_deleted(deleted: &Deleted, query: &QueryInfo) -> laravel::Result<()> {
+    if !deleted.any.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let Some(Scope::Tenant(id, _, generation)) = Scope::current() else {
+        return Ok(());
+    };
+    if !tenant::is_the_connection_of(&id, &query.connection) {
+        return Ok(());
+    }
+    let generations = deleted
+        .generations
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    if generations
+        .get(&id)
+        .is_some_and(|deleted| deleted.contains(&generation))
+    {
+        return Err(Error::Deleted { id }.into());
+    }
+
+    Ok(())
 }
 
 const AN_UNUSED_CONNECTION_CLOSES_AFTER: Duration = Duration::from_secs(60);

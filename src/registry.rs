@@ -448,7 +448,9 @@ async fn integer_column(connection: &Connection, table: &TenantRows) -> laravel:
 }
 
 async fn remove(id: &TenantId) -> laravel::Result<bool> {
-    db::transaction(async |_| {
+    let removed = db::transaction(async |_| {
+        let row = || db::table("tenants").filter(col("id").eq(id.as_str()));
+        let generation = row().value::<String>("generation").await?;
         delete_rows(id).await?;
         for table in ["domains", "tenant_impersonations"] {
             db::table(table)
@@ -456,13 +458,16 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
                 .delete()
                 .await?;
         }
-        let removed = db::table("tenants")
-            .filter(col("id").eq(id.as_str()))
-            .delete()
-            .await?;
-        Ok(removed > 0)
+        let removed = row().delete().await?;
+        Ok((removed > 0).then_some(generation))
     })
-    .await
+    .await?;
+
+    let Some(generation) = removed else {
+        return Ok(false);
+    };
+    database::deleted(id, generation.map(Generation::from));
+    Ok(true)
 }
 
 /// Deletes the tenant with the ID `id`: its database, its directory on each disk, where
@@ -476,6 +481,13 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 /// for the drop and the row, so it doesn't build the database again, or bring up a tenant without
 /// one. Then it dispatches [`TenantDeleted`]. It works on the tenant's database in
 /// [`central`](crate::central), so the [`run`] of another tenant can delete it.
+///
+/// Work that started as the tenant before the delete still runs, such as a job. With a [database
+/// for each tenant](crate::TenantryServiceProvider::tenant_database), once the row is gone, each
+/// statement of that work in this process on the tenant's database fails with
+/// [`Error::Deleted`]. So it writes nothing in the database of a new tenant with the same ID. Such
+/// work in another process still reaches the database by its name. The process keeps the ID and
+/// the generation of each tenant that it deletes until it ends.
 ///
 /// A tenant table loses each row whose tenant column holds the ID. The tables go in the reverse
 /// order of the provider's calls, so a table goes after the tables that refer to it. On an integer

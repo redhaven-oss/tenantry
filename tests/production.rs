@@ -216,6 +216,48 @@ async fn delete_drops_the_database_and_a_new_tenant_starts_empty() -> laravel::R
     deployment.run(deployment.with_databases(), test).await
 }
 
+/// A run of acme that started before the delete of acme runs on. On SQLite, the delete keeps the
+/// file, and the create of a new acme builds its tables in it. On a server, the create makes a
+/// database with the same name. So each statement of the old run on the tenant's database fails,
+/// in a `run` inside it too, and the new acme reads nothing of it. Its statement on the
+/// application's database still runs.
+#[laravel::test]
+async fn a_run_that_started_before_a_delete_writes_nothing_in_the_new_tenant() -> laravel::Result<()>
+{
+    let deployment = Deployment::new("old_run");
+    let test = async |_| {
+        tenants::create().id(tenant_id("acme")).await?;
+        let (started, has_started) = tokio::sync::oneshot::channel();
+        let (go, goes) = tokio::sync::oneshot::channel::<()>();
+        let old = laravel_tenantry::spawn(run(tenant_id("acme"), async move || {
+            started.send(()).unwrap();
+            goes.await.unwrap();
+            let note = create!(Note { body: "old acme" }).await.map(drop);
+            let inner = run(tenant_id("acme"), || create!(Note { body: "inner" })).await;
+            let user = db::connection("app")?
+                .table("users")
+                .insert(values! { name: "old acme" })
+                .await;
+            Ok::<_, laravel::Error>((note, inner.map(drop), user.map(drop)))
+        }));
+        has_started.await.unwrap();
+
+        tenants::delete(tenant_id("acme")).await?;
+        tenants::create().id(tenant_id("acme")).await?;
+        go.send(()).unwrap();
+        let (note, inner, user) = old.await.expect("the old run doesn't panic")?;
+
+        assert_stopped!(Error::Deleted { .. }, [async { note }, async { inner }]);
+        user?;
+        assert_eq!(run(tenant_id("acme"), notes).await?, 0);
+        run(tenant_id("acme"), || create!(Note { body: "new acme" })).await?;
+        assert_eq!(run(tenant_id("acme"), notes).await?, 1);
+        Ok(())
+    };
+
+    deployment.run(deployment.with_databases(), test).await
+}
+
 laravel_tenantry::tenant_migrations!(fn migrations_with_owners = "tests/migrations/owning");
 
 /// On SQLite, a delete drops each table and view of the tenant's database, and the file stays:
@@ -519,7 +561,9 @@ async fn a_create_that_another_create_overtakes_says_that_the_tenant_exists() ->
 }
 
 /// The work as the tenant read its row before the delete, so its `migrate` doesn't read it again
-/// until the lock.
+/// until the lock. On SQLite, the lock reads the name of the file on the tenant's connection, and
+/// the work of the deleted tenant can't send a statement there. On a server, the lock is on another
+/// connection.
 #[laravel::test]
 async fn a_migrate_that_a_delete_overtakes_builds_no_database() -> laravel::Result<()> {
     let deployment = Deployment::new("overrun");
@@ -533,7 +577,11 @@ async fn a_migrate_that_a_delete_overtakes_builds_no_database() -> laravel::Resu
         })
         .await;
 
-        assert_stopped!(Error::UnknownTenant { .. }, [async { migrated }]);
+        if deployment.server.is_some() {
+            assert_stopped!(Error::UnknownTenant { .. }, [async { migrated }]);
+        } else {
+            assert_stopped!(Error::Deleted { .. }, [async { migrated }]);
+        }
         assert!(!deployment.left(&tenant_id("acme")).await?);
         Ok(())
     };

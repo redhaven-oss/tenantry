@@ -442,15 +442,7 @@ async fn work_whose_generation_cant_be_read_fails_and_doesnt_run(
 /// again.
 #[laravel::test(app = without_the_tenants_table)]
 async fn work_fails_until_migrate_adds_the_generation(_app: Application) -> laravel::Result<()> {
-    let connection = db::default_connection()?;
-    let of_0_7 = connection.schema().create("tenants", |table| {
-        table.string("id").primary();
-        table.json("data");
-        table.boolean("down").default(false);
-        table.timestamp("created_at").use_current();
-    });
-    of_0_7.await?;
-    central(|| db::table("tenants").insert(values! { id: "acme", data: &json!({}) })).await?;
+    let connection = acme_in_the_tenants_table_of_0_7().await?;
     let ran = AtomicBool::new(false);
 
     let error = greeting_of_acme(&ran).await.unwrap_err();
@@ -469,6 +461,55 @@ async fn work_fails_until_migrate_adds_the_generation(_app: Application) -> lara
     );
     assert!(ran.load(Ordering::SeqCst));
     Ok(())
+}
+
+/// On the `tenants` table of 0.7, a delete fails before it removes the tenant's row, and the
+/// tenant stays down. After `migrate` adds the generation, a second delete removes the tenant.
+#[laravel::test(app = without_the_tenants_table)]
+async fn a_delete_fails_until_migrate_adds_the_generation(
+    _app: Application,
+) -> laravel::Result<()> {
+    let connection = acme_in_the_tenants_table_of_0_7().await?;
+
+    let error = tenants::delete(tenant_id("acme")).await.unwrap_err();
+    assert!(format!("{error:#}").contains("generation"), "{error:#}");
+    let acme = tenants::find(tenant_id("acme")).await?;
+    assert!(acme.is_some_and(|acme| acme.down), "acme isn't down");
+
+    let migrated = connection.schema().alter("tenants", |table| {
+        table.string("generation").length(26).nullable();
+    });
+    migrated.await?;
+    tenants::delete(tenant_id("acme")).await?;
+    assert!(tenants::find(tenant_id("acme")).await?.is_none());
+    Ok(())
+}
+
+/// Makes the tables of 0.7, whose `tenants` table has no `generation` column, with acme in it.
+async fn acme_in_the_tenants_table_of_0_7() -> laravel::Result<db::Connection> {
+    let connection = db::default_connection()?;
+    let of_0_7 = connection.schema().create("tenants", |table| {
+        table.string("id").primary();
+        table.json("data");
+        table.boolean("down").default(false);
+        table.timestamp("created_at").use_current();
+    });
+    of_0_7.await?;
+    let domains = connection.schema().create("domains", |table| {
+        table.id();
+        table.string("domain").unique();
+        table.string("tenant_id").index();
+    });
+    domains.await?;
+    let impersonations = connection
+        .schema()
+        .create("tenant_impersonations", |table| {
+            table.string("token").primary();
+            table.string("tenant_id").index();
+        });
+    impersonations.await?;
+    central(|| db::table("tenants").insert(values! { id: "acme", data: &json!({}) })).await?;
+    Ok(connection)
 }
 
 /// A file where the root of the disk `blocked` needs a directory, so the disk fails.

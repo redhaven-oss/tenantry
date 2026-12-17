@@ -67,8 +67,8 @@ const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
     ("registry::find", "The read of the row: the `Known` step."),
     (
         "registry::generation_of",
-        "One read of the tenant's generation, for `key`, in the step that calls it. It changes \
-         nothing that the model keeps. Only an error of the database fails it, and then the work \
+        "One read of the tenant's generation, for `key`, in the step that calls it. A run keeps \
+         it in its `Start` step. Only an error of the database fails it, and then the work \
          doesn't run. The model has no such error.",
     ),
     (
@@ -97,6 +97,7 @@ const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
 /// list after it.
 #[expect(dead_code, reason = "tests/architecture.rs reads it")]
 const AWAITS: &[(&str, &[&str])] = &[
+    ("database::check_deleted", &[]),
     (
         "database::create",
         &["async", "statement", "found", "statement", "found", "close"],
@@ -126,6 +127,7 @@ const AWAITS: &[(&str, &[&str])] = &[
             "close",
         ],
     ),
+    ("database::deleted", &[]),
     ("database::one_at_a_time", &["work", "lock", "scope"]),
     (
         "database::prepare",
@@ -183,7 +185,13 @@ const AWAITS: &[(&str, &[&str])] = &[
     ("registry::prepare", &["generation_of", "known", "prepare"]),
     (
         "registry::remove",
-        &["transaction(Ok)", "delete_rows", "delete", "delete"],
+        &[
+            "transaction(Ok)",
+            "value",
+            "delete_rows",
+            "delete",
+            "delete",
+        ],
     ),
     ("registry::run", &["run_as"]),
     (
@@ -278,25 +286,29 @@ enum Step {
     ReadMigrations,
     /// `migrator::migrate`: runs the migrations that were pending at the read.
     RunMigrations,
-    /// `registry::write`: writes the row, which the key refuses for an ID in use. In one database,
-    /// a create starts here.
+    /// `registry::write`: writes the row, which the key refuses for an ID in use. The row gets the
+    /// create's generation. In one database, a create starts here.
     Write,
     /// `registry::run_as`: reads the tenant's generation, for `key`, and checks whether the process
-    /// has the tenant's connection.
+    /// has the tenant's connection. The work keeps the generation that it read.
     Start,
-    /// The work: a query on the tenant's tables.
+    /// The work: a query on the tenant's tables. With a database for each tenant, the statement
+    /// hook `database::check_deleted` stops it when a delete in its process removed the row of the
+    /// generation that the work read.
     Work,
     /// `registry::set_down` in `database::destroy`, inside the lock of the database: a delete
     /// takes the tenant down. A row that another delete removed takes no write.
     Down,
-    /// `database::destroy`: drops the database. On SQLite, it drops the tables.
+    /// `database::destroy`: drops the database. On SQLite, it drops the tables. The rows of work go
+    /// with them.
     Drop,
     /// `registry::remove`: removes the tenant's rows of each tenant table that its connection has,
     /// with `registry::delete_rows`, then the row, in one transaction. A tenant table that its
     /// connection doesn't have holds no rows there, and the step skips it: with a database for
     /// each tenant, such a table is in the tenant's database, and goes with the `Drop` step. A
     /// tenant table on another connection loses its rows in a statement of its own, so the model
-    /// has the tenant tables of the application's connection.
+    /// has the tenant tables of the application's connection. The transaction reads the row's
+    /// generation, and with a database for each tenant, `database::deleted` keeps it in the process.
     Remove,
     /// `database::when_migrated`: inside the lock, an up reads the migrations that ran. A
     /// database without each of them refuses the up.
@@ -321,6 +333,8 @@ struct Task {
     listener: Option<usize>,
     /// The task whose event started this listener's migrate.
     caller: Option<usize>,
+    /// The generation that a run read in its `Start` step. `None` when the tenant had no row.
+    generation: Option<usize>,
 }
 
 /// What the model keeps of one tenant.
@@ -347,6 +361,14 @@ struct Tenant {
     migrated_twice: bool,
     /// A delete returned, and no create has used the ID since.
     deleted: bool,
+    /// The generation of the row. A tenant that exists before the tasks start has generation 0. A
+    /// create gives its tenant the index of its task plus 1.
+    generation: usize,
+    /// The generations whose work wrote rows in the tenant's database, a bit for each.
+    written_by: u16,
+    /// For each process, the generations whose row a delete in it removed, a bit for each. The
+    /// process keeps them until it stops.
+    deleted_in: [u16; PROCESSES],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -392,7 +414,8 @@ impl State {
     }
 
     /// Process `process` stops. Its tasks end without their next steps. The server ends its
-    /// sessions, so its locks go, and the process that starts again has no connection.
+    /// sessions, so its locks go, and the process that starts again has no connection, and knows
+    /// no generation that it deleted.
     fn crash(&mut self, process: usize) {
         for (index, task) in self.tasks.iter_mut().enumerate() {
             if task.process != process {
@@ -409,6 +432,7 @@ impl State {
         }
         for tenant in &mut self.tenants {
             tenant.registered[process] = false;
+            tenant.deleted_in[process] = 0;
         }
         self.process_lock[process] = None;
         self.crashed = true;
@@ -525,6 +549,7 @@ impl Model for Lifecycle {
                 pending: false,
                 listener: None,
                 caller: None,
+                generation: None,
             };
             let index = tasks.len();
             tasks.push(start(
@@ -572,6 +597,9 @@ impl Model for Lifecycle {
                         }),
                         migrated_twice: false,
                         deleted: false,
+                        generation: 0,
+                        written_by: 0,
+                        deleted_in: [0; PROCESSES],
                     })
                     .collect(),
                 process_lock: [None; PROCESSES],
@@ -710,10 +738,12 @@ impl Model for Lifecycle {
                 if ok {
                     tenant.rows = true;
                     tenant.deleted = false;
+                    tenant.generation = index + 1;
                 }
                 state.finish(index, ok);
             }
             Step::Start => {
+                state.tasks[index].generation = tenant.row.then_some(tenant.generation);
                 next = if tenant.registered[process] || self.one_database() {
                     Step::Work
                 } else {
@@ -721,8 +751,14 @@ impl Model for Lifecycle {
                 };
             }
             Step::Work => {
+                let generation = task.generation;
+                let deleted = |generation| tenant.deleted_in[process] >> generation & 1 == 1;
+                let stopped = generation.is_some_and(deleted);
                 let reached = tenant.registered[process] || self.one_database();
-                let ok = reached && tenant.database == Database::Migrated;
+                let ok = reached && !stopped && tenant.database == Database::Migrated;
+                if let (true, false, Some(generation)) = (ok, self.one_database(), generation) {
+                    tenant.written_by |= 1 << generation;
+                }
                 state.finish(index, ok);
             }
             Step::Down => {
@@ -735,10 +771,14 @@ impl Model for Lifecycle {
             }
             Step::Drop => {
                 tenant.database = tenant.database.min(self.dropped());
+                tenant.written_by = 0;
                 next = Step::Remove;
             }
             Step::Remove => {
                 let ok = tenant.row;
+                if ok && !self.one_database() {
+                    tenant.deleted_in[process] |= 1 << tenant.generation;
+                }
                 tenant.row = false;
                 tenant.rows = false;
                 tenant.down = false;
@@ -792,6 +832,17 @@ impl Model for Lifecycle {
                 state.tasks.iter().all(Task::is_finished) || state.tasks.iter().any(can_step)
             }),
         ];
+        if !self.one_database() {
+            properties.push(Property::<Self>::always(
+                "no work of an old generation writes in the new tenant's database",
+                |_, state| {
+                    let of_another =
+                        |tenant: &Tenant| tenant.written_by & !(1 << tenant.generation);
+                    let old_rows = |tenant: &Tenant| tenant.row && of_another(tenant) != 0;
+                    !state.tenants.iter().any(old_rows)
+                },
+            ));
+        }
         let has = |op: Op| self.tasks.iter().any(|work| work.op == op);
         if has(Op::Create) {
             properties.push(Property::<Self>::sometimes(
@@ -834,10 +885,6 @@ fn check(driver: Driver, exists: bool, tasks: &[Work]) {
 
 /// Checks that the model breaks the property `fault`, and keeps each other one. A fault of the
 /// code that a later change fixes.
-#[expect(
-    dead_code,
-    reason = "the model knows no fault now; a fault that it finds goes in a `fault!` scenario"
-)]
 fn check_fault(driver: Driver, exists: bool, tasks: &[Work], fault: &str) {
     let model = Lifecycle {
         driver,
@@ -894,11 +941,8 @@ macro_rules! scenario {
     };
 }
 
-/// A scenario whose tasks break the property `$fault`: a fault that the code still has.
-#[expect(
-    unused_macros,
-    reason = "the model knows no fault now; a fault that it finds goes in a `fault!` scenario"
-)]
+/// A scenario whose tasks break the property `$fault`: a fault that the code still has. A model
+/// without the property keeps each property.
 macro_rules! fault {
     ($name:ident, exists: $exists:expr, $tasks:expr, $fault:literal) => {
         mod $name {
@@ -950,3 +994,23 @@ scenario!(
 scenario!(a_down_and_an_up_while_the_tenant_migrates, exists: true, [(0, Op::Down), (1, Op::Migrate), (0, Op::Up)]);
 scenario!(an_up_while_the_tenant_is_created, exists: false, [(0, Op::Create), (1, Op::Up)]);
 scenario!(an_up_while_the_tenant_is_deleted, exists: true, [(0, Op::Delete), (1, Op::Up)]);
+scenario!(
+    work_while_the_tenant_is_deleted_and_made_again,
+    exists: true,
+    [(0, Op::Delete), (0, Op::Create), (0, Op::Run)]
+);
+scenario!(
+    work_in_the_process_of_the_delete_while_another_makes_the_tenant_again,
+    exists: true,
+    [(0, Op::Delete), (1, Op::Create), (0, Op::Run)]
+);
+
+// Work in another process than the delete's keeps the generation that it read, and reaches the new
+// tenant's database by its name. The README says so in its limits. In one database, the model has
+// no such property.
+fault!(
+    work_in_another_process_than_the_delete,
+    exists: true,
+    [(0, Op::Delete), (0, Op::Create), (1, Op::Run)],
+    "no work of an old generation writes in the new tenant's database"
+);
