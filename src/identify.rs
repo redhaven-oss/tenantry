@@ -128,7 +128,9 @@ pub mod by {
     }
 
     /// The host of the `Origin` header, for an API that the tenants' sites call from a browser.
-    /// A central domain names no tenant.
+    /// For a host one level below a central domain, it reads the label, as [`subdomain`] does,
+    /// then the whole host, as [`domain`] does. It reads any other host as [`domain`] does. A
+    /// central domain names no tenant.
     #[must_use]
     pub fn origin() -> By {
         By(Source::Origin)
@@ -155,6 +157,7 @@ enum Source {
 enum Named {
     Id(String),
     Domain(Host),
+    LabelOrDomain(Host, Host),
 }
 
 impl By {
@@ -175,7 +178,7 @@ impl By {
             Source::Subdomain => of_host(&request.host(), true, false),
             Source::DomainOrSubdomain => of_host(&request.host(), true, true),
             Source::Origin => match request.header("origin").and_then(host::host_of) {
-                Some(host) => of_host(host, false, true),
+                Some(host) => Ok(of_origin(host)),
                 None => Ok(None),
             },
             Source::Route(name) => id(request.route(name).map(str::to_owned)),
@@ -194,6 +197,10 @@ impl Resolver for By {
         let tenant = match self.named(request)? {
             None => return Ok(None),
             Some(Named::Domain(domain)) => registry::for_host(&domain).await?,
+            Some(Named::LabelOrDomain(label, domain)) => match registry::for_host(&label).await? {
+                Some(tenant) => Some(tenant),
+                None => registry::for_host(&domain).await?,
+            },
             Some(Named::Id(id)) => match TenantId::new(&id) {
                 Ok(id) => registry::find(id).await?,
                 Err(_) => None,
@@ -202,6 +209,20 @@ impl Resolver for By {
 
         tenant.map(Some).ok_or_else(|| Error::Unidentified.into())
     }
+}
+
+fn of_origin(host: &str) -> Option<Named> {
+    let host = Host::of_request(host);
+    let central = host::central_domains();
+    if central.contains(&host) {
+        return None;
+    }
+
+    let label = central.iter().find_map(|central| host.label_below(central));
+    Some(match label {
+        Some(label) => Named::LabelOrDomain(label, host),
+        None => Named::Domain(host),
+    })
 }
 
 fn of_host(host: &str, subdomains: bool, domains: bool) -> Result<Option<Named>, Error> {

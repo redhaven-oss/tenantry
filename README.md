@@ -89,7 +89,7 @@ The tenant belongs to the work that you give to `run`, so two requests on one th
 | `by::route(name)` | The route parameter `name`, in the path or the domain of the route. |
 | `by::request_data()` | The header `X-Tenant`, then the query parameter `tenant`, then the cookie `tenant`. |
 | `by::header(name)`, `by::query(name)`, `by::cookie(name)` | One of those, with your name. |
-| `by::origin()` | The host of the `Origin` header. |
+| `by::origin()` | The host of the `Origin` header. For a host below a central domain, the label, then the host. The host for any other host. |
 
 The host resolvers match a domain. The others read a tenant ID.
 

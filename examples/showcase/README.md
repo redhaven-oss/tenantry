@@ -72,7 +72,7 @@ Each row names a section of Tenantry's README, the line of the showcase that use
 | `by::path()` | [app.rs:24](src/app.rs#L24), [routes/web.rs:22](src/routes/web.rs#L22) | `localhost:8000/acme/roadmap` | `roadmap.rs`: `the_path_names_the_tenant_on_the_central_host` |
 | A resolver of your own | [resolvers.rs:8](src/http/resolvers.rs#L8), [app.rs:26](src/app.rs#L26) | `GET /api/projects` on the central host, with a token from `/dashboard` | `api.rs`: `the_token_names_its_tenant` |
 | `by::header(name)` | [app.rs:29](src/app.rs#L29) | `GET /api/roadmap` with `X-Tenant: acme` | `api.rs`: `a_server_names_the_tenant_with_a_header` |
-| `by::origin()` | [app.rs:30](src/app.rs#L30) | `GET /api/roadmap` from a page of `projects.initech.localhost` | `roadmap.rs`: `a_tenant_site_reads_its_roadmap_by_its_origin` |
+| `by::origin()` | [app.rs:30](src/app.rs#L30) | `GET /api/roadmap` from a page of `acme.localhost` or `projects.initech.localhost` | `roadmap.rs`: `a_subdomain_site_reads_its_roadmap_by_its_origin`, `a_tenant_site_reads_its_roadmap_by_its_origin` |
 | `require_tenant`, `require_central` | [routes/web.rs:25](src/routes/web.rs#L25), [:48](src/routes/web.rs#L48) | `/dashboard` on the central host, and `/admin` on a tenant's host: 404 | `identification.rs` |
 | `is` | [roadmap.rs:10](src/http/handlers/roadmap.rs#L10) | `acme.localhost:8000/globex/roadmap`: 404 | `roadmap.rs`: `on_a_tenant_host_the_host_wins` |
 | **The tenants** | | | |
@@ -133,7 +133,6 @@ Each row names a section of Tenantry's README, the line of the showcase that use
 - `by::domain()` and `by::subdomain()`: `by::domain_or_subdomain()` is both, and the showcase has both kinds of host. Each alone answers the other kind with a 404.
 - `by::route(name)`: `by::path()` is `by::route("tenant")`.
 - `by::request_data()`, `by::query(name)`, and `by::cookie(name)`: a link or a cookie would choose the tenant of a request to the central host. A cookie of a subdomain can reach the central host.
-- `by::origin()` for `acme` and `globex`: it reads the host of `Origin` as a domain, so it doesn't find a tenant by its subdomain. Initech has a domain of its own.
 - `tenant_connection`: each tenant's database is on the central database's server.
 - `TenantTable::new(..)` with `column`, `key`, or `tenant_key`: the tenant table `usage_events` has the names that `tenant_table` expects.
 - `TenantKey::of`: the showcase creates each row of a tenant table in `run`.
