@@ -746,6 +746,11 @@ pub enum Error {
     ///
     /// A `table` of a tenant table in a query is such a statement too, as `.. union table boards`.
     /// Write it as a `select` with the tenant condition.
+    ///
+    /// In [`run`], a statement that can run SQL from a text is such a statement too, whatever its
+    /// text names, as a `do` block on PostgreSQL, or `prepare` on MySQL and MariaDB. The SQL that
+    /// it runs can reach each tenant table. Then `table` is the tenant table that its text names,
+    /// or else the first that the provider names.
     #[error(
         "the statement {} on the tenant table `{table}` can't be checked for a tenant; run it in \
          `laravel_tenantry::central`",
