@@ -18,7 +18,7 @@ It needs `laravel-rust` 0.3. Its tests run on PostgreSQL, MySQL, MariaDB, and SQ
 ```toml
 [dependencies]
 laravel-rust = { version = "0.3", features = ["database-postgres"] }
-laravel-tenantry = "0.9"
+laravel-tenantry = "0.10"
 ```
 
 Your application's `laravel-rust` selects the database driver: `database-postgres`, `database-mysql`, or `database-sqlite`. Tenantry uses that driver. Without one, the framework's database crate doesn't compile, and its errors don't name the cause.
@@ -631,6 +631,8 @@ Things to know:
 - Only a tenant in the `tenants` table gets a connection. `run` with any other ID opens no connection, and each query of its work on the default connection fails. `laravel_tenantry::migrate` is the exception: it builds the database of the ID that you give it.
 - One process opens as many connections to a tenant's database as to the application's own. `TENANT_DATABASE_MAX_CONNECTIONS` gives another number, 1 or more. It doesn't change a connection from `tenant_connection`. An unused connection closes after 60 seconds.
 - A process keeps a tenant's connection until it ends. After you change what `tenant_connection` reads, restart each server. When one process deletes a tenant, the other processes keep the connection, and its queries fail.
+- A model of a tenant's database belongs to the `run` that read it. It keeps the connection that read it, so its save, its delete, and the queries of its relationships go to that tenant's database. In the `run` of another tenant, each of those statements fails with `Error::OtherTenantDatabase`. Read the model again in that `run`, or work on it in a `run` of its own tenant, which can be inside the other `run`. In `central`, and outside both, its statements still go to its tenant's database.
+- Tenantry knows a tenant's connection by its name: `tenant_` and the ID, such as `tenant_acme`. `TENANT_DATABASE_PREFIX` doesn't change it. So give no other connection such a name.
 
 ## Tenant tables beside tenant databases
 

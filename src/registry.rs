@@ -301,7 +301,8 @@ async fn build(
         |error: &laravel::Error| matches!(error.downcast_ref(), Some(Error::TenantExists { .. }));
     match &built {
         Err(error) if !exists(error) => {
-            let dropped = database::destroy(unlocked, tenant, async { Ok(()) }, async { Ok(()) });
+            let dropped =
+                central(|| database::destroy(unlocked, tenant, async { Ok(()) }, async { Ok(()) }));
             if a_new_uuid && let Err(error) = dropped.await {
                 laravel::report(error);
             }
@@ -473,7 +474,8 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 /// while the database or a file stays. The rows of the tenant tables go in the transaction that
 /// removes the row, so no new tenant reads them. A [`migrate`] or an [`up`] in any process waits
 /// for the drop and the row, so it doesn't build the database again, or bring up a tenant without
-/// one. Then it dispatches [`TenantDeleted`].
+/// one. Then it dispatches [`TenantDeleted`]. It works on the tenant's database in
+/// [`central`](crate::central), so the [`run`] of another tenant can delete it.
 ///
 /// A tenant table loses each row whose tenant column holds the ID. The tables go in the reverse
 /// order of the provider's calls, so a table goes after the tables that refer to it. On an integer
@@ -507,7 +509,7 @@ pub async fn delete(id: impl Into<TenantId>) -> laravel::Result<()> {
         delete_files(&id).await?;
         central(|| remove(&id)).await
     };
-    let destroyed = database::destroy(unlocked, &tenant, set_down(&id, true), removed);
+    let destroyed = central(|| database::destroy(unlocked, &tenant, set_down(&id, true), removed));
     if !Box::pin(destroyed).await? {
         return Err(Error::UnknownTenant { id: tenant.id }.into());
     }
@@ -696,7 +698,8 @@ pub async fn down(id: impl Into<TenantId>) -> laravel::Result<()> {
 /// With a [tenant database](crate::TenantryServiceProvider::tenant_database), it takes the lock on
 /// the tenant's database, so it waits for a [`delete`] or a [`migrate`] of the tenant in any
 /// process. Inside the lock, it brings the tenant up only when the database has each tenant
-/// migration.
+/// migration. It reads the database in [`central`](crate::central), so the [`run`] of another
+/// tenant can bring it up.
 ///
 /// # Errors
 ///
@@ -709,7 +712,7 @@ pub async fn up(id: impl Into<TenantId>) -> laravel::Result<()> {
     let id = id.into();
     let tenant = known(id.clone()).await?;
 
-    database::when_migrated(unlocked, &tenant, set_down(&id, false)).await
+    central(|| database::when_migrated(unlocked, &tenant, set_down(&id, false))).await
 }
 
 async fn set_down(id: &TenantId, down: bool) -> laravel::Result<()> {

@@ -279,6 +279,10 @@ impl TenantryServiceProvider {
     /// In [`run`], the tenant's database is the default connection. So a [tenant model](TenantModel)
     /// in the application's database names the application's connection, as in
     /// `#[model(connection = "postgres")]`.
+    ///
+    /// A model of a tenant's database belongs to the `run` that read it, because it keeps the
+    /// connection that read it. In the `run` of another tenant, each of its statements fails with
+    /// [`Error::OtherTenantDatabase`].
     #[must_use]
     pub fn tenant_database(mut self, migrations: TenantMigrations) -> Self {
         self.tenancy.database = Some(Database {
@@ -407,6 +411,11 @@ impl ServiceProvider for TenantryServiceProvider {
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
+        if self.tenancy.database.is_some() {
+            app.resolve::<DatabaseManager>()
+                .await?
+                .before_executing(guard::check_connection);
+        }
         if let Some(guard) = guard::of(self.tenancy.tables.clone()) {
             app.resolve::<DatabaseManager>()
                 .await?
@@ -649,6 +658,29 @@ pub enum Error {
         table: String,
         /// The tenant column of the table, or its key.
         column: String,
+        /// Where the statement was built: a line of the application's code, or of the framework for
+        /// a function that doesn't pass on its caller, such as a model's `find`.
+        location: &'static Location<'static>,
+    },
+    /// A statement in the [`run`] of one tenant used the connection of another tenant's
+    /// [database](TenantryServiceProvider::tenant_database). A model keeps the connection that
+    /// read it. So a model read in one tenant's `run`, then saved, deleted, or followed to its
+    /// relationships in another tenant's `run`, does.
+    ///
+    /// A `run` of the model's tenant inside the other `run` uses the model's connection. So
+    /// there the model saves. In [`central`], and outside both, the statement passes.
+    #[error(
+        "the statement {} runs as the tenant `{tenant}`, on the connection of the tenant `{other}`; a model \
+         keeps the connection that read it, so a model read in a `run` of `{other}` saves, deletes, and \
+         follows its relationships in the database of `{other}`; read the model again in the `run` of \
+         `{tenant}`, or work on it in a `run` of `{other}`",
+        guard::At(.location)
+    )]
+    OtherTenantDatabase {
+        /// The tenant that the work runs as.
+        tenant: TenantId,
+        /// The tenant of the connection.
+        other: TenantId,
         /// Where the statement was built: a line of the application's code, or of the framework for
         /// a function that doesn't pass on its caller, such as a model's `find`.
         location: &'static Location<'static>,
