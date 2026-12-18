@@ -68,7 +68,7 @@ async fn a_query_without_the_tenant_is_stopped_before_the_database(
     let reached: Vec<_> = statements.lock().unwrap().drain(..).collect();
     let reached = reached
         .iter()
-        .filter(|sql| !["BEGIN", "ROLLBACK"].contains(&sql.as_str()));
+        .filter(|sql| !["BEGIN IMMEDIATE", "ROLLBACK"].contains(&sql.as_str()));
     let reached: Vec<_> = reached.map(|sql| sql.replace(['`', '"'], "")).collect();
     assert_eq!(reached, ["select users.id, users.name from users limit 1"]);
     assert_eq!(names().await?, ["Alpha", "Beta", "Gamma"]);
@@ -137,7 +137,7 @@ async fn a_tenant_model_that_the_provider_doesnt_name_is_stopped_before_the_data
     let reached: Vec<_> = statements.lock().unwrap().drain(..).collect();
     let reached = reached
         .iter()
-        .filter(|sql| !["BEGIN", "ROLLBACK"].contains(&sql.as_str()));
+        .filter(|sql| !["BEGIN IMMEDIATE", "ROLLBACK"].contains(&sql.as_str()));
     assert_eq!(reached.count(), 0);
     let error = Project::query().get().await.unwrap_err();
     assert!(
@@ -242,17 +242,20 @@ async fn the_error_of_an_unscoped_query_names_its_cause_and_its_fix(
                        `laravel_tenantry::central`";
         let (condition, at, message) = unscoped_at(Project::query().count().await, line!());
         assert_eq!(condition, TenantCondition::Missing);
-        assert_eq!(message, format!("the query at {at} {missing}"));
+        assert_eq!(
+            message,
+            format!("the query at {at} {missing}; {UPDATE_VALUES}")
+        );
         // `find` doesn't pass on its caller, so the framework gives a line of its own. The reload
-        // of a model's `update_values` comes from the same line.
+        // of a model's `update_values` comes from the line of the call, so only the error of a
+        // line of the application names its fix.
         let (condition, at, found) = unscoped(Project::find(gamma).await);
         assert_eq!(condition, TenantCondition::Missing);
         assert_ne!(at.file(), file!());
         assert_eq!(
             found,
             format!(
-                "the query of a framework function, such as a model's `get` or `find`, {missing}; \
-                 {UPDATE_VALUES}"
+                "the query of a framework function, such as a model's `get` or `find`, {missing}"
             )
         );
         Ok(())
@@ -520,13 +523,14 @@ async fn a_model_read_through_ours_saves_and_deletes_itself(
     .await
 }
 
-/// The fix that the error of a framework function's read names for a model's `update_values`.
+/// The fix that the error of a query without the tenant condition names for a model's
+/// `update_values`.
 const UPDATE_VALUES: &str = "if a model's `update_values` sent it, its update ran; update the row \
                              with `ours().filter(..).update_values(..)` in place of the model's \
                              `update_values`";
 
 /// A model's `update_values` updates its row by its key, then reloads the model by its key alone,
-/// from a line of the framework. The guard passes the update and stops the reload, so the call
+/// from the line of the call. The guard passes the update and stops the reload, so the call
 /// fails after its update ran. The update through `ours` is the way, and it reaches no row of
 /// another tenant.
 #[laravel::test(app = common::create)]
@@ -540,9 +544,8 @@ async fn a_models_update_values_fails_after_its_update_and_ours_updates_the_row(
     run(1, || async {
         let mut model = Project::ours().find_or_fail(alpha).await?;
         let renamed = model.update_values(db::values! { name: "Aleph" }).await;
-        let (condition, at, message) = unscoped(renamed);
+        let (condition, _, message) = unscoped_at(renamed, line!() - 1);
         assert_eq!(condition, TenantCondition::Missing);
-        assert_ne!(at.file(), file!());
         assert!(message.ends_with(UPDATE_VALUES), "{message}");
         assert_eq!(model.name, "Alpha");
         assert_eq!(names().await?, ["Aleph", "Beta", "Gamma"]);

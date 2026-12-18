@@ -165,7 +165,7 @@ pub(crate) fn unscoped(
                  `ours().find(id)` in place of `find(id)`, or filter it with \
                  `laravel_tenantry::scope`, or run it in `laravel_tenantry::central`"
             );
-            if !in_the_framework(location.file()) {
+            if in_the_framework(location.file()) {
                 return missing;
             }
             format!(
@@ -247,10 +247,10 @@ mod tests {
     #[test]
     fn a_file_of_a_package_of_the_framework_is_in_the_framework() {
         for file in [
-            "/home/a/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/laravel-rust-database-0.3.0/src/model/query.rs",
-            "/home/a/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/laravel-rust-0.3.0/src/testing/database.rs",
-            r"C:\Users\a\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\laravel-rust-database-0.3.0\src\model\query.rs",
-            "laravel-rust-database-0.3.0/src/model/query.rs",
+            "/home/a/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/laravel-rust-database-0.4.0/src/model/query.rs",
+            "/home/a/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/laravel-rust-0.4.0/src/testing/database.rs",
+            r"C:\Users\a\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\laravel-rust-database-0.4.0\src\model\query.rs",
+            "laravel-rust-database-0.4.0/src/model/query.rs",
             "vendor/laravel-rust-database/src/model/query.rs",
             "vendor/laravel-rust/src/testing/database.rs",
             "/home/a/.cargo/git/checkouts/rust-framework-5f1c2a9b3d4e6f70/6b8dcc1/crates/database/src/model/query.rs",
