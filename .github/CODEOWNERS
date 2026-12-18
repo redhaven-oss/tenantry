@@ -1,5 +1,9 @@
-# The files that hold the rules of the crate, and the checks that run them. A pull request that
-# changes one asks its owner for a review, so a rule doesn't loosen in the change that breaks it.
+# The owner reviews each pull request. A pull request of another person merges only after the
+# owner approves it. The last line that matches a file names its owner, so this line is first.
+*                             @therecluse26
+
+# The files that hold the rules of the crate, and the checks that run them. The `rules` job of CI
+# warns on a pull request that changes one, so a rule doesn't loosen in the change that breaks it.
 
 # Lints, bans, and the lint list of the library, which each crate of crates/ repeats.
 /clippy.toml                  @therecluse26
