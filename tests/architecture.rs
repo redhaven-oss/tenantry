@@ -497,11 +497,11 @@ fn the_crates_of_crates_keep_the_framework_out() {
         for dependency in krate
             .dependencies
             .iter()
-            .filter(|name| name.starts_with("laravel"))
+            .filter(|name| name.starts_with("laravel") || name.starts_with("redhaven"))
         {
             broken.push(format!(
                 "crates/{}/Cargo.toml depends on `{dependency}`. A crate of crates/ knows nothing \
-                 of tenants or of the framework. Pass it what it needs from src/, or move the \
+                 of tenants, of the framework, or of the other crates of Tenantry. Pass it what it needs from src/, or move the \
                  code that needs `{dependency}` to src/.",
                 krate.folder,
             ));
