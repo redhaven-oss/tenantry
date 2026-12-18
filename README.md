@@ -18,12 +18,12 @@ It needs `laravel-rust` 0.4. Its tests run on PostgreSQL, MySQL, MariaDB, and SQ
 ```toml
 [dependencies]
 laravel-rust = { version = "0.4", features = ["database-postgres"] }
-redhaven-tenantry = "0.11"
+redhaven-tenantry = "0.12"
 ```
 
 Your application's `laravel-rust` selects the database driver: `database-postgres`, `database-mysql`, or `database-sqlite`. Tenantry uses that driver. Without one, the framework's database crate doesn't compile, and its errors don't name the cause.
 
-Tenantry 0.11 needs `laravel-rust` 0.4, and Tenantry 0.10 needs `laravel-rust` 0.3. With the other version in your application, Cargo builds both versions of the framework, one without a driver, and the build fails with those errors.
+Tenantry 0.12 needs `laravel-rust` 0.4. With another version in your application, Cargo builds both versions of the framework, one without a driver, and the build fails with those errors.
 
 Tenantry brings its own crates with it, such as `redhaven-tenantry-guard` and `redhaven-tenantry-macros`. Don't add them to your `Cargo.toml`.
 
