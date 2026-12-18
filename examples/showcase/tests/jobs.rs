@@ -7,7 +7,7 @@ use app::testing::{id, tenant, url};
 use laravel::model::create;
 use laravel::testing::prelude::*;
 use laravel::{broadcast, mail, storage};
-use laravel_tenantry::run;
+use redhaven_tenantry::run;
 
 async fn project_with_a_member() -> laravel::Result<(User, Project)> {
     tenant("acme").await?;

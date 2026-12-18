@@ -2335,47 +2335,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "laravel-tenantry"
-version = "0.11.0"
-dependencies = [
- "form_urlencoded",
- "inventory",
- "laravel-rust",
- "laravel-tenantry-database-url",
- "laravel-tenantry-guard",
- "laravel-tenantry-host",
- "laravel-tenantry-macros",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "laravel-tenantry-database-url"
-version = "0.11.0"
-
-[[package]]
-name = "laravel-tenantry-guard"
-version = "0.11.0"
-dependencies = [
- "sqlparser",
-]
-
-[[package]]
-name = "laravel-tenantry-host"
-version = "0.11.0"
-
-[[package]]
-name = "laravel-tenantry-macros"
-version = "0.11.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "laravel-vite-rust"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2978,6 +2937,47 @@ version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76009fbe0614077fc1a2ce255e3a1881a2e3a3527097d5dc6d8212c585e7e38b"
 dependencies = [
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "redhaven-tenantry"
+version = "0.11.0"
+dependencies = [
+ "form_urlencoded",
+ "inventory",
+ "laravel-rust",
+ "redhaven-tenantry-database-url",
+ "redhaven-tenantry-guard",
+ "redhaven-tenantry-host",
+ "redhaven-tenantry-macros",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "redhaven-tenantry-database-url"
+version = "0.11.0"
+
+[[package]]
+name = "redhaven-tenantry-guard"
+version = "0.11.0"
+dependencies = [
+ "sqlparser",
+]
+
+[[package]]
+name = "redhaven-tenantry-host"
+version = "0.11.0"
+
+[[package]]
+name = "redhaven-tenantry-macros"
+version = "0.11.0"
+dependencies = [
+ "proc-macro2",
  "quote",
  "syn 2.0.119",
 ]
@@ -3647,7 +3647,7 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "laravel-rust",
- "laravel-tenantry",
+ "redhaven-tenantry",
  "serde",
  "serde_json",
  "sha2 0.10.9",

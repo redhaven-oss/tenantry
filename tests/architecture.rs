@@ -29,27 +29,27 @@ const SURFACES: [(&str, &[&str], &str); 10] = [
     (
         "sqlparser",
         &[],
-        "Only the crate `laravel-tenantry-guard` parses SQL. Ask its `Guard` instead of parsing \
+        "Only the crate `redhaven-tenantry-guard` parses SQL. Ask its `Guard` instead of parsing \
          the SQL again.",
     ),
     (
-        "laravel_tenantry_guard",
+        "redhaven_tenantry_guard",
         &["guard"],
         "`src/guard.rs` is the one way in to the guard crate. Add what you need there.",
     ),
     (
-        "laravel_tenantry_host",
+        "redhaven_tenantry_host",
         &["host"],
         "`src/host.rs` is the one way in to the host crate. Use `crate::host`.",
     ),
     (
-        "laravel_tenantry_macros",
+        "redhaven_tenantry_macros",
         &["migrator", "model"],
         "`src/model.rs` is the way in to the attributes of tenant models, and `src/migrator.rs` \
          to `tenant_migrations!`. Re-export what you need in one of them.",
     ),
     (
-        "laravel_tenantry_database_url",
+        "redhaven_tenantry_database_url",
         &["database"],
         "Only `src/database.rs` builds the URLs of databases. Add what you need there.",
     ),
@@ -513,14 +513,14 @@ fn the_crates_of_crates_keep_the_framework_out() {
 
 #[test]
 fn each_crate_of_crates_says_that_it_is_internal() {
-    const INTERNAL: &str = "Internal to laravel-tenantry, and not for direct use";
-    const DOCS: &str = "Internal to `laravel-tenantry`, and not for direct use";
+    const INTERNAL: &str = "Internal to redhaven-tenantry, and not for direct use";
+    const DOCS: &str = "Internal to `redhaven-tenantry`, and not for direct use";
     const README: [&str; 2] = [
-        "is internal to [`laravel-tenantry`]",
+        "is internal to [`redhaven-tenantry`]",
         "Don't add it to your `Cargo.toml`",
     ];
     const WARNING: &str = "This crate is internal to \
-        [`laravel-tenantry`](https://crates.io/crates/laravel-tenantry). Don't add it to your \
+        [`redhaven-tenantry`](https://crates.io/crates/redhaven-tenantry). Don't add it to your \
         `Cargo.toml`.";
     let mut broken = Vec::new();
     for krate in crates() {
@@ -560,14 +560,14 @@ fn each_crate_of_crates_says_that_it_is_internal() {
             broken.push(format!(
                 "The first paragraph of the docs of crates/{folder}/src/lib.rs doesn't say \
                  \"{DOCS}\". Start the `//!` docs with it, and say that an application adds \
-                 `laravel-tenantry`.",
+                 `redhaven-tenantry`.",
             ));
         }
     }
 
     assert!(
         broken.is_empty(),
-        "\nAn application adds `laravel-tenantry` alone, so each crate of crates/ says that it is \
+        "\nAn application adds `redhaven-tenantry` alone, so each crate of crates/ says that it is \
          internal, on crates.io and on docs.rs:\n{}\n",
         broken.join("\n"),
     );

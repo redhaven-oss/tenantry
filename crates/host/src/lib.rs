@@ -1,10 +1,10 @@
-//! Internal to `laravel-tenantry`, and not for direct use. An application adds `laravel-tenantry`,
+//! Internal to `redhaven-tenantry`, and not for direct use. An application adds `redhaven-tenantry`,
 //! and it brings this crate with it.
 //!
 //! The hosts of requests, and the domains that serve tenants or the application itself.
 //!
 //! The crate knows the text of hosts and URLs, and nothing of tenants or of the framework. So the
-//! compiler keeps the rest of `laravel-tenantry` out of it.
+//! compiler keeps the rest of `redhaven-tenantry` out of it.
 
 #![warn(
     missing_docs,

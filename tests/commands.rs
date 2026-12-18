@@ -8,7 +8,7 @@ use laravel::db::{self, seeder, values};
 use laravel::foundation::ApplicationBuilder;
 use laravel::model::create;
 use laravel::testing::prelude::*;
-use laravel_tenantry::{Tenant, TenantryServiceProvider, central, run, tenants};
+use redhaven_tenantry::{Tenant, TenantryServiceProvider, central, run, tenants};
 use serde_json::json;
 
 #[seeder]

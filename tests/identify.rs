@@ -9,7 +9,7 @@ use laravel::http::middleware::Throttle;
 use laravel::prelude::*;
 use laravel::session::StartSession;
 use laravel::testing::prelude::*;
-use laravel_tenantry::{
+use redhaven_tenantry::{
     Resolver, Tenant, TenantId, TenantryServiceProvider, by, central, id, require_central,
     require_tenant, tenant, tenants, throttle,
 };
@@ -586,7 +586,7 @@ async fn a_tenant_that_is_down_gets_a_503(app: Application) -> laravel::Result<(
     app.get("http://app.test/whoami").await.assert_ok();
     // Jobs and commands still reach the tenant.
     assert_eq!(
-        laravel_tenantry::run(tenant_id("acme"), async || Ok(whoami().await)).await?,
+        redhaven_tenantry::run(tenant_id("acme"), async || Ok(whoami().await)).await?,
         "acme"
     );
     assert!(tenants::find_or_fail(tenant_id("acme")).await?.down);

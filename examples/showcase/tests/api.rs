@@ -5,7 +5,7 @@ use app::models::{Project, User};
 use app::testing::{central_url, id, tenant, url};
 use laravel::model::create;
 use laravel::testing::prelude::*;
-use laravel_tenantry::run;
+use redhaven_tenantry::run;
 
 /// Gives a user of `tenant` the API token `<tenant>.secret`, and returns it.
 async fn token(tenant: &str) -> laravel::Result<String> {

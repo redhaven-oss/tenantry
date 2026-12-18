@@ -9,7 +9,7 @@ use crate::models::User;
 /// Makes the user a new API token, for the tenant's API. The page shows it once.
 pub async fn store(Authenticated(mut user): Authenticated<User>) -> laravel::Result<Redirect> {
     // `ByApiToken` reads the tenant from the token.
-    let token = format!("{}.{}", laravel_tenantry::id::<String>()?, laravel::str::random(40));
+    let token = format!("{}.{}", redhaven_tenantry::id::<String>()?, laravel::str::random(40));
     update!(user {
         api_token: Some(ApiTokens::hash(&token))
     })

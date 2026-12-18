@@ -8,7 +8,7 @@ use std::time::Duration;
 use laravel::config::app::Environment;
 use laravel::config::database::{ConnectionConfig, Host, Source};
 use laravel::db::{self, Connection, Driver, QueryInfo};
-use laravel_tenantry_database_url::{database_of, file_stem, with_database, with_suffix};
+use redhaven_tenantry_database_url::{database_of, file_stem, with_database, with_suffix};
 use tokio::sync::Mutex;
 
 use crate::migrator::{self, TenantMigrations};

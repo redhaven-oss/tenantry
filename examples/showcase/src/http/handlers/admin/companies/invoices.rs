@@ -1,6 +1,6 @@
 use laravel::inertia;
 use laravel::prelude::*;
-use laravel_tenantry::{TenantId, tenants};
+use redhaven_tenantry::{TenantId, tenants};
 
 use crate::billing;
 

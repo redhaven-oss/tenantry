@@ -1,5 +1,5 @@
 use laravel::inertia::{self, Page, props};
-use laravel_tenantry::{Ours, TenantModel};
+use redhaven_tenantry::{Ours, TenantModel};
 
 use crate::models::{Invoice, InvoiceLine};
 

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 
 use laravel::db::{self, Connection, Driver, Transaction};
-pub use laravel_tenantry_macros::tenant_migrations;
+pub use redhaven_tenantry_macros::tenant_migrations;
 
 /// The tenant migrations of an application, which build the database of each tenant.
 ///
@@ -44,7 +44,7 @@ impl TenantMigrations {
     /// Adds the migrations of another set, such as the tenant migrations of a package.
     ///
     /// ```
-    /// use laravel_tenantry::TenantMigrations;
+    /// use redhaven_tenantry::TenantMigrations;
     ///
     /// let mut migrations = TenantMigrations::default();
     /// migrations.add(TenantMigrations::default());

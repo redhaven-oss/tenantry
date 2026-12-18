@@ -25,7 +25,7 @@ use laravel::event::Event;
 use laravel::model::{create, model};
 use laravel::prelude::*;
 use laravel::testing::prelude::*;
-use laravel_tenantry::{
+use redhaven_tenantry::{
     Error, TenantEntered, TenantId, TenantryServiceProvider, by, central, id, migrate, run, scope,
     tenants,
 };
@@ -229,7 +229,7 @@ async fn a_run_that_started_before_a_delete_writes_nothing_in_the_new_tenant() -
         tenants::create().id(tenant_id("acme")).await?;
         let (started, has_started) = tokio::sync::oneshot::channel();
         let (go, goes) = tokio::sync::oneshot::channel::<()>();
-        let old = laravel_tenantry::spawn(run(tenant_id("acme"), async move || {
+        let old = redhaven_tenantry::spawn(run(tenant_id("acme"), async move || {
             started.send(()).unwrap();
             goes.await.unwrap();
             let note = create!(Note { body: "old acme" }).await.map(drop);
@@ -258,7 +258,7 @@ async fn a_run_that_started_before_a_delete_writes_nothing_in_the_new_tenant() -
     deployment.run(deployment.with_databases(), test).await
 }
 
-laravel_tenantry::tenant_migrations!(fn migrations_with_owners = "tests/migrations/owning");
+redhaven_tenantry::tenant_migrations!(fn migrations_with_owners = "tests/migrations/owning");
 
 /// On SQLite, a delete drops each table and view of the tenant's database, and the file stays:
 /// another process still has it open. The database has a row that another row refers to, a view,
@@ -1072,7 +1072,7 @@ async fn a_delete_in_one_database_that_loses_the_database_keeps_each_row_or_none
 }
 
 /// A tenant model on a connection that isn't the application's.
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model(connection = "archive")]
 struct Archived {
     id: i64,
@@ -1128,11 +1128,11 @@ async fn a_delete_removes_the_rows_of_a_tenant_model_on_another_connection() -> 
     deployment.run(app, test).await
 }
 
-laravel_tenantry::tenant_migrations!(fn migrations_with_own_rows = "tests/migrations/own_rows");
+redhaven_tenantry::tenant_migrations!(fn migrations_with_own_rows = "tests/migrations/own_rows");
 
 /// A tenant model whose table only the tenants' databases have. It names no connection, so as a
 /// tenant it reads the tenant's database.
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model]
 struct OwnRow {
     id: i64,
@@ -1378,7 +1378,7 @@ async fn whoami() -> String {
 
 /// Writes a note with the tenant's ID, in work that the request spawns.
 async fn store_note() -> laravel::Result<String> {
-    let note = laravel_tenantry::spawn(async {
+    let note = redhaven_tenantry::spawn(async {
         create!(Note {
             body: id::<String>()?
         })

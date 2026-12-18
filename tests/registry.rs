@@ -14,7 +14,7 @@ use laravel::model::create;
 use laravel::str::Uuid;
 use laravel::testing::prelude::*;
 use laravel::{cache, event, storage};
-use laravel_tenantry::{
+use redhaven_tenantry::{
     Error, Tenant, TenantCreated, TenantDeleted, TenantEntered, TenantId, TenantModel, TenantTable,
     TenantUpdated, TenantryServiceProvider, by, central, key, migrate, path, run, scope, tenant,
     tenants,
@@ -589,7 +589,7 @@ fn with_tenant_tables() -> Application {
 /// Writes a row of each tenant table for the current tenant, with its ID as the name. An integer
 /// tenant column takes only an ID that is an integer as Rust writes it.
 async fn write_rows() -> laravel::Result<()> {
-    let name: String = laravel_tenantry::id()?;
+    let name: String = redhaven_tenantry::id()?;
     if let Ok(team_id) = name.parse::<i64>()
         && team_id.to_string() == name
     {

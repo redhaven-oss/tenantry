@@ -7,7 +7,7 @@ use crate::models::Project;
 
 pub async fn store(project: Project) -> laravel::Result<Redirect> {
     ExportTasks {
-        tenant_id: laravel_tenantry::id()?,
+        tenant_id: redhaven_tenantry::id()?,
         project_id: project.id,
     }
     .dispatch()

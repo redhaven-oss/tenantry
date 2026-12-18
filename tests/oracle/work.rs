@@ -16,7 +16,7 @@ use laravel::db::{self, IntoCondition, Values};
 use laravel::model::{create, row, update};
 use laravel::prelude::*;
 use laravel::testing::prelude::*;
-use laravel_tenantry::{TenantKey, TenantModel, central, run};
+use redhaven_tenantry::{TenantKey, TenantModel, central, run};
 
 use super::known::Finding;
 use super::models::{Document, Label, Member, Note, Reply, Ticket};
@@ -473,7 +473,7 @@ impl fmt::Display for Op {
                 "{}: create!(ticket.notes() {{ body }})",
                 central_model(key, "Ticket")
             ),
-            Self::Spawn => write!(formatter, "laravel_tenantry::spawn(Ticket::ours().get())"),
+            Self::Spawn => write!(formatter, "redhaven_tenantry::spawn(Ticket::ours().get())"),
             Self::Show(key) => write!(formatter, "GET /oracle/tickets/{}", key.key),
             Self::ShowReplies(key) => write!(formatter, "GET /oracle/tickets/{}/replies", key.key),
             Self::Touch(key) => write!(formatter, "GET /oracle/tickets/{}/touch", key.key),
@@ -574,7 +574,7 @@ fn all<T: Texts>(models: &[T]) -> Vec<String> {
 /// it changes the row again.
 fn mark(kind: &str) -> laravel::Result<String> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let tenant: String = laravel_tenantry::id()?;
+    let tenant: String = redhaven_tenantry::id()?;
     Ok(format!(
         "{tenant}|{kind}|w{}",
         NEXT.fetch_add(1, Ordering::Relaxed)
@@ -623,7 +623,7 @@ async fn build(built: Built) -> laravel::Result<Box<dyn Run>> {
 
 /// The first ticket of the current tenant, or of any tenant outside each.
 async fn first_ticket() -> laravel::Result<Ticket> {
-    if laravel_tenantry::id::<String>().is_ok() {
+    if redhaven_tenantry::id::<String>().is_ok() {
         Ticket::ours().first_or_fail().await
     } else {
         central(|| Ticket::query().first_or_fail()).await
@@ -632,7 +632,7 @@ async fn first_ticket() -> laravel::Result<Ticket> {
 
 /// The first label of the current tenant, or of any tenant outside each.
 async fn first_label() -> laravel::Result<Label> {
-    if laravel_tenantry::id::<String>().is_ok() {
+    if redhaven_tenantry::id::<String>().is_ok() {
         Label::ours().first_or_fail().await
     } else {
         central(|| Label::query().first_or_fail()).await
@@ -951,14 +951,14 @@ impl Op {
                 let tickets = central
                     .table("oracle_tickets")
                     .select(["id", "tenant_id", "subject"])
-                    .filter(laravel_tenantry::scope(db::col("tenant_id")));
+                    .filter(redhaven_tenantry::scope(db::col("tenant_id")));
                 central
                     .table("oracle_labels")
                     .insert_using(["id", "tenant_id", "name"], tickets)
                     .await?;
                 Vec::new()
             }
-            Self::Spawn => laravel_tenantry::spawn(async { Ticket::ours().get().await })
+            Self::Spawn => redhaven_tenantry::spawn(async { Ticket::ours().get().await })
                 .await
                 .map_err(|error| laravel::Error::msg(error.to_string()))?
                 .map(|tickets| all(&tickets))?,
@@ -1013,21 +1013,21 @@ pub fn routes(route: &mut Router) {
     route.get("/oracle/labels/{label}/tickets", label_tickets);
 }
 
-async fn show(ticket: laravel_tenantry::Ours<Ticket>) -> String {
+async fn show(ticket: redhaven_tenantry::Ours<Ticket>) -> String {
     ticket.texts().join(" ")
 }
 
-async fn replies(ticket: laravel_tenantry::Ours<Ticket>) -> laravel::Result<String> {
+async fn replies(ticket: redhaven_tenantry::Ours<Ticket>) -> laravel::Result<String> {
     Ok(all(&ticket.replies().get().await?).join(" "))
 }
 
-async fn touch(ticket: laravel_tenantry::Ours<Ticket>) -> laravel::Result<String> {
+async fn touch(ticket: redhaven_tenantry::Ours<Ticket>) -> laravel::Result<String> {
     let mut ticket = ticket.into_inner();
     let body = mark("touch")?;
     update!(ticket { body: body }).await?;
     Ok(ticket.texts().join(" "))
 }
 
-async fn label_tickets(label: laravel_tenantry::Ours<Label>) -> laravel::Result<String> {
+async fn label_tickets(label: redhaven_tenantry::Ours<Label>) -> laravel::Result<String> {
     Ok(all(&label.tickets().get().await?).join(" "))
 }

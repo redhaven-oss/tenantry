@@ -1,11 +1,11 @@
-//! Internal to `laravel-tenantry`, and not for direct use. An application adds `laravel-tenantry`,
+//! Internal to `redhaven-tenantry`, and not for direct use. An application adds `redhaven-tenantry`,
 //! and it brings this crate with it.
 //!
-//! The database URLs of `laravel-tenantry`. A tenant's database has the URL of the application's
+//! The database URLs of `redhaven-tenantry`. A tenant's database has the URL of the application's
 //! own database, with another database in it.
 //!
 //! The crate knows the text of URLs, and nothing of tenants or of the framework. So the compiler
-//! keeps the rest of `laravel-tenantry` out of it.
+//! keeps the rest of `redhaven-tenantry` out of it.
 
 #![warn(
     missing_docs,

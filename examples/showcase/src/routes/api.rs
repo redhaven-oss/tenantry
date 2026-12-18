@@ -1,6 +1,6 @@
 use laravel::auth::Authenticate;
 use laravel::prelude::*;
-use laravel_tenantry::require_tenant;
+use redhaven_tenantry::require_tenant;
 
 use crate::http::guards::ApiTokens;
 use crate::http::handlers::api;

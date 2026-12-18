@@ -5,7 +5,7 @@ use app::models::{Project, User};
 use app::testing::{central_url, id, tenant, url};
 use laravel::storage;
 use laravel::testing::prelude::*;
-use laravel_tenantry::{central, run, tenants};
+use redhaven_tenantry::{central, run, tenants};
 
 async fn admin() -> laravel::Result<User> {
     // Outside a tenant, the default connection is the central database.
@@ -197,7 +197,7 @@ async fn the_admin_deletes_a_company_with_its_rows_and_files(app: Application) -
     let acme = tenant("acme").await?;
     run(id("acme"), async || {
         app::usage::record("task.created").await?;
-        storage::put(&laravel_tenantry::path("notes.txt"), "hello").await
+        storage::put(&redhaven_tenantry::path("notes.txt"), "hello").await
     })
     .await?;
     app::billing::issue(&acme).await?;

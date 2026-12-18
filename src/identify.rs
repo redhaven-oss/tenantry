@@ -16,7 +16,7 @@ use crate::{Error, Tenancy, Tenant, TenantId, central};
 ///
 /// ```no_run
 /// use laravel::http::Request;
-/// use laravel_tenantry::{Resolver, Tenant, tenants};
+/// use redhaven_tenantry::{Resolver, Tenant, tenants};
 ///
 /// struct ByApiKey;
 ///
@@ -29,7 +29,7 @@ use crate::{Error, Tenancy, Tenant, TenantId, central};
 ///             return Ok(None);
 ///         };
 ///
-///         tenants::find_or_fail(tenant.parse::<laravel_tenantry::TenantId>()?).await.map(Some)
+///         tenants::find_or_fail(tenant.parse::<redhaven_tenantry::TenantId>()?).await.map(Some)
 ///     }
 /// }
 /// ```
@@ -321,7 +321,7 @@ pub async fn require_tenant(request: Request, next: Next) -> laravel::Result<Res
 ///
 /// route
 ///     .post("/uploads", store)
-///     .middleware(laravel_tenantry::throttle("uploads", Throttle::per_minute(60)));
+///     .middleware(redhaven_tenantry::throttle("uploads", Throttle::per_minute(60)));
 /// # }
 /// ```
 ///

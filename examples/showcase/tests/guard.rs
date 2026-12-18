@@ -7,7 +7,7 @@ use app::testing::{id, tenant};
 use laravel::db::{self, col};
 use laravel::model::{create, update};
 use laravel::prelude::*;
-use laravel_tenantry::{Error, TenantCondition, TenantModel, central, run, tenants};
+use redhaven_tenantry::{Error, TenantCondition, TenantModel, central, run, tenants};
 
 fn tenantry(error: &laravel::Error) -> &Error {
     error.downcast_ref::<Error>().expect("a Tenantry error")
@@ -53,7 +53,7 @@ async fn a_query_of_a_tenant_table_without_a_model_needs_scope(_app: Application
     let count = run(id("acme"), async || {
         db::connection("central")?
             .table("usage_events")
-            .filter(laravel_tenantry::scope(col("tenant_id")))
+            .filter(redhaven_tenantry::scope(col("tenant_id")))
             .count()
             .await
     })
@@ -67,10 +67,10 @@ async fn a_query_of_a_tenant_table_without_a_model_needs_scope(_app: Application
 async fn the_tenant_condition_under_or_is_stopped(_app: Application) -> laravel::Result<()> {
     invoice_of("acme").await?;
 
-    // `Invoice::scope()` has no `|`, so this needs the condition of `laravel_tenantry::scope`.
+    // `Invoice::scope()` has no `|`, so this needs the condition of `redhaven_tenantry::scope`.
     let error = run(id("acme"), || {
         Invoice::query()
-            .filter(laravel_tenantry::scope(Invoice::tenant_id) | Invoice::paid.eq(true))
+            .filter(redhaven_tenantry::scope(Invoice::tenant_id) | Invoice::paid.eq(true))
             .get()
     })
     .await

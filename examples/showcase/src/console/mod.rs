@@ -1,6 +1,6 @@
 use laravel::console::{Console, command};
 use laravel::model::create;
-use laravel_tenantry::{TenantId, central, run, tenants};
+use redhaven_tenantry::{TenantId, central, run, tenants};
 use serde_json::json;
 
 use crate::billing;

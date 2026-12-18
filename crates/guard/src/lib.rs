@@ -1,13 +1,13 @@
-//! Internal to `laravel-tenantry`, and not for direct use. An application adds `laravel-tenantry`,
+//! Internal to `redhaven-tenantry`, and not for direct use. An application adds `redhaven-tenantry`,
 //! and it brings this crate with it.
 //!
-//! The SQL check of `laravel-tenantry`. It stops a statement on a tenant table unless the
+//! The SQL check of `redhaven-tenantry`. It stops a statement on a tenant table unless the
 //! statement filters on the tenant, a statement that names another tenant, and an update that sets
 //! the tenant column. In a tenant, it stops a statement that can run SQL from a text too, whatever
 //! its text names. It also finds a statement that moves its connection to another database.
 //!
 //! The crate knows SQL, the tenant tables, and the ID of the current tenant, and nothing else of
-//! tenants or of the framework. So the compiler keeps the rest of `laravel-tenantry` out of it.
+//! tenants or of the framework. So the compiler keeps the rest of `redhaven-tenantry` out of it.
 
 #![warn(
     missing_docs,
@@ -62,7 +62,7 @@ pub enum Driver {
 /// names others:
 ///
 /// ```
-/// use laravel_tenantry_guard::TenantTable;
+/// use redhaven_tenantry_guard::TenantTable;
 ///
 /// TenantTable::new("documents").column("team_id").key("uuid");
 /// ```
@@ -100,7 +100,7 @@ impl TenantTable {
     /// sets one of `keys` is stopped.
     ///
     /// ```
-    /// use laravel_tenantry_guard::TenantTable;
+    /// use redhaven_tenantry_guard::TenantTable;
     ///
     /// TenantTable::join("label_ticket", ["label_id", "ticket_id"]);
     /// ```

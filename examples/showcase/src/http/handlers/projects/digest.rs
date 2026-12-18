@@ -7,7 +7,7 @@ use crate::models::Project;
 pub async fn store(project: Project) -> laravel::Result<Redirect> {
     // A job doesn't get the tenant of the code that dispatches it, so it carries the tenant's ID.
     SendProjectDigest {
-        tenant_id: laravel_tenantry::id()?,
+        tenant_id: redhaven_tenantry::id()?,
         project_id: project.id,
     }
     .dispatch()

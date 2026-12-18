@@ -94,7 +94,7 @@ Each row names a section of Tenantry's README, the line of the showcase that use
 | `ours` | [invoices.rs:9](src/http/handlers/invoices.rs#L9) | `/invoices` | `invoices.rs`: `a_tenant_lists_only_its_invoices` |
 | `scope` | [usage.rs:38](src/usage.rs#L38) | The usage on `/dashboard` | `guard.rs`: `a_query_of_a_tenant_table_without_a_model_needs_scope` |
 | A relationship's `filter = M::scope()` | [models/invoice.rs:24](src/models/invoice.rs#L24), [:52](src/models/invoice.rs#L52) | The lines on `/invoices/<key>` | `invoices.rs`: `ours_finds_an_invoice_by_its_key` |
-| `#[laravel_tenantry::hooks]` | [models/invoice.rs:28](src/models/invoice.rs#L28) | The invoice number, such as `acme-2026-12` | `invoices.rs`: `an_invoice_gets_its_tenant_and_a_key_of_its_tenant` |
+| `#[redhaven_tenantry::hooks]` | [models/invoice.rs:28](src/models/invoice.rs#L28) | The invoice number, such as `acme-2026-12` | `invoices.rs`: `an_invoice_gets_its_tenant_and_a_key_of_its_tenant` |
 | The guard | [guard tests](tests/guard.rs#L23) | Each test of `guard.rs` | `guard.rs` |
 | `Ours<M>` | [invoices.rs:16](src/http/handlers/invoices.rs#L16) | `/invoices/<key of another tenant>`: 404 | `invoices.rs`: `ours_finds_an_invoice_by_its_key` |
 | `TenantKey` | [models/invoice.rs:11](src/models/invoice.rs#L11) | The key in `/invoices/acme.01..` | `guard.rs`: `a_key_of_another_tenant_is_stopped` |
@@ -102,7 +102,7 @@ Each row names a section of Tenantry's README, the line of the showcase that use
 | **A database for each tenant** | | | |
 | `tenant_migrations!`, `tenant_database` | [app.rs:11](src/app.rs#L11), [:32](src/app.rs#L32) | `database/migrations/tenant` | `projects.rs`: `each_tenant_sees_only_its_own_database` |
 | Sessions and the cache in the tenant's database | [tenant migrations](database/migrations/tenant) | Log in on `acme.localhost`, then open `globex.localhost` | `sessions.rs`: `a_session_of_one_tenant_is_a_guest_on_another` |
-| `laravel_tenantry::migrate` | [admin/companies/migrations.rs:7](src/http/handlers/admin/companies/migrations.rs#L7) | "Run its pending migrations" on `/admin/companies/acme` | `admin.rs`: `the_admin_migrates_a_company` |
+| `redhaven_tenantry::migrate` | [admin/companies/migrations.rs:7](src/http/handlers/admin/companies/migrations.rs#L7) | "Run its pending migrations" on `/admin/companies/acme` | `admin.rs`: `the_admin_migrates_a_company` |
 | **Tenant tables beside tenant databases** | | | |
 | `#[model(connection = "central")]` | [models/invoice.rs:9](src/models/invoice.rs#L9), [usage.rs:19](src/usage.rs#L19) | `/invoices` on a tenant's host | `invoices.rs` |
 | A foreign key to `tenants.id` | [invoices migration:19](database/migrations/2026_12_14_000001_create_invoices_table.rs#L19) | | `admin.rs`: `the_admin_deletes_a_company_with_its_rows_and_files` |

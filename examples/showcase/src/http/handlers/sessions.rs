@@ -30,7 +30,7 @@ pub async fn create() -> Page {
 pub async fn store(auth: Auth<User>, login: ValidRequest<Login>) -> laravel::Result<Redirect> {
     // A cache store that the tenants share counts each key once for all of them. `key` gives
     // each tenant its own count, so failed logins on one host don't lock out another.
-    let key = laravel_tenantry::key(format!("login:{}|{}", login.email, login.request().ip()));
+    let key = redhaven_tenantry::key(format!("login:{}|{}", login.email, login.request().ip()));
     let limit = Limit::per_minute(5);
 
     rate_limit::check(&key, limit).await??;
@@ -44,7 +44,7 @@ pub async fn store(auth: Auth<User>, login: ValidRequest<Login>) -> laravel::Res
     }
     rate_limit::clear(&key).await?;
 
-    if laravel_tenantry::id::<String>().is_ok() {
+    if redhaven_tenantry::id::<String>().is_ok() {
         Ok(Redirect::intended(dashboard::show, ()))
     } else {
         Ok(Redirect::intended(companies::index, ()))

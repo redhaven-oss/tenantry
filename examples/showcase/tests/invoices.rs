@@ -6,7 +6,7 @@ use app::models::{Invoice, InvoiceLine, User};
 use app::testing::{central_url, id, tenant, url};
 use laravel::model::create;
 use laravel::testing::prelude::*;
-use laravel_tenantry::{TenantModel, central, run, tenants};
+use redhaven_tenantry::{TenantModel, central, run, tenants};
 
 async fn invoice(tenant_id: &str) -> laravel::Result<Invoice> {
     let tenant = tenants::find_or_fail(id(tenant_id)).await?;

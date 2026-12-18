@@ -1,6 +1,6 @@
 //! The hosts of requests, and the domains that serve tenants or the application itself.
 
-pub(crate) use laravel_tenantry_host::{CentralDomains, Host, host_of};
+pub(crate) use redhaven_tenantry_host::{CentralDomains, Host, host_of};
 
 use crate::Tenancy;
 

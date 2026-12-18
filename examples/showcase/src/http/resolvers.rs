@@ -1,5 +1,5 @@
 use laravel::prelude::*;
-use laravel_tenantry::{Resolver, Tenant, TenantId, tenants};
+use redhaven_tenantry::{Resolver, Tenant, TenantId, tenants};
 
 /// Finds the tenant of an API token, such as `acme.4f9c..`. The token starts with its tenant's
 /// ID, so a client of the API on the central host needs no other header.

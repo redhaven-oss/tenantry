@@ -1,12 +1,12 @@
-//! The guard on each statement: the check of `laravel_tenantry_guard`, and the check of the
+//! The guard on each statement: the check of `redhaven_tenantry_guard`, and the check of the
 //! tenant of its connection, in the scope of the work that sends the statement.
 
 use std::fmt;
 use std::panic::Location;
 
 use laravel::db::{self, QueryInfo};
-pub use laravel_tenantry_guard::TenantTable;
-use laravel_tenantry_guard::{Driver, Guard, Stopped, Unscoped, Violation, moves_the_connection};
+pub use redhaven_tenantry_guard::TenantTable;
+use redhaven_tenantry_guard::{Driver, Guard, Stopped, Unscoped, Violation, moves_the_connection};
 
 use crate::tenant::{self, Scope};
 use crate::{Error, model};
@@ -156,14 +156,14 @@ pub(crate) fn unscoped(
     column: &str,
     location: &Location<'_>,
 ) -> String {
-    let in_run = "build the query in the closure of `laravel_tenantry::run`";
+    let in_run = "build the query in the closure of `redhaven_tenantry::run`";
     let through_ours = "update the tenant's rows through `ours()`, and insert the new ones";
     match condition {
         TenantCondition::Missing => {
             let missing = format!(
                 "without a `{column}` condition; start it from the tenant model's `ours()`, such as \
                  `ours().find(id)` in place of `find(id)`, or filter it with \
-                 `laravel_tenantry::scope`, or run it in `laravel_tenantry::central`"
+                 `redhaven_tenantry::scope`, or run it in `redhaven_tenantry::central`"
             );
             if in_the_framework(location.file()) {
                 return missing;
@@ -176,7 +176,7 @@ pub(crate) fn unscoped(
         TenantCondition::Loose => format!(
             "with its `{column}` condition under `OR` or `NOT`, or other than \
              `{column} = <the tenant>`, so it can reach the rows of other tenants; join \
-             `laravel_tenantry::scope` to the other conditions with `&`, or give it a `filter` of \
+             `redhaven_tenantry::scope` to the other conditions with `&`, or give it a `filter` of \
              its own"
         ),
         TenantCondition::EachRow => format!(
@@ -207,7 +207,7 @@ pub(crate) fn unscoped(
             "without a condition that compares one of its keys with a key of the tenant, such as \
              `{column} = <a key of the tenant>`; read and write it through the `belongs_to_many` \
              of a tenant model, which writes that condition, or run it in \
-             `laravel_tenantry::central`"
+             `redhaven_tenantry::central`"
         ),
     }
 }
@@ -269,7 +269,7 @@ mod tests {
             "crates/billing/src/lib.rs",
             "/home/a/Code/laravel-rust/shared/src/lib.rs",
             "/home/a/laravel-rustacean/src/lib.rs",
-            "/home/a/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/laravel-tenantry-0.5.0/src/binding.rs",
+            "/home/a/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/redhaven-tenantry-0.5.0/src/binding.rs",
             "/home/a/Code/rust-frameworks/app/src/main.rs",
             "src",
         ] {

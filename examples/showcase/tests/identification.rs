@@ -3,7 +3,7 @@
 use app::models::User;
 use app::testing::{central_url, id, tenant, url};
 use laravel::testing::prelude::*;
-use laravel_tenantry::run;
+use redhaven_tenantry::run;
 
 #[laravel::test]
 async fn a_subdomain_serves_its_tenant(app: Application) -> laravel::Result<()> {

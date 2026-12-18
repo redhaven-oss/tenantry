@@ -184,7 +184,7 @@ impl Grammar<'_> {
         };
         match keys.get(tenant).filter(|keys| !keys.is_empty()) {
             Some(keys) if !self.chance(10) => self.choices.pick(keys).clone(),
-            _ => laravel_tenantry::TenantKey::of(super::seed::id(tenant)).to_string(),
+            _ => redhaven_tenantry::TenantKey::of(super::seed::id(tenant)).to_string(),
         }
     }
 
@@ -399,7 +399,7 @@ impl Grammar<'_> {
             12 => {
                 let tenant = self.tenant();
                 let owner = self.tenant();
-                let key = laravel_tenantry::TenantKey::of(super::seed::id(&owner));
+                let key = redhaven_tenantry::TenantKey::of(super::seed::id(&owner));
                 let mark = self.mark();
                 let spelled = self.spelled(TICKETS);
                 format!(

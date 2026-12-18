@@ -1,6 +1,6 @@
 use laravel::auth::Auth;
 use laravel::prelude::*;
-use laravel_tenantry::impersonation;
+use redhaven_tenantry::impersonation;
 
 use crate::models::User;
 

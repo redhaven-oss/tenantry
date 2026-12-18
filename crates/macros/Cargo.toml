@@ -1,9 +1,9 @@
 [package]
-name = "laravel-tenantry-macros"
+name = "redhaven-tenantry-macros"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Internal to laravel-tenantry, and not for direct use: the attributes of tenant models, `#[tenant_model]` and `#[hooks]`, and `tenant_migrations!`."
+description = "Internal to redhaven-tenantry, and not for direct use: the attributes of tenant models, `#[tenant_model]` and `#[hooks]`, and `tenant_migrations!`."
 license.workspace = true
 repository.workspace = true
 keywords = ["laravel", "multi-tenancy", "tenant", "model", "macro"]

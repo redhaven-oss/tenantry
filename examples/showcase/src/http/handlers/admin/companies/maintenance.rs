@@ -1,6 +1,6 @@
 use laravel::inertia;
 use laravel::prelude::*;
-use laravel_tenantry::{TenantId, tenants};
+use redhaven_tenantry::{TenantId, tenants};
 
 /// Takes the tenant down. Each request for it then gets a 503.
 pub async fn store(Params(company): Params<String>) -> laravel::Result<Redirect> {

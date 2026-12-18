@@ -1,4 +1,4 @@
-# laravel-tenantry
+# redhaven-tenantry
 
 Run `scripts/check` before you finish a change. It runs what CI runs on SQLite. CI also runs the tests on PostgreSQL, MySQL, and MariaDB. To run them on one of those, set `TENANTRY_TEST_DATABASE` to its URL, as `.github/workflows/tests.yml` does.
 

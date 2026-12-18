@@ -2,7 +2,7 @@
 
 use laravel::model::create;
 use laravel::prelude::*;
-use laravel_tenantry::{Tenant, TenantModel, run};
+use redhaven_tenantry::{Tenant, TenantModel, run};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{Invoice, InvoiceLine};

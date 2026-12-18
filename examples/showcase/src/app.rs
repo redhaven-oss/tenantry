@@ -1,6 +1,6 @@
 use laravel::foundation::ApplicationBuilder;
 use laravel::{Application, inertia, model};
-use laravel_tenantry::{TenantryServiceProvider, by};
+use redhaven_tenantry::{TenantryServiceProvider, by};
 
 use crate::http::middleware::HandleInertiaRequests;
 use crate::http::resolvers::ByApiToken;
@@ -8,7 +8,7 @@ use crate::models::{Invoice, InvoiceLine, User};
 use crate::{routes, seeders};
 
 laravel::db::migrations!(fn migrations = "database/migrations");
-laravel_tenantry::tenant_migrations!(fn tenant_migrations = "database/migrations/tenant");
+redhaven_tenantry::tenant_migrations!(fn tenant_migrations = "database/migrations/tenant");
 
 pub fn configure() -> ApplicationBuilder {
     Application::configure()

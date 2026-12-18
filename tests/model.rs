@@ -5,7 +5,7 @@ use laravel::db::{self, values};
 use laravel::model::{BelongsTo, HasMany, HasManyThrough, HasOne};
 use laravel::model::{Draft, Hooks, create, model, row, update};
 use laravel::testing::prelude::*;
-use laravel_tenantry::{
+use redhaven_tenantry::{
     Error, TenantId, TenantModel, TenantryServiceProvider, by, central, run, scope, tenants,
 };
 use serde_json::json;
@@ -75,7 +75,7 @@ async fn scope_matches_the_rows_of_the_current_tenant(_app: Application) -> lara
     Ok(())
 }
 
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model(table = "projects", hooks)]
 struct Plan {
     id: i64,
@@ -84,7 +84,7 @@ struct Plan {
     name: String,
 }
 
-#[laravel_tenantry::hooks]
+#[redhaven_tenantry::hooks]
 impl Hooks for Plan {
     #[expect(
         clippy::unused_async_trait_impl,
@@ -120,7 +120,7 @@ async fn the_own_hook_of_a_tenant_model_runs_after_its_tenant_is_set(
     Ok(())
 }
 
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model(table = "projects", hooks)]
 struct Sketch {
     id: i64,
@@ -129,7 +129,7 @@ struct Sketch {
     name: String,
 }
 
-#[laravel_tenantry::hooks]
+#[redhaven_tenantry::hooks]
 impl Hooks for Sketch {
     fn creating(sketch: &mut Draft<Self>) -> impl Future<Output = laravel::Result<()>> + Send {
         let tenant = sketch.get(Sketch::tenant_id).copied();
@@ -163,7 +163,7 @@ async fn a_hook_that_returns_a_future_runs_after_its_tenant_is_set(
     Ok(())
 }
 
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model(table = "projects", hooks)]
 struct Milestone {
     id: i64,
@@ -172,7 +172,7 @@ struct Milestone {
     name: String,
 }
 
-#[laravel_tenantry::hooks]
+#[redhaven_tenantry::hooks]
 impl Hooks for Milestone {}
 
 #[laravel::test(app = common::create)]
@@ -191,7 +191,7 @@ async fn hooks_without_creating_get_one_that_sets_the_tenant(
     Ok(())
 }
 
-#[laravel_tenantry::tenant_model(column = team_id)]
+#[redhaven_tenantry::tenant_model(column = team_id)]
 #[model]
 struct Document {
     #[key]
@@ -267,7 +267,7 @@ async fn the_other_tenant_models_of_a_provider_are_stopped(
 
 /// A tenant model whose tenant column is text. `name` stands in for a `tenant_id` of a `string`
 /// column, such as a foreign key to `tenants.id`.
-#[laravel_tenantry::tenant_model(column = name)]
+#[redhaven_tenantry::tenant_model(column = name)]
 #[model(table = "projects")]
 struct Ticket {
     id: i64,
@@ -381,7 +381,7 @@ async fn a_number_id_on_an_integer_column_reads_only_its_rows(
     Ok(())
 }
 
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model(table = "projects")]
 struct Board {
     id: i64,
@@ -396,7 +396,7 @@ struct Board {
     user: BelongsTo<User>,
 }
 
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model]
 struct Task {
     id: i64,
