@@ -4,7 +4,7 @@ use common::{Project, User, project, seed, tenant_id};
 use laravel::http::Request;
 use laravel::prelude::*;
 use laravel::testing::prelude::*;
-use laravel_tenantry::{Error, Ours, TenantryServiceProvider, by, central, tenants};
+use redhaven_tenantry::{Error, Ours, TenantryServiceProvider, by, central, tenants};
 
 async fn show(project: Ours<Project>) -> String {
     project.name.clone()

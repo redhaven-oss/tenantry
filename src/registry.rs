@@ -43,7 +43,7 @@ pub struct TenantDeleted {
 ///
 /// ```no_run
 /// # async fn example() -> laravel::Result<()> {
-/// let tenant = laravel_tenantry::tenant().await?;
+/// let tenant = redhaven_tenantry::tenant().await?;
 /// let name: Option<String> = tenant.get("name");
 /// # Ok(())
 /// # }
@@ -168,7 +168,7 @@ async fn load(filter: Option<Condition>) -> laravel::Result<Vec<Tenant>> {
 ///
 /// ```no_run
 /// # async fn example() -> laravel::Result<()> {
-/// use laravel_tenantry::tenants;
+/// use redhaven_tenantry::tenants;
 /// use serde_json::json;
 ///
 /// let acme = tenants::create()
@@ -546,7 +546,7 @@ async fn delete_files(id: &TenantId) -> laravel::Result<()> {
 ///
 /// ```no_run
 /// # async fn example() -> laravel::Result<()> {
-/// use laravel_tenantry::{TenantId, tenants};
+/// use redhaven_tenantry::{TenantId, tenants};
 /// use serde_json::json;
 ///
 /// tenants::update("acme".parse::<TenantId>()?, |data| data["plan"] = json!("pro")).await?;
@@ -744,8 +744,8 @@ async fn set_down(id: &TenantId, down: bool) -> laravel::Result<()> {
 /// # #[model]
 /// # pub struct Note { pub id: i64 }
 /// # async fn example() -> laravel::Result<()> {
-/// let acme: laravel_tenantry::TenantId = "acme".parse()?;
-/// let notes = laravel_tenantry::run(acme, || Note::query().count()).await?;
+/// let acme: redhaven_tenantry::TenantId = "acme".parse()?;
+/// let notes = redhaven_tenantry::run(acme, || Note::query().count()).await?;
 /// # Ok(())
 /// # }
 /// ```
@@ -850,14 +850,14 @@ where
 ///
 /// #[derive(Queueable)]
 /// pub struct SendInvoice {
-///     pub tenant_id: laravel_tenantry::TenantId,
+///     pub tenant_id: redhaven_tenantry::TenantId,
 ///     pub invoice_id: i64,
 /// }
 ///
 /// #[job]
 /// impl SendInvoice {
 ///     fn middleware(&self) -> impl IntoMiddleware {
-///         laravel_tenantry::in_tenant(self.tenant_id.clone())
+///         redhaven_tenantry::in_tenant(self.tenant_id.clone())
 ///     }
 ///
 ///     async fn handle(self) -> laravel::Result<()> {
@@ -867,7 +867,7 @@ where
 /// }
 /// ```
 ///
-/// Dispatch the job with `tenant_id: laravel_tenantry::id()?`. A model in a field of the job is
+/// Dispatch the job with `tenant_id: redhaven_tenantry::id()?`. A model in a field of the job is
 /// read before the middleware runs, so carry the ID of a tenant's model, not the model.
 #[middleware]
 pub async fn in_tenant(next: Next, tenant: TenantId) -> laravel::Result<()> {

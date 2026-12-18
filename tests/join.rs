@@ -6,11 +6,11 @@ use common::{assert_stopped, statements, tenant_id};
 use laravel::db::{self, col, values};
 use laravel::model::{BelongsToMany, create, model};
 use laravel::testing::prelude::*;
-use laravel_tenantry::{
+use redhaven_tenantry::{
     Error, TenantKey, TenantModel, TenantTable, TenantryServiceProvider, by, central, run, tenants,
 };
 
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model]
 pub struct Label {
     pub id: TenantKey,
@@ -20,7 +20,7 @@ pub struct Label {
     pub tickets: BelongsToMany<Ticket>,
 }
 
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model]
 pub struct Ticket {
     pub id: TenantKey,

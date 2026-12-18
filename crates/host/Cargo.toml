@@ -1,9 +1,9 @@
 [package]
-name = "laravel-tenantry-host"
+name = "redhaven-tenantry-host"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Internal to laravel-tenantry, and not for direct use: the host of a request, and the domains that serve tenants or the application."
+description = "Internal to redhaven-tenantry, and not for direct use: the host of a request, and the domains that serve tenants or the application."
 license.workspace = true
 repository.workspace = true
 keywords = ["laravel", "multi-tenancy", "tenant", "domain", "host"]

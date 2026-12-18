@@ -4,7 +4,7 @@ use app::models::{Project, Task};
 use app::testing::{central_url, id, tenant, url};
 use laravel::model::create;
 use laravel::testing::prelude::*;
-use laravel_tenantry::run;
+use redhaven_tenantry::run;
 
 async fn public_project(tenant: &str, name: &'static str) -> laravel::Result<()> {
     run(id(tenant), async || {

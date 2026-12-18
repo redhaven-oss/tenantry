@@ -22,9 +22,9 @@ use crate::tenant::{self, TenantId};
 ///
 /// ```no_run
 /// use laravel::model::model;
-/// use laravel_tenantry::TenantKey;
+/// use redhaven_tenantry::TenantKey;
 ///
-/// #[laravel_tenantry::tenant_model]
+/// #[redhaven_tenantry::tenant_model]
 /// #[model]
 /// pub struct Project {
 ///     pub id: TenantKey,
@@ -97,7 +97,7 @@ impl TenantKey {
     ///
     /// ```no_run
     /// # async fn example(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
-    /// use laravel_tenantry::TenantKey;
+    /// use redhaven_tenantry::TenantKey;
     ///
     /// tx.schema()
     ///     .create("projects", |table| {
@@ -145,7 +145,7 @@ impl TenantKey {
     ///
     /// ```no_run
     /// # async fn example(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
-    /// use laravel_tenantry::TenantKey;
+    /// use redhaven_tenantry::TenantKey;
     ///
     /// tx.schema()
     ///     .create("label_ticket", |table| {

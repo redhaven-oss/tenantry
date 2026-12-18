@@ -15,7 +15,7 @@ for crate in $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].
     exit 1
   fi
   features=(--only-explicit-features)
-  if [ "$crate" = laravel-tenantry ]; then
+  if [ "$crate" = redhaven-tenantry ]; then
     # An application's own `laravel-rust` selects the database driver. The crate needs one to build.
     features+=(--features database-sqlite)
   fi

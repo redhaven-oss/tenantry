@@ -9,7 +9,7 @@ pub struct HandleInertiaRequests;
 impl inertia::Middleware for HandleInertiaRequests {
     async fn share(&self, request: &Request) -> laravel::Result<Props> {
         // Each page knows its tenant. On the central host, there is none.
-        let tenant = laravel_tenantry::tenant().await.ok();
+        let tenant = redhaven_tenantry::tenant().await.ok();
         let tenant = tenant.map(|tenant| json!({ "id": tenant.id, "name": tenant.get::<String>("name") }));
         let user: Option<User> = request.user().await?;
 

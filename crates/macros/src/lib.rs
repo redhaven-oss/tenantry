@@ -1,12 +1,12 @@
-//! Internal to `laravel-tenantry`, and not for direct use. An application adds `laravel-tenantry`,
+//! Internal to `redhaven-tenantry`, and not for direct use. An application adds `redhaven-tenantry`,
 //! and it brings this crate with it.
 //!
-//! The macros of `laravel-tenantry`: `#[tenant_model]` and `#[hooks]` for tenant models, and
+//! The macros of `redhaven-tenantry`: `#[tenant_model]` and `#[hooks]` for tenant models, and
 //! `tenant_migrations!` for tenant migrations.
 //!
 //! The crate reads and writes Rust syntax, and knows nothing of tenants or of the framework. So the
-//! compiler keeps the rest of `laravel-tenantry` out of it. The code that the macros write
-//! names `laravel_tenantry` and `laravel`, and compiles in the application.
+//! compiler keeps the rest of `redhaven-tenantry` out of it. The code that the macros write
+//! names `redhaven_tenantry` and `laravel`, and compiles in the application.
 
 #![warn(
     missing_docs,
@@ -37,13 +37,13 @@ use syn::{Attribute, Expr, Field, FnArg, GenericArgument, Ident, ImplItem, ImplI
 use syn::{Item, ItemStruct, LitStr, Meta, PathArguments, Token, Type, Visibility};
 use syn::{parenthesized, parse_quote, parse_quote_spanned, token};
 
-const ABOVE_MODEL: &str = "`#[laravel_tenantry::tenant_model]` found no `#[model]` below it; put it \
+const ABOVE_MODEL: &str = "`#[redhaven_tenantry::tenant_model]` found no `#[model]` below it; put it \
                            above `#[model]` on the struct of a model";
 
-const TAKES_COLUMN: &str = "`#[laravel_tenantry::tenant_model]` takes the tenant column, as in \
+const TAKES_COLUMN: &str = "`#[redhaven_tenantry::tenant_model]` takes the tenant column, as in \
                             `column = team_id`";
 
-const ON_HOOKS: &str = "`#[laravel_tenantry::hooks]` goes on the `impl Hooks` of a tenant model";
+const ON_HOOKS: &str = "`#[redhaven_tenantry::hooks]` goes on the `impl Hooks` of a tenant model";
 
 const CHECKED: [&str; 8] = [
     "has_one",
@@ -57,17 +57,17 @@ const CHECKED: [&str; 8] = [
 ];
 
 /// Makes a model a tenant model, whose rows belong to a tenant. It goes above `#[model]`, as in
-/// `#[laravel_tenantry::tenant_model] #[model] pub struct Project`.
+/// `#[redhaven_tenantry::tenant_model] #[model] pub struct Project`.
 ///
-/// It implements `laravel_tenantry::TenantModel` for the model. The tenant column is `tenant_id`,
-/// and `#[laravel_tenantry::tenant_model(column = team_id)]` names another field.
+/// It implements `redhaven_tenantry::TenantModel` for the model. The tenant column is `tenant_id`,
+/// and `#[redhaven_tenantry::tenant_model(column = team_id)]` names another field.
 ///
 /// It adds the model to the tenant models of the application. When the application boots, the
 /// provider closes the table of each one that it doesn't name.
 ///
 /// A model without `#[model(hooks)]` gets `hooks`, and an `impl Hooks` whose `creating` sets the
 /// tenant column to the current tenant's ID. A model with `#[model(hooks)]` keeps its own
-/// `impl Hooks`, and marks it with `#[laravel_tenantry::hooks]`.
+/// `impl Hooks`, and marks it with `#[redhaven_tenantry::hooks]`.
 ///
 /// A relationship of the model to a tenant model takes that model's condition as its filter, as
 /// in `#[has_many(filter = Task::scope())]`. Without it, the model doesn't compile, and neither
@@ -90,11 +90,11 @@ pub fn hooks(args: TokenStream, item: TokenStream) -> TokenStream {
 
 /// Makes the tenant migrations of an application from the files of a folder. It goes at module
 /// level, as in
-/// `laravel_tenantry::tenant_migrations!(fn tenant_migrations = "database/migrations/tenant");`.
+/// `redhaven_tenantry::tenant_migrations!(fn tenant_migrations = "database/migrations/tenant");`.
 ///
 /// It takes what `laravel::db::migrations!` takes: `pub` or nothing, the name of a function, and
 /// the folder, from the root of the crate. The function returns the
-/// `laravel_tenantry::TenantMigrations` that `TenantryServiceProvider::tenant_database` takes.
+/// `redhaven_tenantry::TenantMigrations` that `TenantryServiceProvider::tenant_database` takes.
 ///
 /// Each `.rs` file of the folder is a migration, and the file's name without `.rs` is the
 /// migration's name. The file has the `migrate` function of a migration of the framework.
@@ -147,7 +147,7 @@ fn tenant_model_of(args: Tokens, item: Tokens) -> syn::Result<Tokens> {
         .ok_or_else(|| {
             let message = format!(
                 "`{name}` has no field `{column}` for the tenant column; add it, or name another \
-                 field with `#[laravel_tenantry::tenant_model(column = ..)]`"
+                 field with `#[redhaven_tenantry::tenant_model(column = ..)]`"
             );
             syn::Error::new(column.span(), message)
         })?;
@@ -160,7 +160,7 @@ fn tenant_model_of(args: Tokens, item: Tokens) -> syn::Result<Tokens> {
                 #creating
             }
 
-            impl ::laravel_tenantry::TenantHooks for #name {}
+            impl ::redhaven_tenantry::TenantHooks for #name {}
         }
     });
 
@@ -171,18 +171,18 @@ fn tenant_model_of(args: Tokens, item: Tokens) -> syn::Result<Tokens> {
 
         #checks
 
-        impl ::laravel_tenantry::TenantModel for #name {
+        impl ::redhaven_tenantry::TenantModel for #name {
             type Value = #value;
 
             const COLUMN: ::laravel::model::Column<Self, #value> = Self::#field;
 
             fn ours() -> ::laravel::db::Builder<Self> {
-                Self::query().filter(<Self as ::laravel_tenantry::TenantModel>::scope())
+                Self::query().filter(<Self as ::redhaven_tenantry::TenantModel>::scope())
             }
         }
 
-        ::laravel_tenantry::__private::inventory::submit! {
-            ::laravel_tenantry::__private::TenantModelEntry::of::<#name>()
+        ::redhaven_tenantry::__private::inventory::submit! {
+            ::redhaven_tenantry::__private::TenantModelEntry::of::<#name>()
         }
 
         #hooks
@@ -307,13 +307,13 @@ fn check(model: &Ident, relationship: Relationship<'_>) -> Tokens {
             #[diagnostic::on_unimplemented(message = #message, label = #label, note = #note)]
             trait Filter<R> {}
 
-            impl<R> Filter<R> for ::laravel_tenantry::TenantScope<R> {}
+            impl<R> Filter<R> for ::redhaven_tenantry::TenantScope<R> {}
 
             trait OfTenantModel<R> {
                 fn check<F: Filter<R>>(&self, _: F) {}
             }
 
-            impl<R: ::laravel_tenantry::TenantModel> OfTenantModel<R> for Related<R> {}
+            impl<R: ::redhaven_tenantry::TenantModel> OfTenantModel<R> for Related<R> {}
 
             trait OfOtherModel {
                 fn check<F>(&self, _: F) {}
@@ -371,7 +371,7 @@ fn creating() -> ImplItemFn {
         fn creating(
             draft: &mut ::laravel::model::Draft<Self>,
         ) -> impl ::core::future::Future<Output = ::laravel::Result<()>> + ::core::marker::Send {
-            ::core::future::ready(<Self as ::laravel_tenantry::TenantModel>::set_tenant(draft))
+            ::core::future::ready(<Self as ::redhaven_tenantry::TenantModel>::set_tenant(draft))
         }
     }
 }
@@ -380,7 +380,7 @@ fn hooks_of(args: Tokens, item: Tokens) -> syn::Result<Tokens> {
     if !args.is_empty() {
         return Err(syn::Error::new_spanned(
             args,
-            "`#[laravel_tenantry::hooks]` takes no arguments",
+            "`#[redhaven_tenantry::hooks]` takes no arguments",
         ));
     }
     let mut hooks: ItemImpl =
@@ -403,7 +403,7 @@ fn hooks_of(args: Tokens, item: Tokens) -> syn::Result<Tokens> {
     Ok(quote! {
         #hooks
 
-        impl #generics ::laravel_tenantry::TenantHooks for #model #bounds {}
+        impl #generics ::redhaven_tenantry::TenantHooks for #model #bounds {}
     })
 }
 
@@ -417,7 +417,7 @@ fn set_the_tenant_first(creating: &mut ImplItemFn) -> syn::Result<()> {
     };
     let draft = Ident::new("draft", Span::mixed_site());
     let pattern = std::mem::replace(&mut *input.pat, parse_quote!(#draft));
-    let set = quote!(<Self as ::laravel_tenantry::TenantModel>::set_tenant(&mut *#draft));
+    let set = quote!(<Self as ::redhaven_tenantry::TenantModel>::set_tenant(&mut *#draft));
     let body = &mut creating.block;
     let span = body.brace_token.span.join();
 
@@ -461,7 +461,7 @@ impl Parse for FolderOfMigrations {
             let folder: LitStr = input.parse()?;
             let at_module_level = format!(
                 "declare tenant migrations at module level, such as \
-                 `laravel_tenantry::tenant_migrations!(fn tenant_migrations = {:?});`",
+                 `redhaven_tenantry::tenant_migrations!(fn tenant_migrations = {:?});`",
                 folder.value()
             );
             return Err(syn::Error::new(folder.span(), at_module_level));
@@ -551,13 +551,13 @@ fn tenant_migrations_of(input: Tokens) -> syn::Result<Tokens> {
         mod #container {
             #(#modules)*
 
-            pub(super) fn load() -> ::laravel_tenantry::TenantMigrations {
+            pub(super) fn load() -> ::redhaven_tenantry::TenantMigrations {
                 #(#wrappers)*
-                ::laravel_tenantry::TenantMigrations::default() #(#added)*
+                ::redhaven_tenantry::TenantMigrations::default() #(#added)*
             }
         }
 
-        #visibility fn #function() -> ::laravel_tenantry::TenantMigrations {
+        #visibility fn #function() -> ::redhaven_tenantry::TenantMigrations {
             #container::load()
         }
     })
@@ -896,7 +896,7 @@ mod tests {
 
     fn folder(test: &str, files_and_folders_that_end_in_a_slash: &[(&str, &str)]) -> PathBuf {
         let folder = std::env::temp_dir().join(format!(
-            "laravel-tenantry-macros-{}-{test}",
+            "redhaven-tenantry-macros-{}-{test}",
             std::process::id()
         ));
         std::fs::remove_dir_all(&folder).ok();
@@ -952,20 +952,20 @@ mod tests {
                 #[path = "2026_01_02_add_tags.rs"]
                 mod __1;
 
-                pub(super) fn load() -> ::laravel_tenantry::TenantMigrations {
+                pub(super) fn load() -> ::redhaven_tenantry::TenantMigrations {
                     fn __migrate_0<'a>(tx: &'a mut ::laravel::db::Transaction<'_>) -> #migrating {
                         ::std::boxed::Box::pin(__0::migrate(tx))
                     }
                     fn __migrate_1<'a>(connection: &'a ::laravel::db::Connection) -> #migrating {
                         ::std::boxed::Box::pin(__1::migrate(connection))
                     }
-                    ::laravel_tenantry::TenantMigrations::default()
+                    ::redhaven_tenantry::TenantMigrations::default()
                         .__in_transaction("2026_01_01_create_notes", __migrate_0)
                         .__on_connection("2026_01_02_add_tags", __migrate_1)
                 }
             }
 
-            pub fn tenant_migrations() -> ::laravel_tenantry::TenantMigrations {
+            pub fn tenant_migrations() -> ::redhaven_tenantry::TenantMigrations {
                 __tenant_migrations_tenant_migrations::load()
             }
         };
@@ -984,7 +984,7 @@ mod tests {
         assert!(expanded.contains("mod __of_tests_tenant_migrations {"));
         assert!(expanded.contains("# [path = \"2026_01_01_000000_create_notes_table.rs\"]"));
         assert!(expanded.ends_with(
-            "fn r#of_tests () -> :: laravel_tenantry :: TenantMigrations \
+            "fn r#of_tests () -> :: redhaven_tenantry :: TenantMigrations \
              { __of_tests_tenant_migrations :: load () }"
         ));
     }
@@ -1014,8 +1014,8 @@ mod tests {
         let expanded = text(migrations_of(&folder("empty", &[])));
 
         assert!(expanded.contains(
-            "pub (super) fn load () -> :: laravel_tenantry :: TenantMigrations \
-             { :: laravel_tenantry :: TenantMigrations :: default () }"
+            "pub (super) fn load () -> :: redhaven_tenantry :: TenantMigrations \
+             { :: redhaven_tenantry :: TenantMigrations :: default () }"
         ));
     }
 
@@ -1039,7 +1039,7 @@ mod tests {
         assert_eq!(
             expression,
             "declare tenant migrations at module level, such as \
-             `laravel_tenantry::tenant_migrations!(fn tenant_migrations = \
+             `redhaven_tenantry::tenant_migrations!(fn tenant_migrations = \
              \"database/migrations/tenant\");`"
         );
     }
@@ -1058,8 +1058,8 @@ mod tests {
         assert!(expanded.contains("# [path = \"a.rs\"] mod __0 ;"));
         assert!(expanded.contains("# [path = \"b.rs\"] mod __1 ;"));
         assert!(expanded.contains(
-            "pub (super) fn load () -> :: laravel_tenantry :: TenantMigrations \
-             { :: laravel_tenantry :: TenantMigrations :: default () }"
+            "pub (super) fn load () -> :: redhaven_tenantry :: TenantMigrations \
+             { :: redhaven_tenantry :: TenantMigrations :: default () }"
         ));
     }
 

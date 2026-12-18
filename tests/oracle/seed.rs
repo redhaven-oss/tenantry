@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use laravel::model::create;
-use laravel_tenantry::{TenantId, run, tenants};
+use redhaven_tenantry::{TenantId, run, tenants};
 use serde_json::json;
 
 use super::check::Snapshot;

@@ -41,7 +41,7 @@ pub async fn update(mut task: Task, Valid(form): Valid<TaskChange>) -> laravel::
 
     if completes {
         TaskCompleted {
-            tenant_id: laravel_tenantry::id()?,
+            tenant_id: redhaven_tenantry::id()?,
             project_id: task.project_id,
             task_id: task.id,
             title: task.title.clone(),

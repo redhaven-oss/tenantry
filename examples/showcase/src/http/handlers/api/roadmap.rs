@@ -21,6 +21,6 @@ pub async fn index() -> laravel::Result<Json<Value>> {
         .collect();
 
     Ok(Json(
-        json!({ "tenant": laravel_tenantry::id::<String>()?, "projects": projects }),
+        json!({ "tenant": redhaven_tenantry::id::<String>()?, "projects": projects }),
     ))
 }

@@ -13,7 +13,7 @@ use laravel::db::AssertSqlSafe;
 use laravel::db::Driver;
 use laravel::model::create;
 use laravel::testing::prelude::*;
-use laravel_tenantry::{TenantKey, run};
+use redhaven_tenantry::{TenantKey, run};
 
 use super::known::Finding;
 use super::models::{Member, Ticket};

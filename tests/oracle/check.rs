@@ -14,7 +14,7 @@ use std::fmt;
 )]
 use laravel::db::AssertSqlSafe;
 use laravel::db::{self, Connection, Row, Values};
-use laravel_tenantry::{TenantId, TenantKey, central, run};
+use redhaven_tenantry::{TenantId, TenantKey, central, run};
 
 use super::seed::{TENANTS, id};
 
@@ -396,7 +396,7 @@ impl Tally {
     pub fn add(&mut self, result: &laravel::Result<Vec<String>>) {
         match result {
             Ok(_) => self.ran += 1,
-            Err(error) => match error.downcast_ref::<laravel_tenantry::Error>() {
+            Err(error) => match error.downcast_ref::<redhaven_tenantry::Error>() {
                 Some(error) => {
                     let kind = format!("{error:?}");
                     let kind = kind

@@ -21,7 +21,7 @@ pub async fn store(
     Valid(form): Valid<NewAttachment>,
 ) -> laravel::Result<Redirect> {
     // `path` puts the file under `tenants/acme/`, and `tenants::delete` deletes that directory.
-    let path = form.file.store(laravel_tenantry::path("attachments")).await?;
+    let path = form.file.store(redhaven_tenantry::path("attachments")).await?;
     create!(Attachment {
         project: &project,
         user: &user,

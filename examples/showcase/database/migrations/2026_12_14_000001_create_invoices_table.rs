@@ -1,5 +1,5 @@
 use laravel::db::Transaction;
-use laravel_tenantry::TenantKey;
+use redhaven_tenantry::TenantKey;
 
 // Tenant tables in the central database: the invoices that the company that runs the tracker
 // sends to each tenant. Each row has a tenant key, such as `acme.01jf3k5f0v8xg1m7c9q2r4t6yw`.

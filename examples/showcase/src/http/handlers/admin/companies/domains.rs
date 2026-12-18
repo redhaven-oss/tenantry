@@ -1,7 +1,7 @@
 use laravel::inertia;
 use laravel::prelude::*;
 use laravel::validation::invalid;
-use laravel_tenantry::{TenantId, tenants};
+use redhaven_tenantry::{TenantId, tenants};
 
 #[laravel::input]
 #[validate(authenticated)]

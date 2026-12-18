@@ -4,8 +4,8 @@ use common::tenant_id;
 
 use common::{assert_stopped, with_provider};
 use laravel::testing::prelude::*;
-use laravel_tenantry::impersonation::{self, Impersonation};
-use laravel_tenantry::{Error, TenantryServiceProvider, by, run, tenants};
+use redhaven_tenantry::impersonation::{self, Impersonation};
+use redhaven_tenantry::{Error, TenantryServiceProvider, by, run, tenants};
 
 /// An application with the tenants `acme` and `globex`.
 fn app() -> Application {

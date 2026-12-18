@@ -1,6 +1,6 @@
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
-use laravel_tenantry::tenants;
+use redhaven_tenantry::tenants;
 use serde_json::json;
 
 use crate::http::handlers::{dashboard, roadmap};
@@ -8,7 +8,7 @@ use crate::http::handlers::{dashboard, roadmap};
 /// The central host lists the tenants. A tenant's host goes to its dashboard.
 #[laravel::auth::page(home)]
 pub async fn show() -> laravel::Result<Response> {
-    if laravel_tenantry::id::<String>().is_ok() {
+    if redhaven_tenantry::id::<String>().is_ok() {
         return Ok(redirect!(dashboard::show).into_response());
     }
 

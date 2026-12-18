@@ -74,7 +74,7 @@ pub async fn show(project: Project) -> laravel::Result<Page> {
     let users = User::query().order_by(User::name).get().await?;
     // The name that the browser subscribes to. It holds the tenant, as the channel of
     // `TaskCompleted` does: `tenants.acme.projects.5`.
-    let channel = laravel_tenantry::channel(format!("projects.{}", project.id));
+    let channel = redhaven_tenantry::channel(format!("projects.{}", project.id));
 
     Ok(inertia::render(
         "Projects/Show",

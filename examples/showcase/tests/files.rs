@@ -6,7 +6,7 @@ use laravel::http::client::Attachment as Upload;
 use laravel::model::create;
 use laravel::storage;
 use laravel::testing::prelude::*;
-use laravel_tenantry::run;
+use redhaven_tenantry::run;
 
 async fn user_and_project(tenant_id: &str) -> laravel::Result<(User, Project)> {
     tenant(tenant_id).await?;

@@ -12,7 +12,7 @@ use laravel::inertia::{self, Page, props};
 use laravel::model::create;
 use laravel::prelude::*;
 use laravel::validation::invalid;
-use laravel_tenantry::{Error, Tenant, TenantId, TenantModel, run, tenants};
+use redhaven_tenantry::{Error, Tenant, TenantId, TenantModel, run, tenants};
 use serde_json::json;
 
 use crate::billing::Plan;

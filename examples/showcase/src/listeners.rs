@@ -1,5 +1,5 @@
 use laravel::event::{Event, listener};
-use laravel_tenantry::{TenantCreated, run};
+use redhaven_tenantry::{TenantCreated, run};
 
 use crate::seeders;
 

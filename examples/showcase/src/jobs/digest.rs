@@ -1,7 +1,7 @@
 use laravel::mail;
 use laravel::prelude::*;
 use laravel::queue::{IntoMiddleware, Queueable, job};
-use laravel_tenantry::TenantId;
+use redhaven_tenantry::TenantId;
 
 use crate::http::handlers::projects;
 use crate::mail::ProjectDigest;
@@ -21,7 +21,7 @@ pub struct SendProjectDigest {
 impl SendProjectDigest {
     /// `handle` runs as the tenant.
     fn middleware(&self) -> impl IntoMiddleware {
-        laravel_tenantry::in_tenant(self.tenant_id.clone())
+        redhaven_tenantry::in_tenant(self.tenant_id.clone())
     }
 
     pub async fn handle(self) -> laravel::Result<()> {
@@ -41,7 +41,7 @@ impl SendProjectDigest {
 
         // In a job, `route!` builds from `APP_URL`, which no tenant serves. `url` puts the path
         // on the tenant's host.
-        let tenant = laravel_tenantry::tenant().await?;
+        let tenant = redhaven_tenantry::tenant().await?;
         let path = route!(projects::show, project.id)?;
         let url = tenant.url(&path).unwrap_or(path);
         let home = tenant.url("").unwrap_or_default();

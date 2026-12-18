@@ -60,7 +60,7 @@ impl Tenant {
     ///
     /// ```no_run
     /// # async fn example() -> laravel::Result<()> {
-    /// let tenant = laravel_tenantry::tenant().await?;
+    /// let tenant = redhaven_tenantry::tenant().await?;
     /// let invoices = tenant.url("/invoices");
     /// # Ok(())
     /// # }
@@ -139,11 +139,11 @@ pub struct TenantLeft {
 /// # #[model]
 /// # pub struct Note { pub id: i64 }
 /// # async fn example() -> laravel::Result<()> {
-/// use laravel_tenantry::TenantId;
+/// use redhaven_tenantry::TenantId;
 ///
 /// let acme: TenantId = "acme".parse()?;
-/// let notes = laravel_tenantry::run(acme, || Note::query().count()).await?;
-/// let first = laravel_tenantry::run(1, || Note::query().count()).await?;
+/// let notes = redhaven_tenantry::run(acme, || Note::query().count()).await?;
+/// let first = redhaven_tenantry::run(1, || Note::query().count()).await?;
 /// # Ok(())
 /// # }
 /// ```
@@ -464,7 +464,7 @@ where
 /// ```no_run
 /// # async fn example() -> laravel::Result<()> {
 /// use laravel::cache;
-/// use laravel_tenantry::key;
+/// use redhaven_tenantry::key;
 ///
 /// let settings: Option<String> = cache::get(&key("settings")).await?;
 /// # Ok(())
@@ -502,7 +502,7 @@ pub fn key(name: impl AsRef<str>) -> String {
 ///
 /// ```no_run
 /// # async fn example(photo: laravel::http::UploadedFile) -> laravel::Result<()> {
-/// let stored = photo.store(&laravel_tenantry::path("photos")).await?;
+/// let stored = photo.store(&redhaven_tenantry::path("photos")).await?;
 /// # Ok(())
 /// # }
 /// ```
@@ -529,7 +529,7 @@ pub(crate) fn directory(id: &TenantId) -> String {
 /// ```no_run
 /// # async fn example(export_id: i64) -> laravel::Result<()> {
 /// use laravel::broadcast;
-/// use laravel_tenantry::channel;
+/// use redhaven_tenantry::channel;
 /// use serde_json::json;
 ///
 /// broadcast::private(channel(format!("exports.{export_id}")))
@@ -555,7 +555,7 @@ pub fn channel(name: impl AsRef<str>) -> String {
 /// ```no_run
 /// # use laravel::routing::Params;
 /// async fn exports(Params((tenant, _export)): Params<(String, i64)>) -> bool {
-///     laravel_tenantry::is(&tenant)
+///     redhaven_tenantry::is(&tenant)
 /// }
 /// ```
 #[must_use]
@@ -571,7 +571,7 @@ pub fn is(tenant: impl ToString) -> bool {
 ///
 /// ```no_run
 /// # fn example() -> laravel::Result<()> {
-/// let tenant: laravel_tenantry::TenantId = laravel_tenantry::id()?;
+/// let tenant: redhaven_tenantry::TenantId = redhaven_tenantry::id()?;
 /// # Ok(())
 /// # }
 /// ```
@@ -610,7 +610,7 @@ pub(crate) fn current() -> Result<TenantId, Error> {
 /// # pub struct Project { pub id: i64, pub tenant_id: i64 }
 /// # async fn example() -> laravel::Result<()> {
 /// let projects = Project::query()
-///     .filter(laravel_tenantry::scope(Project::tenant_id))
+///     .filter(redhaven_tenantry::scope(Project::tenant_id))
 ///     .get()
 ///     .await?;
 /// # Ok(())

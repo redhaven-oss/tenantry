@@ -19,7 +19,7 @@ pub async fn record(kind: &str) -> laravel::Result<()> {
     db::connection("central")?
         .table("usage_events")
         .insert(values! {
-            tenant_id: laravel_tenantry::id::<String>()?,
+            tenant_id: redhaven_tenantry::id::<String>()?,
             kind: kind,
             created_at: laravel::now(),
         })
@@ -35,7 +35,7 @@ pub async fn since(since: Timestamp) -> laravel::Result<Vec<Usage>> {
         .table("usage_events")
         .select(["kind"])
         .add_select([db::raw!("count(*)").alias("count")])
-        .filter(laravel_tenantry::scope(col("tenant_id")))
+        .filter(redhaven_tenantry::scope(col("tenant_id")))
         .filter(col("created_at").ge(since))
         .group_by(["kind"])
         .order_by("kind")

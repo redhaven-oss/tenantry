@@ -1,11 +1,11 @@
 use laravel::model::{BelongsTo, Draft, HasMany, Hooks, model};
 use laravel::time::Timestamp;
-use laravel_tenantry::{TenantKey, TenantModel};
+use redhaven_tenantry::{TenantKey, TenantModel};
 
 /// An invoice of the company that runs the tracker to a tenant. The invoices of every tenant
 /// share one table in the central database, so the model names the central connection: in `run`,
 /// the default connection is the tenant's database.
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model(connection = "central", hooks)]
 pub struct Invoice {
     pub id: TenantKey,
@@ -25,7 +25,7 @@ pub struct Invoice {
     pub lines: HasMany<InvoiceLine>,
 }
 
-#[laravel_tenantry::hooks]
+#[redhaven_tenantry::hooks]
 impl Hooks for Invoice {
     async fn creating(invoice: &mut Draft<Self>) -> laravel::Result<()> {
         // Tenantry sets `tenant_id` before this hook runs.
@@ -37,7 +37,7 @@ impl Hooks for Invoice {
     }
 }
 
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model(connection = "central")]
 pub struct InvoiceLine {
     pub id: TenantKey,

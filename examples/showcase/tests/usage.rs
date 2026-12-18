@@ -1,10 +1,10 @@
 //! `tenant_table("usage_events")`: a tenant table without a model, which `scope` reads and
-//! `laravel_tenantry::spawn` reads beside the dashboard's queries.
+//! `redhaven_tenantry::spawn` reads beside the dashboard's queries.
 
 use app::models::{Project, User};
 use app::testing::{central_url, id, tenant, url};
 use laravel::testing::prelude::*;
-use laravel_tenantry::run;
+use redhaven_tenantry::run;
 
 #[laravel::test]
 async fn the_dashboard_shows_the_tenants_own_usage(app: Application) -> laravel::Result<()> {

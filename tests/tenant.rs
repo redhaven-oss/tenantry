@@ -9,7 +9,7 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::model::{create, row};
 use laravel::queue::{IntoMiddleware, Queueable, job};
 use laravel::testing::prelude::*;
-use laravel_tenantry::{
+use redhaven_tenantry::{
     Error, TenantCondition, TenantEntered, TenantId, TenantLeft, TenantModel,
     TenantryServiceProvider, central, channel, id, in_tenant, is, key, path, run, scope, tenants,
 };
@@ -24,7 +24,7 @@ async fn ours() -> laravel::Result<Vec<String>> {
 #[laravel::test(app = common::create)]
 #[expect(
     clippy::disallowed_methods,
-    reason = "the test checks what a task without `laravel_tenantry::spawn` keeps"
+    reason = "the test checks what a task without `redhaven_tenantry::spawn` keeps"
 )]
 async fn id_returns_the_tenant_that_the_work_runs_as(_app: Application) -> laravel::Result<()> {
     assert_eq!(run(7, || async { id::<i64>() }).await?, 7);
@@ -154,7 +154,7 @@ async fn a_query_built_outside_the_tenant_is_stopped(_app: Application) -> larav
         "{message}"
     );
     assert!(
-        message.contains("build the query in the closure of `laravel_tenantry::run`"),
+        message.contains("build the query in the closure of `redhaven_tenantry::run`"),
         "{message}"
     );
     Ok(())
@@ -195,8 +195,8 @@ async fn a_query_built_in_one_tenant_and_run_in_another_is_stopped(
     );
     assert!(
         message.ends_with(
-            "build the query in the closure of `laravel_tenantry::run` with \
-             `laravel_tenantry::scope`, or run it in `laravel_tenantry::central`"
+            "build the query in the closure of `redhaven_tenantry::run` with \
+             `redhaven_tenantry::scope`, or run it in `redhaven_tenantry::central`"
         ),
         "{message}"
     );
@@ -457,7 +457,7 @@ fn with_a_listener_that_migrates() -> Application {
     common::configure()
         .with_events(|events, _| {
             events.listen(async |event: Event<TenantEntered>| {
-                let migrated = laravel_tenantry::migrate(&event.id).await;
+                let migrated = redhaven_tenantry::migrate(&event.id).await;
                 let result = migrated.as_ref().map(drop).map_err(ToString::to_string);
                 RELISTENED
                     .lock()
@@ -511,7 +511,7 @@ async fn a_listener_of_a_create_can_create_a_tenant(_app: Application) -> larave
     Ok(())
 }
 
-laravel_tenantry::tenant_migrations!(fn migrations_that_migrate = "tests/migrations/migrating");
+redhaven_tenantry::tenant_migrations!(fn migrations_that_migrate = "tests/migrations/migrating");
 
 fn with_a_migration_that_migrates() -> Application {
     let provider = TenantryServiceProvider::new().tenant_database(migrations_that_migrate());
@@ -541,7 +541,7 @@ async fn a_migration_cannot_migrate_a_tenant(_app: Application) -> laravel::Resu
     Ok(())
 }
 
-laravel_tenantry::tenant_migrations!(fn migrations_that_delete = "tests/migrations/deleting");
+redhaven_tenantry::tenant_migrations!(fn migrations_that_delete = "tests/migrations/deleting");
 
 fn with_a_migration_that_deletes() -> Application {
     let provider = TenantryServiceProvider::new().tenant_database(migrations_that_delete());
@@ -556,13 +556,16 @@ async fn a_migration_cannot_delete_a_tenant(_app: Application) -> laravel::Resul
     let row = values! { id: id.as_str(), data: &json!({}) };
     central(|| laravel::db::table("tenants").insert(row)).await?;
 
-    assert_stopped!(Error::MigratesInMigration, [laravel_tenantry::migrate(&id)]);
+    assert_stopped!(
+        Error::MigratesInMigration,
+        [redhaven_tenantry::migrate(&id)]
+    );
     let tenant = tenants::find(&id).await?.expect("the tenant stays");
     assert!(!tenant.down);
     Ok(())
 }
 
-laravel_tenantry::tenant_migrations!(fn migrations_that_rebuild = "tests/migrations/rebuilding");
+redhaven_tenantry::tenant_migrations!(fn migrations_that_rebuild = "tests/migrations/rebuilding");
 
 /// An application in which each tenant's database has the tenant table `memos`.
 fn with_a_tenant_table_in_each_database() -> Application {
@@ -645,19 +648,19 @@ async fn a_create_that_ends_before_its_end_keeps_no_tenant(
 
 #[laravel::test(app = common::create)]
 async fn migrate_needs_a_tenant_database(_app: Application) -> laravel::Result<()> {
-    assert_stopped!(Error::NoTenantDatabase, [laravel_tenantry::migrate(1)]);
+    assert_stopped!(Error::NoTenantDatabase, [redhaven_tenantry::migrate(1)]);
     Ok(())
 }
 
 #[laravel::test(app = common::create)]
 async fn spawn_keeps_the_tenant(_app: Application) -> laravel::Result<()> {
-    let spawned = || async { laravel_tenantry::spawn(async { id::<i64>() }).await? };
+    let spawned = || async { redhaven_tenantry::spawn(async { id::<i64>() }).await? };
 
     assert_eq!(run(7, spawned).await?, 7);
     assert_stopped!(Error::NoTenant, [central(spawned), spawned()]);
 
     seed().await?;
-    let projects = || async { laravel_tenantry::spawn(ours()).await? };
+    let projects = || async { redhaven_tenantry::spawn(ours()).await? };
     assert_eq!(run(2, projects).await?, ["Gamma"]);
     assert_eq!(central(projects).await?, ["Alpha", "Beta", "Gamma"]);
     Ok(())

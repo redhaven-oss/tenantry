@@ -97,7 +97,7 @@ laravel::db::migrations!(fn registry_migrations = "database/migrations");
 ///
 /// ```no_run
 /// use laravel::Application;
-/// use laravel_tenantry::TenantryServiceProvider;
+/// use redhaven_tenantry::TenantryServiceProvider;
 ///
 /// Application::configure().with_providers(|providers| {
 ///     providers.add(TenantryServiceProvider::new().tenant_table("projects"));
@@ -161,7 +161,7 @@ impl TenantryServiceProvider {
     /// A [`TenantTable`] names other columns:
     ///
     /// ```
-    /// use laravel_tenantry::{TenantTable, TenantryServiceProvider};
+    /// use redhaven_tenantry::{TenantTable, TenantryServiceProvider};
     ///
     /// TenantryServiceProvider::new()
     ///     .tenant_table("projects")
@@ -181,9 +181,9 @@ impl TenantryServiceProvider {
     ///
     /// ```no_run
     /// use laravel::model::model;
-    /// use laravel_tenantry::TenantryServiceProvider;
+    /// use redhaven_tenantry::TenantryServiceProvider;
     ///
-    /// #[laravel_tenantry::tenant_model(column = team_id)]
+    /// #[redhaven_tenantry::tenant_model(column = team_id)]
     /// #[model]
     /// pub struct Document {
     ///     #[key]
@@ -232,7 +232,7 @@ impl TenantryServiceProvider {
     /// that tenant. [`by`] has the resolvers.
     ///
     /// ```no_run
-    /// use laravel_tenantry::{TenantryServiceProvider, by};
+    /// use redhaven_tenantry::{TenantryServiceProvider, by};
     ///
     /// TenantryServiceProvider::new()
     ///     .identify(by::domain())
@@ -258,9 +258,9 @@ impl TenantryServiceProvider {
     /// Gives each tenant a database of its own, which `migrations` build.
     ///
     /// ```ignore
-    /// use laravel_tenantry::TenantryServiceProvider;
+    /// use redhaven_tenantry::TenantryServiceProvider;
     ///
-    /// laravel_tenantry::tenant_migrations!(fn tenant_migrations = "database/migrations/tenant");
+    /// redhaven_tenantry::tenant_migrations!(fn tenant_migrations = "database/migrations/tenant");
     ///
     /// TenantryServiceProvider::new().tenant_database(tenant_migrations());
     /// ```
@@ -335,7 +335,7 @@ impl TenantryServiceProvider {
     ///
     /// ```no_run
     /// use laravel::db::seeder;
-    /// use laravel_tenantry::TenantryServiceProvider;
+    /// use redhaven_tenantry::TenantryServiceProvider;
     ///
     /// #[seeder]
     /// async fn database() -> laravel::Result<()> {
@@ -470,7 +470,7 @@ fn keep_central(config: &mut Config) {
 #[derive(Debug, thiserror::Error, Status)]
 pub enum Error {
     /// [`id`] ran outside [`run`].
-    #[error("no tenant is active; run this work in `laravel_tenantry::run`")]
+    #[error("no tenant is active; run this work in `redhaven_tenantry::run`")]
     NoTenant,
     /// [`id`] asked for a type that the tenant's ID isn't.
     #[error("the tenant ID `{id}` isn't of the requested type")]
@@ -633,7 +633,7 @@ pub enum Error {
     /// guard can't check fails with [`Error::Unchecked`] instead.
     #[error(
         "the statement {} uses the tenant table `{table}`, but no tenant is active; run it in \
-         `laravel_tenantry::run`, or in `laravel_tenantry::central`",
+         `redhaven_tenantry::run`, or in `redhaven_tenantry::central`",
         guard::At(.location)
     )]
     Outside {
@@ -679,7 +679,7 @@ pub enum Error {
          tenant, or with a number, or inserts such a key; `scope` writes the tenant that it is called in, as text, so \
          a query built in one tenant and run in another names the first, and a tenant key names the tenant of its \
          row; use a tenant key in the tenant that it names, build the query in the closure of \
-         `laravel_tenantry::run` with `laravel_tenantry::scope`, or run it in `laravel_tenantry::central`",
+         `redhaven_tenantry::run` with `redhaven_tenantry::scope`, or run it in `redhaven_tenantry::central`",
         guard::At(.location)
     )]
     OtherTenant {
@@ -722,7 +722,7 @@ pub enum Error {
     #[error(
         "the insert {} into the tenant table `{table}` sets no `{column}`; create the row with `create!` of a \
          tenant model, which sets it, or set it in the insert: the tenant column to the tenant's ID, which \
-         `laravel_tenantry::id` returns, and a tenant key to a key of the tenant, which `TenantKey::of` returns",
+         `redhaven_tenantry::id` returns, and a tenant key to a key of the tenant, which `TenantKey::of` returns",
         guard::At(.location)
     )]
     UnscopedInsert {
@@ -742,7 +742,7 @@ pub enum Error {
     /// names its tenant, so a new key can move the row to another tenant.
     #[error(
         "the statement {} sets `{column}` of the tenant table `{table}` in an update, which can move \
-         rows to another tenant; leave `{column}` out of the update, or move the rows in `laravel_tenantry::central`",
+         rows to another tenant; leave `{column}` out of the update, or move the rows in `redhaven_tenantry::central`",
         guard::At(.location)
     )]
     MovesRows {
@@ -770,7 +770,7 @@ pub enum Error {
     /// or else the first that the provider names.
     #[error(
         "the statement {} on the tenant table `{table}` can't be checked for a tenant; run it in \
-         `laravel_tenantry::central`",
+         `redhaven_tenantry::central`",
         guard::At(.location)
     )]
     Unchecked {

@@ -12,7 +12,7 @@ pub fn routes(channel: &mut Channels) {
 async fn member(Params((tenant, project)): Params<(String, i64)>, user: Authenticated<User>) -> laravel::Result<bool> {
     // Without `is`, a user of one tenant could subscribe to the channel of another tenant's
     // project with the same ID.
-    if !laravel_tenantry::is(&tenant) {
+    if !redhaven_tenantry::is(&tenant) {
         return Ok(false);
     }
 

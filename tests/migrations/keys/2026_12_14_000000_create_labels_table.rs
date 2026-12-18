@@ -1,5 +1,5 @@
 use laravel::db::Transaction;
-use laravel_tenantry::TenantKey;
+use redhaven_tenantry::TenantKey;
 
 /// A table with tenant keys and no check that each key starts with its row's tenant.
 pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {

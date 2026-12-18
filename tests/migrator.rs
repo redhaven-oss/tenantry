@@ -25,11 +25,11 @@ use laravel::db::AssertSqlSafe;
 use laravel::db::{self, Connection, Driver, values};
 use laravel::testing::prelude::*;
 use laravel_database::db::migrations::Migrator;
-use laravel_tenantry::{TenantMigrations, TenantryServiceProvider, central, migrate};
+use redhaven_tenantry::{TenantMigrations, TenantryServiceProvider, central, migrate};
 use serde_json::json;
 
-laravel_tenantry::tenant_migrations!(fn of_tenantry = "tests/migrations/parity");
-laravel_tenantry::tenant_migrations!(fn later_of_tenantry = "tests/migrations/parity_later");
+redhaven_tenantry::tenant_migrations!(fn of_tenantry = "tests/migrations/parity");
+redhaven_tenantry::tenant_migrations!(fn later_of_tenantry = "tests/migrations/parity_later");
 laravel::db::migrations!(fn of_the_framework = "tests/migrations/parity");
 laravel::db::migrations!(fn later_of_the_framework = "tests/migrations/parity_later");
 

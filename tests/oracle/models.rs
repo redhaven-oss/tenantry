@@ -6,10 +6,10 @@
 use laravel::model::{
     BelongsTo, BelongsToMany, HasMany, MorphMany, MorphTo, MorphType, model, morph,
 };
-use laravel_tenantry::{TenantKey, TenantModel};
+use redhaven_tenantry::{TenantKey, TenantModel};
 
 /// A tenant's ticket.
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model(connection = "central", table = "oracle_tickets")]
 pub struct Ticket {
     pub id: TenantKey,
@@ -31,7 +31,7 @@ pub struct Ticket {
 }
 
 /// A reply to a ticket of its own tenant.
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model(connection = "central", table = "oracle_replies")]
 pub struct Reply {
     pub id: TenantKey,
@@ -44,7 +44,7 @@ pub struct Reply {
 }
 
 /// A label of tickets: a tenant model on each side of a `belongs_to_many`.
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model(connection = "central", table = "oracle_labels")]
 pub struct Label {
     pub id: TenantKey,
@@ -70,7 +70,7 @@ pub enum Notable {
 }
 
 /// A note on a ticket or a label: a tenant model with a `morph_to`.
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model(connection = "central", table = "oracle_notes")]
 pub struct Note {
     pub id: TenantKey,

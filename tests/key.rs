@@ -5,13 +5,13 @@ use laravel::db::{self, col, values};
 use laravel::model::{BelongsTo, HasMany, create, model, row, update};
 use laravel::testing::prelude::*;
 use laravel::url::RouteParam;
-use laravel_tenantry::{
+use redhaven_tenantry::{
     Error, Ours, TenantCondition, TenantKey, TenantModel, TenantryServiceProvider, by, central,
     run, tenants,
 };
 use serde::Deserialize;
 
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model]
 #[derive(Deserialize)]
 pub struct Board {
@@ -22,7 +22,7 @@ pub struct Board {
     pub cards: HasMany<Card>,
 }
 
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model]
 #[derive(Deserialize)]
 pub struct Card {
@@ -35,7 +35,7 @@ pub struct Card {
 }
 
 /// A tenant model whose table has no check that each key starts with its row's tenant.
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model]
 pub struct Label {
     pub id: TenantKey,
@@ -97,11 +97,11 @@ fn with_routes() -> Application {
         .create()
 }
 
-fn acme() -> laravel_tenantry::TenantId {
+fn acme() -> redhaven_tenantry::TenantId {
     tenant_id("acme")
 }
 
-fn globex() -> laravel_tenantry::TenantId {
+fn globex() -> redhaven_tenantry::TenantId {
     tenant_id("globex")
 }
 
@@ -317,7 +317,7 @@ async fn an_insert_by_a_bound_key_or_without_a_key_is_stopped(
             error.to_string().ends_with(
                 "into the tenant table `labels` sets no `id`; create the row with `create!` of a \
                  tenant model, which sets it, or set it in the insert: the tenant column to the \
-                 tenant's ID, which `laravel_tenantry::id` returns, and a tenant key to a key of \
+                 tenant's ID, which `redhaven_tenantry::id` returns, and a tenant key to a key of \
                  the tenant, which `TenantKey::of` returns"
             ),
             "{error}"
@@ -326,7 +326,7 @@ async fn an_insert_by_a_bound_key_or_without_a_key_is_stopped(
         create!(Board { name: "Roadmap" }).await?;
         let boards = db::table("boards")
             .select(["id", "tenant_id", "name"])
-            .filter(laravel_tenantry::scope(col("tenant_id")));
+            .filter(redhaven_tenantry::scope(col("tenant_id")));
         let copy = db::table("labels").insert_using(["id", "tenant_id", "name"], boards);
         assert_stopped!(Error::Unchecked { .. }, [copy]);
 

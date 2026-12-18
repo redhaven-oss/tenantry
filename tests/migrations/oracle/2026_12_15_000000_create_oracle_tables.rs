@@ -1,5 +1,5 @@
 use laravel::db::Transaction;
-use laravel_tenantry::TenantKey;
+use redhaven_tenantry::TenantKey;
 
 /// The oracle's tenant tables, with a check of each tenant key, and a join table as an app writes
 /// one: two keys whose rows go with either row, and no tenant column.

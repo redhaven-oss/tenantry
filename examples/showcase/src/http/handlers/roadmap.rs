@@ -7,7 +7,7 @@ use crate::models::Project;
 /// of `/acme/roadmap`.
 pub async fn show(Params(tenant): Params<String>) -> laravel::Result<Page> {
     // On a tenant's own host, the host names the tenant, and the parameter is any text.
-    laravel::abort_unless(laravel_tenantry::is(&tenant), 404)?;
+    laravel::abort_unless(redhaven_tenantry::is(&tenant), 404)?;
 
     let projects = Project::query()
         .filter(Project::public.eq(true))

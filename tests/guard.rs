@@ -10,7 +10,7 @@ use laravel::db::{self, col};
 use laravel::model::{Fill, create, model, row, update};
 use laravel::routing::RouteModel;
 use laravel::testing::prelude::*;
-use laravel_tenantry::{
+use redhaven_tenantry::{
     Error, Ours, TenantCondition, TenantModel, TenantTable, TenantryServiceProvider, central, run,
     scope,
 };
@@ -193,10 +193,10 @@ async fn the_error_of_an_unscoped_query_names_its_cause_and_its_fix(
     let gamma = project("Gamma").await?;
     let before = Project::ours();
     let in_central = central(|| async { Project::ours() }).await;
-    let in_run = "build the query in the closure of `laravel_tenantry::run`";
+    let in_run = "build the query in the closure of `redhaven_tenantry::run`";
     let loose = "with its `tenant_id` condition under `OR` or `NOT`, or other than \
                  `tenant_id = <the tenant>`, so it can reach the rows of other tenants; join \
-                 `laravel_tenantry::scope` to the other conditions with `&`, or give it a \
+                 `redhaven_tenantry::scope` to the other conditions with `&`, or give it a \
                  `filter` of its own";
 
     run(1, || async {
@@ -238,8 +238,8 @@ async fn the_error_of_an_unscoped_query_names_its_cause_and_its_fix(
 
         let missing = "uses the tenant table `projects` without a `tenant_id` condition; start it \
                        from the tenant model's `ours()`, such as `ours().find(id)` in place of \
-                       `find(id)`, or filter it with `laravel_tenantry::scope`, or run it in \
-                       `laravel_tenantry::central`";
+                       `find(id)`, or filter it with `redhaven_tenantry::scope`, or run it in \
+                       `redhaven_tenantry::central`";
         let (condition, at, message) = unscoped_at(Project::query().count().await, line!());
         assert_eq!(condition, TenantCondition::Missing);
         assert_eq!(
@@ -271,15 +271,15 @@ async fn a_statement_outside_a_tenant_is_stopped(_app: Application) -> laravel::
     assert_eq!(
         read,
         "the statement of a framework function, such as a model's `get` or `find`, uses the \
-         tenant table `projects`, but no tenant is active; run it in `laravel_tenantry::run`, \
-         or in `laravel_tenantry::central`"
+         tenant table `projects`, but no tenant is active; run it in `redhaven_tenantry::run`, \
+         or in `redhaven_tenantry::central`"
     );
     assert_stopped!(
         Error::Outside { .. },
         [
             Project::query().get(),
             Project::query()
-                .filter(laravel_tenantry::scope(Project::tenant_id))
+                .filter(redhaven_tenantry::scope(Project::tenant_id))
                 .get(),
         ]
     );
@@ -622,7 +622,7 @@ async fn an_update_that_sets_the_tenant_column_is_stopped_before_the_database(
         let message = error.to_string();
         assert!(
             message.contains("sets `tenant_id` of the tenant table `projects` in an update")
-                && message.contains("move the rows in `laravel_tenantry::central`"),
+                && message.contains("move the rows in `redhaven_tenantry::central`"),
             "{message}"
         );
         let reached = statements.lock().unwrap().clone();
@@ -874,7 +874,7 @@ async fn a_database_assertion_on_a_tenant_table_runs_in_central(
         let stopped = panic_of(assertion).await.expect("the assertion passed");
         assert!(
             stopped.contains("no tenant is active")
-                && stopped.contains("`laravel_tenantry::central`"),
+                && stopped.contains("`redhaven_tenantry::central`"),
             "{stopped}"
         );
     }
@@ -930,7 +930,7 @@ async fn a_table_names_its_tenant_column_and_its_key(_app: Application) -> larav
             error.ends_with(
                 "into the tenant table `documents` sets no `team_id`; create the row with `create!` \
                  of a tenant model, which sets it, or set it in the insert: the tenant column to the \
-                 tenant's ID, which `laravel_tenantry::id` returns, and a tenant key to a key of the \
+                 tenant's ID, which `redhaven_tenantry::id` returns, and a tenant key to a key of the \
                  tenant, which `TenantKey::of` returns"
             ),
             "{error}"
@@ -1016,7 +1016,7 @@ async fn each_character_of_an_id_reads_back_from_the_sql(_app: Application) -> l
     let taylor = seed().await?;
     let characters: Vec<String> = (0..=u8::MAX)
         .map(|byte| char::from(byte).to_string())
-        .filter(|text| text.parse::<laravel_tenantry::TenantId>().is_ok())
+        .filter(|text| text.parse::<redhaven_tenantry::TenantId>().is_ok())
         .collect();
     assert_eq!(
         characters.len(),

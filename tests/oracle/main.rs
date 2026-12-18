@@ -30,7 +30,7 @@ use std::time::Instant;
 
 use laravel::config::database::ConnectionConfig;
 use laravel::testing::prelude::*;
-use laravel_tenantry::{TenantTable, TenantryServiceProvider, by};
+use redhaven_tenantry::{TenantTable, TenantryServiceProvider, by};
 
 use self::check::{CENTRAL, Leak, Snapshot, Tally};
 use self::models::{Label, Note, Reply, Ticket};
@@ -40,7 +40,7 @@ use self::sql::{Dialect, Sql};
 use self::work::Op;
 
 laravel::db::migrations!(fn central_migrations = "tests/migrations/oracle");
-laravel_tenantry::tenant_migrations!(fn tenant_migrations = "tests/migrations/oracle_tenant");
+redhaven_tenantry::tenant_migrations!(fn tenant_migrations = "tests/migrations/oracle_tenant");
 
 /// The oracle's application. Each tenant's database is beside the central database, its name
 /// `oracle_tenant_` and the tenant's ID. The header `X-Tenant` names the tenant of a request.

@@ -3,7 +3,7 @@
 use app::models::{Project, User};
 use app::testing::{id, tenant, url};
 use laravel::testing::prelude::*;
-use laravel_tenantry::{central, run, tenants};
+use redhaven_tenantry::{central, run, tenants};
 
 #[laravel::test]
 async fn tenants_list_shows_each_tenant(app: Application) -> laravel::Result<()> {

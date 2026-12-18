@@ -1,5 +1,5 @@
 use laravel::db::Transaction;
-use laravel_tenantry::TenantKey;
+use redhaven_tenantry::TenantKey;
 
 pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()

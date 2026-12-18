@@ -1,7 +1,7 @@
 use laravel::broadcast;
 use laravel::queue::{IntoMiddleware, Queueable, job};
 use laravel::storage;
-use laravel_tenantry::{TenantId, channel, run};
+use redhaven_tenantry::{TenantId, channel, run};
 use serde_json::json;
 
 use crate::models::{Project, Task};
@@ -16,7 +16,7 @@ pub struct ExportTasks {
 #[job]
 impl ExportTasks {
     fn middleware(&self) -> impl IntoMiddleware {
-        laravel_tenantry::in_tenant(self.tenant_id.clone())
+        redhaven_tenantry::in_tenant(self.tenant_id.clone())
     }
 
     pub async fn handle(self) -> laravel::Result<()> {
@@ -55,6 +55,6 @@ impl ExportTasks {
 impl ExportTasks {
     /// The file of a project's export, under the current tenant's directory.
     pub fn path(project_id: i64) -> String {
-        laravel_tenantry::path(format!("exports/project-{project_id}.csv"))
+        redhaven_tenantry::path(format!("exports/project-{project_id}.csv"))
     }
 }

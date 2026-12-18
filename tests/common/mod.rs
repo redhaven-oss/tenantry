@@ -21,7 +21,7 @@ use laravel::db::{self, Connection, Driver, values};
 use laravel::foundation::ApplicationBuilder;
 use laravel::model::{HasMany, create, model, row};
 use laravel::testing::prelude::*;
-use laravel_tenantry::{TenantId, TenantModel, TenantryServiceProvider};
+use redhaven_tenantry::{TenantId, TenantModel, TenantryServiceProvider};
 
 #[model]
 pub struct User {
@@ -33,7 +33,7 @@ pub struct User {
     pub unscoped_projects: HasMany<Project>,
 }
 
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model]
 pub struct Project {
     pub id: i64,
@@ -63,14 +63,14 @@ pub fn configure() -> ApplicationBuilder {
 }
 
 laravel::db::migrations!(pub fn app_migrations = "tests/migrations/app");
-laravel_tenantry::tenant_migrations!(pub fn tenant_migrations = "tests/migrations/tenant");
+redhaven_tenantry::tenant_migrations!(pub fn tenant_migrations = "tests/migrations/tenant");
 laravel::db::migrations!(pub fn ticket_migrations = "tests/migrations/tickets");
 
 /// A tenant model whose tenant column is text, with a foreign key to `tenants.id` that refuses the
 /// delete of a tenant that has tickets. It names the application's connection, as a tenant model
 /// beside a database for each tenant does. `tests/migrations/tickets` has its table, which needs
 /// the `tenants` table.
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model(connection = "app")]
 pub struct Ticket {
     pub id: i64,
@@ -82,7 +82,7 @@ pub struct Ticket {
 /// tenant table without a tenant model. The reply names the application's connection, as the
 /// ticket does, so both stay in the application's database beside a database for each tenant.
 pub async fn write_ticket() -> laravel::Result<()> {
-    let name: String = laravel_tenantry::id()?;
+    let name: String = redhaven_tenantry::id()?;
     let ticket = create!(Ticket {
         subject: name.clone()
     })
@@ -280,13 +280,13 @@ pub async fn seed() -> laravel::Result<User> {
 /// The ID of the project with the name `name`. A database gives the next test other IDs.
 pub async fn project(name: &str) -> laravel::Result<i64> {
     let ids = Project::query().filter(Project::name.eq(name));
-    let ids = laravel_tenantry::central(|| ids.pluck(Project::id)).await?;
+    let ids = redhaven_tenantry::central(|| ids.pluck(Project::id)).await?;
     Ok(ids[0])
 }
 
 /// The names of the projects of every tenant.
 pub async fn names() -> laravel::Result<Vec<String>> {
-    laravel_tenantry::central(|| Project::query().order_by(Project::id).pluck(Project::name)).await
+    redhaven_tenantry::central(|| Project::query().order_by(Project::id).pluck(Project::name)).await
 }
 
 /// The statements that reach the database from now on.
@@ -321,13 +321,13 @@ pub async fn panic_of(work: impl IntoFuture<Output = ()>) -> Option<String> {
     .await
 }
 
-/// Asserts that each piece of work fails with the given [`laravel_tenantry::Error`].
+/// Asserts that each piece of work fails with the given [`redhaven_tenantry::Error`].
 macro_rules! assert_stopped {
     ($error:pat, [$($work:expr),* $(,)?]) => {
         $(
             let error = $work.await.err().expect(concat!(stringify!($work), " wasn't stopped"));
             assert!(
-                matches!(error.downcast_ref::<laravel_tenantry::Error>(), Some($error)),
+                matches!(error.downcast_ref::<redhaven_tenantry::Error>(), Some($error)),
                 "{}: {error}",
                 stringify!($work)
             );

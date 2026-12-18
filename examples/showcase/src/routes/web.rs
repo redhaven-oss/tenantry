@@ -2,7 +2,7 @@ use laravel::auth::{Authenticate, RedirectIfAuthenticated};
 use laravel::http::middleware::Throttle;
 use laravel::prelude::*;
 use laravel::routing::{Action, resource};
-use laravel_tenantry::{require_central, require_tenant, throttle};
+use redhaven_tenantry::{require_central, require_tenant, throttle};
 
 use crate::http::handlers::admin::{companies, invoices as all_invoices};
 use crate::http::handlers::{api_token, dashboard, home, impersonation, invoices, projects, roadmap, sessions, tasks};

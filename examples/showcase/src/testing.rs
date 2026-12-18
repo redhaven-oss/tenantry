@@ -1,6 +1,6 @@
 use laravel::Application;
 use laravel::foundation::ApplicationBuilder;
-use laravel_tenantry::{Tenant, TenantId, tenants};
+use redhaven_tenantry::{Tenant, TenantId, tenants};
 use serde_json::json;
 
 /// A fresh application for tests, with the settings below. The tests run on SQLite, or on the

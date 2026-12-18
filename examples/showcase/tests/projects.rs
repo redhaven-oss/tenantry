@@ -6,7 +6,7 @@ use app::testing::{id, tenant, url};
 use laravel::broadcast;
 use laravel::model::create;
 use laravel::testing::prelude::*;
-use laravel_tenantry::run;
+use redhaven_tenantry::run;
 
 #[laravel::test]
 async fn each_tenant_sees_only_its_own_database(app: Application) -> laravel::Result<()> {
@@ -202,7 +202,7 @@ async fn a_database_assertion_names_the_tenants_connection(app: Application) -> 
         .connection("tenant_globex")
         .await;
     // A tenant table of the central database is counted in `central`, across the tenants.
-    laravel_tenantry::central(|| app.assert_database_count("usage_events", 0)).await;
+    redhaven_tenantry::central(|| app.assert_database_count("usage_events", 0)).await;
 
     Ok(())
 }

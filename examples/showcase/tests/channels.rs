@@ -4,7 +4,7 @@ use app::models::{Project, User};
 use app::testing::{id, tenant, url};
 use laravel::model::create;
 use laravel::testing::prelude::*;
-use laravel_tenantry::run;
+use redhaven_tenantry::run;
 
 fn app_with_reverb() -> Application {
     // `log` and `discard` authorize no channel, so the test names a Reverb connection. The

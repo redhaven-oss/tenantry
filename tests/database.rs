@@ -15,7 +15,7 @@ use laravel::db::{self, Driver, col, values};
 use laravel::model::{HasMany, create, model, update};
 use laravel::storage;
 use laravel::testing::prelude::*;
-use laravel_tenantry::{
+use redhaven_tenantry::{
     Error, TenantCondition, TenantMigrations, TenantModel, TenantryServiceProvider, central,
     migrate, run, scope, tenants,
 };
@@ -106,7 +106,7 @@ async fn a_run_of_a_tenant_without_a_generation_that_started_before_its_delete_w
     migrate(tenant_id("acme")).await?;
     let (started, has_started) = tokio::sync::oneshot::channel();
     let (go, goes) = tokio::sync::oneshot::channel::<()>();
-    let old = laravel_tenantry::spawn(run(tenant_id("acme"), async move || {
+    let old = redhaven_tenantry::spawn(run(tenant_id("acme"), async move || {
         started.send(()).unwrap();
         goes.await.unwrap();
         create!(Note { body: "old acme" }).await
@@ -155,7 +155,7 @@ async fn each_tenant_reads_and_writes_its_own_database(_app: Application) -> lar
 }
 
 /// The tickets, through a tenant model without a connection.
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model(table = "tickets")]
 struct Unnamed {
     id: i64,
@@ -263,7 +263,7 @@ async fn a_query_without_a_connection_reads_the_tenants_database(
     Ok(())
 }
 
-laravel_tenantry::tenant_migrations!(fn same_names = "tests/migrations/same_names");
+redhaven_tenantry::tenant_migrations!(fn same_names = "tests/migrations/same_names");
 
 /// The application of `with_both_modes`, whose tenant databases have a `replies` table, with the
 /// name of a tenant table, and a `projects` table, with the name of the table of the tenant model
@@ -428,7 +428,7 @@ async fn a_statement_that_moves_a_connection_fails_only_on_a_tenants_connection(
 #[laravel::test(app = create)]
 #[expect(
     clippy::disallowed_methods,
-    reason = "the test checks what a task without `laravel_tenantry::spawn` keeps"
+    reason = "the test checks what a task without `redhaven_tenantry::spawn` keeps"
 )]
 async fn the_default_connection_follows_the_tenant(_app: Application) -> laravel::Result<()> {
     let connection =
@@ -451,7 +451,7 @@ async fn the_default_connection_follows_the_tenant(_app: Application) -> laravel
     .await
 }
 
-laravel_tenantry::tenant_migrations!(fn member_migrations = "tests/migrations/members");
+redhaven_tenantry::tenant_migrations!(fn member_migrations = "tests/migrations/members");
 
 /// A member, in a tenant's database.
 #[model]
@@ -679,7 +679,7 @@ fn jobs_follow_the_default_connection_without_a_tenant_database(_app: Applicatio
 fn with_typed_options() -> Application {
     use laravel::config::database::{MySqlOptions, PostgresOptions, Source, SqliteOptions};
 
-    let typed = |_: &laravel_tenantry::Tenant| {
+    let typed = |_: &redhaven_tenantry::Tenant| {
         let mut connection = db::manager()
             .configuration("app")
             .expect("the application's connection");

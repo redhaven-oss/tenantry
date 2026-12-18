@@ -5,7 +5,7 @@ use crate::models::{Comment, Project, Task, User};
 /// Demo data for the current tenant: users, projects, tasks, comments, and members. A tenant
 /// seeder needs no `#[seeder]`: `demo:install` and `tenants:seed demo` run it as the tenant.
 pub async fn demo() -> laravel::Result<()> {
-    let tenant: String = laravel_tenantry::id()?;
+    let tenant: String = redhaven_tenantry::id()?;
 
     let owner = create!(User::factory() {
         name: "Olivia Owner",

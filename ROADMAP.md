@@ -2,7 +2,7 @@
 
 This file records the gaps of one-database mode. For each gap, it says what Tenantry does, and what stays the application's job, and why. The gap numbers are from the test application's report, `TENANTRY_GAPS.md`.
 
-In one-database mode, tenant rows share tables and carry a `tenant_id`. The application names those tables with `tenant_model` or `tenant_table`. The application once wrote four things by hand for each tenant model. Now `#[laravel_tenantry::tenant_model]` writes the `creating` hook, and checks the filter of each relationship. `Project::ours()` takes the place of `find`, and a handler takes `Ours<Project>` in place of `Project`. The guard in `src/guard.rs` stops a statement that still forgets its condition, or that names another tenant.
+In one-database mode, tenant rows share tables and carry a `tenant_id`. The application names those tables with `tenant_model` or `tenant_table`. The application once wrote four things by hand for each tenant model. Now `#[redhaven_tenantry::tenant_model]` writes the `creating` hook, and checks the filter of each relationship. `Project::ours()` takes the place of `find`, and a handler takes `Ours<Project>` in place of `Project`. The guard in `src/guard.rs` stops a statement that still forgets its condition, or that names another tenant.
 
 ## The framework has no model-wide scopes
 
@@ -22,9 +22,9 @@ So the framework's answer to tenancy is a condition in each query. Tenantry's `s
 
 | Gap | What the application wrote | Tenantry's part |
 | --- | --- | --- |
-| GAP-23 | A `creating` hook on each tenant model that sets `tenant_id`. | Closed: `#[laravel_tenantry::tenant_model]` writes the hook. |
+| GAP-23 | A `creating` hook on each tenant model that sets `tenant_id`. | Closed: `#[redhaven_tenantry::tenant_model]` writes the hook. |
 | GAP-24 | Each query is built inside `run`, because `scope` reads the tenant when it is called. | Closed for `scope`. The `Unscoped` error names a query built before `run`, and the guard stops a query built in one tenant and run in another. A condition with a bound value stays. |
-| GAP-25 | `filter = laravel_tenantry::scope(..)` on each relationship to a tenant table. | Done: the filter is `filter = Project::scope()`, and `#[laravel_tenantry::tenant_model]` checks it when the application compiles. The relationships of other models stay with the guard. |
+| GAP-25 | `filter = redhaven_tenantry::scope(..)` on each relationship to a tenant table. | Done: the filter is `filter = Project::scope()`, and `#[redhaven_tenantry::tenant_model]` checks it when the application compiles. The relationships of other models stay with the guard. |
 | GAP-26 | The ID in place of `find`, `fresh`, `refresh`, route model binding, and a tenant model in a job. | Closed for route model binding: a handler takes `Ours<Project>`. `find`, `fresh`, and `refresh` go through `ours()`. A model in a job, `{project:slug}`, and `scope_bindings` stay. |
 | GAP-27 | `central(..)` around each database assertion in a test. | Stays. Closed by decision. |
 
@@ -34,12 +34,12 @@ GAP-28 is closed. A `TenantTable` names the tenant column and the key column of 
 
 Done. The application writes no hook for a tenant model.
 
-- **Before.** Each tenant model had `impl Hooks` with a `creating` function that calls `laravel_tenantry::id()`. The framework stops a model that forgets it. Without `#[model(hooks)]`, `create!` without a `tenant_id` doesn't compile. With `hooks`, and a hook that doesn't set `tenant_id`, the framework fails the create when it runs.
+- **Before.** Each tenant model had `impl Hooks` with a `creating` function that calls `redhaven_tenantry::id()`. The framework stops a model that forgets it. Without `#[model(hooks)]`, `create!` without a `tenant_id` doesn't compile. With `hooks`, and a hook that doesn't set `tenant_id`, the framework fails the create when it runs.
 - **Why the application can't share a hook.** A model has one `impl Hooks`, and the application owns it. The framework has no `Creating` event: its model events come after the write.
-- **What Tenantry has now.** The crate `crates/macros` gives the attribute `#[laravel_tenantry::tenant_model]`. It goes above `#[model]`:
-  - It implements the trait `laravel_tenantry::TenantModel`, which names the tenant column. `column = team_id` names another column.
+- **What Tenantry has now.** The crate `crates/macros` gives the attribute `#[redhaven_tenantry::tenant_model]`. It goes above `#[model]`:
+  - It implements the trait `redhaven_tenantry::TenantModel`, which names the tenant column. `column = team_id` names another column.
   - A model without `#[model(hooks)]` gets `hooks`, and an `impl Hooks` whose `creating` sets the tenant column.
-  - A model with `#[model(hooks)]` keeps its own `impl Hooks`. The application marks it with `#[laravel_tenantry::hooks]`, which sets the tenant column first in `creating`. Without that mark, the model doesn't compile, and the error names the mark.
+  - A model with `#[model(hooks)]` keeps its own `impl Hooks`. The application marks it with `#[redhaven_tenantry::hooks]`, which sets the tenant column first in `creating`. Without that mark, the model doesn't compile, and the error names the mark.
   - `TenantryServiceProvider::tenant_model::<Project>()` registers the tenant table from the model: its table, its tenant column, and its key. Without the call, each statement on the model's table fails with `Error::UnnamedTenantModel`, which names the call (GAP-39).
   - `TenantModel` gives `Project::ours()`, the model's query with the current tenant's condition, and `Project::scope()`, the condition alone. `scope()` returns a `TenantScope<Project>`, which `filter` and a relationship's `filter` take.
 - **Done when.** `create!(Project { name: "Delta" })` inside `run(2, ..)` saves `tenant_id` 2, and the model has no hook of its own. `tests/model.rs` checks it.
@@ -66,11 +66,11 @@ Closed for `scope`. The `Unscoped` error names a query built before `run`, and t
 
 Done for tenant models. A relationship of a tenant model to another tenant model without its filter doesn't compile.
 
-- **Before.** `#[has_many(filter = laravel_tenantry::scope(Project::tenant_id))]` on each relationship to a tenant table. The guard stopped a relationship without it, when the relationship's query ran.
+- **Before.** `#[has_many(filter = redhaven_tenantry::scope(Project::tenant_id))]` on each relationship to a tenant table. The guard stopped a relationship without it, when the relationship's query ran.
 - **Why the filter stays.** The framework removed model-wide scopes so that a filter shows where the query is built. A relationship's `filter` is that place. So Tenantry checks the filter, and doesn't write it.
-- **What Tenantry has now.** The filter is `filter = Project::scope()`, a `TenantScope<Project>`. On a model with `#[laravel_tenantry::tenant_model]`, the attribute checks each relationship:
+- **What Tenantry has now.** The filter is `filter = Project::scope()`, a `TenantScope<Project>`. On a model with `#[redhaven_tenantry::tenant_model]`, the attribute checks each relationship:
   - A relationship to a tenant model without `filter = Project::scope()` doesn't compile. The error names the relationship and the filter.
-  - A filter of another type doesn't compile either, such as `laravel_tenantry::scope(Project::tenant_id)` or the scope of another tenant model.
+  - A filter of another type doesn't compile either, such as `redhaven_tenantry::scope(Project::tenant_id)` or the scope of another tenant model.
   - `Project::scope() & ..` adds a condition, and is still a `TenantScope<Project>`.
   - A relationship to a model that isn't a tenant model needs no filter.
   - The check is in the types. It runs nothing, and writes no filter.
@@ -84,7 +84,7 @@ Done for route model binding. The application writes `ours()` in place of `find`
 
 - **Before.** `Project::find`, `fresh`, `refresh`, route model binding of a tenant model, and a tenant model stored in a job all read by `id` alone. The guard stops them. The application took the ID and read through `scope`.
 - **Why `#[model]` can't do it.** `#[model]` implements `RouteModel`, `FromRequestParts`, and the `find` functions for each model, so neither Tenantry nor the application can change them.
-- **What Tenantry has now.** `laravel_tenantry::Ours<Project>`, in `src/binding.rs`. A handler takes it in place of `Project`:
+- **What Tenantry has now.** `redhaven_tenantry::Ours<Project>`, in `src/binding.rs`. A handler takes it in place of `Project`:
   - It implements the framework's public `RouteModel`, with the parameter and the key of `Project`. Its `FromRequestParts` goes through the framework's `Bound`.
   - It finds the project by its route key, through `Project::ours()`. A project of another tenant is a 404, and so is a key that names no project.
   - In `central`, and outside a tenant, it fails with `Error::NoTenant`.

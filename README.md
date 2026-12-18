@@ -18,21 +18,21 @@ It needs `laravel-rust` 0.4. Its tests run on PostgreSQL, MySQL, MariaDB, and SQ
 ```toml
 [dependencies]
 laravel-rust = { version = "0.4", features = ["database-postgres"] }
-laravel-tenantry = "0.11"
+redhaven-tenantry = "0.12"
 ```
 
 Your application's `laravel-rust` selects the database driver: `database-postgres`, `database-mysql`, or `database-sqlite`. Tenantry uses that driver. Without one, the framework's database crate doesn't compile, and its errors don't name the cause.
 
-Tenantry 0.11 needs `laravel-rust` 0.4, and Tenantry 0.10 needs `laravel-rust` 0.3. With the other version in your application, Cargo builds both versions of the framework, one without a driver, and the build fails with those errors.
+Tenantry 0.12 needs `laravel-rust` 0.4. With another version in your application, Cargo builds both versions of the framework, one without a driver, and the build fails with those errors.
 
-Tenantry brings its own crates with it, such as `laravel-tenantry-guard` and `laravel-tenantry-macros`. Don't add them to your `Cargo.toml`.
+Tenantry brings its own crates with it, such as `redhaven-tenantry-guard` and `redhaven-tenantry-macros`. Don't add them to your `Cargo.toml`.
 
 Register the provider in `src/app.rs`, and call the methods for the parts that you want:
 
 ```rust
-use laravel_tenantry::{TenantryServiceProvider, by};
+use redhaven_tenantry::{TenantryServiceProvider, by};
 
-laravel_tenantry::tenant_migrations!(fn tenant_migrations = "database/migrations/tenant");
+redhaven_tenantry::tenant_migrations!(fn tenant_migrations = "database/migrations/tenant");
 
 Application::configure()
     .with_providers(|providers| {
@@ -56,7 +56,7 @@ An application that calls only `tenant_model` or `tenant_table` gets no tables, 
 `run` takes a tenant ID and a closure, and runs the closure's work as that tenant. `central` runs work that spans tenants, such as an admin report. The innermost `run` or `central` decides.
 
 ```rust
-use laravel_tenantry::{TenantId, central, run};
+use redhaven_tenantry::{TenantId, central, run};
 
 let acme: TenantId = "acme".parse()?;
 let projects = run(&acme, || Project::ours().get()).await?;
@@ -71,12 +71,12 @@ Tenantry 0.4 took upper case letters. A row of `tenants` with one now fails each
 
 Inside a tenant:
 
-- `laravel_tenantry::id::<String>()?` returns the tenant's ID. `id::<i64>()?` parses it.
-- `laravel_tenantry::tenant().await?` returns the tenant's row: its `id`, its `data`, and its `domains`.
+- `redhaven_tenantry::id::<String>()?` returns the tenant's ID. `id::<i64>()?` parses it.
+- `redhaven_tenantry::tenant().await?` returns the tenant's row: its `id`, its `data`, and its `domains`.
 
 Outside a tenant, both return an error.
 
-The tenant belongs to the work that you give to `run`, so two requests on one thread stay apart. `laravel::task::spawn` keeps the tenant's database, but loses the tenant's ID. `laravel_tenantry::spawn` keeps both.
+The tenant belongs to the work that you give to `run`, so two requests on one thread stay apart. `laravel::task::spawn` keeps the tenant's database, but loses the tenant's ID. `redhaven_tenantry::spawn` keeps both.
 
 ## Finding the tenant of a request
 
@@ -105,7 +105,7 @@ The host resolvers match a domain. The others read a tenant ID.
 Put `require_tenant` on the routes of the tenants, and `require_central` on the routes of the application itself. Each one answers the other kind of request with a 404.
 
 ```rust
-use laravel_tenantry::require_tenant;
+use redhaven_tenantry::require_tenant;
 
 route.middleware(require_tenant).group(|route| {
     route.get("/dashboard", dashboard::show);
@@ -115,7 +115,7 @@ route.middleware(require_tenant).group(|route| {
 For any other way, write a resolver:
 
 ```rust
-use laravel_tenantry::{Resolver, Tenant, TenantId, tenants};
+use redhaven_tenantry::{Resolver, Tenant, TenantId, tenants};
 
 struct ByApiKey;
 
@@ -142,10 +142,10 @@ Things to know:
 
 ## The tenants
 
-`laravel_tenantry::tenants` reads and writes the `tenants` and `domains` tables. They are always in the application's own database.
+`redhaven_tenantry::tenants` reads and writes the `tenants` and `domains` tables. They are always in the application's own database.
 
 ```rust
-use laravel_tenantry::{TenantId, tenants};
+use redhaven_tenantry::{TenantId, tenants};
 
 let id: TenantId = "acme".parse()?;
 let acme = tenants::create()
@@ -190,7 +190,7 @@ With a tenant database, `create` also creates the database and migrates it. `del
 
 - A `create` that fails, or that ends before its end, keeps no tenant. A `create` without `.id` that fails also drops the database that it made, because no other work can have that UUID. With `.id`, the database can stay, with some of the migrations, and the next `create` of the same ID completes it. A database also stays when the `create` ends before its end, or when the server is away for the drop too. What its listeners did also stays, such as a job that they dispatched.
 - No other work sees the tenant before its tables exist. A request, a `delete`, or a `migrate` for it gets "the tenant doesn't exist" until then. Only `run` with the same ID, in the same process, reaches the database during the build.
-- The work that builds the tenant runs as the tenant. So a `TenantEntered` listener reads it with `laravel_tenantry::tenant()`, and can call `migrate` for it. The `tenants` table doesn't have it yet: `tenants::find` returns nothing, `tenants::add_domain` gets "the tenant doesn't exist", and a central row can't refer to it. Do that work in a `TenantCreated` listener.
+- The work that builds the tenant runs as the tenant. So a `TenantEntered` listener reads it with `redhaven_tenantry::tenant()`, and can call `migrate` for it. The `tenants` table doesn't have it yet: `tenants::find` returns nothing, `tenants::add_domain` gets "the tenant doesn't exist", and a central row can't refer to it. Do that work in a `TenantCreated` listener.
 - One `create` runs at a time in a process, and the others wait. So a second `create` of the same ID gets "the tenant already exists".
 - A lock for the tenant's database lets one process migrate it at a time. So when two processes create the same ID at the same moment, the second one waits, runs no migration, and gets "the tenant already exists". Two `tenants:migrate` commands are safe for the same reason. A SQLite database in memory has no such lock, because one process owns it.
 - On PostgreSQL, Tenantry 0.1 took its lock inside the tenant's database, and Tenantry 0.3 doesn't take that lock. So to upgrade from Tenantry 0.1, deploy 0.2 to each process before 0.3.
@@ -244,7 +244,7 @@ tenants::up(&acme.id).await?;
 A user of the central application can log in as a user of a tenant, without that user's password. The central application makes a token and sends its user to the tenant. The tenant trades the token for the user to log in.
 
 ```rust
-use laravel_tenantry::{TenantId, impersonation, tenants};
+use redhaven_tenantry::{TenantId, impersonation, tenants};
 
 /// On the central application: send the admin to the tenant, as the user.
 pub async fn store(Params((tenant, user_id)): Params<(String, i64)>) -> laravel::Result<Redirect> {
@@ -269,12 +269,12 @@ A token works once, for 60 seconds, and only on the tenant that it was made for.
 
 ## One database
 
-Give each tenant table a `tenant_id` column. Put `#[laravel_tenantry::tenant_model]` above the `#[model]` of its model:
+Give each tenant table a `tenant_id` column. Put `#[redhaven_tenantry::tenant_model]` above the `#[model]` of its model:
 
 ```rust
 use laravel::model::model;
 
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model]
 pub struct Project {
     pub id: i64,
@@ -286,14 +286,14 @@ pub struct Project {
 Name the model with `tenant_model`. Its table becomes a tenant table, with the model's tenant column and key. The `tenants` table itself isn't a tenant table.
 
 ```rust
-use laravel_tenantry::TenantryServiceProvider;
+use redhaven_tenantry::TenantryServiceProvider;
 
 TenantryServiceProvider::new().tenant_model::<Project>();
 ```
 
 The guard checks only the tables that the provider names. So each statement on the table of a tenant model that it doesn't name fails with `Error::UnnamedTenantModel`, which names the call, in `central` too. A statement that changes the schema, such as a migration's, still runs.
 
-A model can name its own tenant column with `#[laravel_tenantry::tenant_model(column = team_id)]`. Its key column is the field that the model marks with `#[key]`.
+A model can name its own tenant column with `#[redhaven_tenantry::tenant_model(column = team_id)]`. Its key column is the field that the model marks with `#[key]`.
 
 A tenant column is text or an integer:
 
@@ -307,7 +307,7 @@ On an integer column, a tenant model reads no row for any other ID, and its crea
 A table without a tenant model takes `tenant_table`, with the same names:
 
 ```rust
-use laravel_tenantry::{TenantTable, TenantryServiceProvider};
+use redhaven_tenantry::{TenantTable, TenantryServiceProvider};
 
 TenantryServiceProvider::new()
     .tenant_table("projects")
@@ -322,16 +322,16 @@ The guard can't read some statements that the framework sends for a tenant table
 
 ### Queries
 
-`Project::ours()` is the model's query, with the condition of the current tenant. It comes from the trait `laravel_tenantry::TenantModel`, so `use` it:
+`Project::ours()` is the model's query, with the condition of the current tenant. It comes from the trait `redhaven_tenantry::TenantModel`, so `use` it:
 
 ```rust
-use laravel_tenantry::TenantModel;
+use redhaven_tenantry::TenantModel;
 
 let projects = Project::ours().order_by(Project::id).get().await?;
 let project = Project::ours().find_or_fail(id).await?;
 ```
 
-`Project::scope()` is the condition alone, for another query. `laravel_tenantry::scope(Project::tenant_id)` is the same condition, for a model that isn't a tenant model. It doesn't know the column's type, so on an integer column `07` reads the rows of the tenant `7`. Give such a column only the IDs in the table above.
+`Project::scope()` is the condition alone, for another query. `redhaven_tenantry::scope(Project::tenant_id)` is the same condition, for a model that isn't a tenant model. It doesn't know the column's type, so on an integer column `07` reads the rows of the tenant `7`. Give such a column only the IDs in the table above.
 
 In `central`, the condition matches every row. Outside both `run` and `central`, it matches no row.
 
@@ -369,7 +369,7 @@ pub projects: HasMany<Project>,
 pub active_projects: HasMany<Project>,
 ```
 
-On a tenant model, `#[laravel_tenantry::tenant_model]` checks each relationship when the application compiles. A relationship to a tenant model needs `filter = Project::scope()`. Without it, the model doesn't compile, and the error names the relationship and the filter. A filter of another type doesn't compile either, such as `laravel_tenantry::scope(Project::tenant_id)`. A relationship to a model that isn't a tenant model needs no filter.
+On a tenant model, `#[redhaven_tenantry::tenant_model]` checks each relationship when the application compiles. A relationship to a tenant model needs `filter = Project::scope()`. Without it, the model doesn't compile, and the error names the relationship and the filter. A filter of another type doesn't compile either, such as `redhaven_tenantry::scope(Project::tenant_id)`. A relationship to a model that isn't a tenant model needs no filter.
 
 The check doesn't write the filter, and it runs nothing. The filter stays in the attribute, where the query is built.
 
@@ -379,14 +379,14 @@ It checks `has_one`, `has_many`, `belongs_to`, `belongs_to_many`, `morph_one`, `
 
 ### New models
 
-`#[laravel_tenantry::tenant_model]` gives the model a `creating` hook that sets `tenant_id` to the current tenant's ID, so no handler has to. A `tenant_id` in the request's input can't override it. In `central`, and outside a tenant, the create fails with `Error::NoTenant`.
+`#[redhaven_tenantry::tenant_model]` gives the model a `creating` hook that sets `tenant_id` to the current tenant's ID, so no handler has to. A `tenant_id` in the request's input can't override it. In `central`, and outside a tenant, the create fails with `Error::NoTenant`.
 
 The attribute adds `hooks` to `#[model]`. So `create!` checks the model's other columns when it runs, not when it compiles.
 
-A model with `#[model(hooks)]` keeps its own `impl Hooks`. Mark it with `#[laravel_tenantry::hooks]`, which sets `tenant_id` first in `creating`. Without the mark, the model doesn't compile.
+A model with `#[model(hooks)]` keeps its own `impl Hooks`. Mark it with `#[redhaven_tenantry::hooks]`, which sets `tenant_id` first in `creating`. Without the mark, the model doesn't compile.
 
 ```rust
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model(hooks)]
 pub struct Project {
     pub id: i64,
@@ -394,7 +394,7 @@ pub struct Project {
     pub name: String,
 }
 
-#[laravel_tenantry::hooks]
+#[redhaven_tenantry::hooks]
 impl Hooks for Project {
     async fn creating(project: &mut Draft<Self>) -> laravel::Result<()> {
         // `tenant_id` is set here.
@@ -405,7 +405,7 @@ impl Hooks for Project {
 
 ### The guard
 
-`scope` is easy to forget, so Tenantry checks each statement before it reaches the database. A statement on a tenant table must compare `tenant_id` with the current tenant's ID, and an insert must set it. A statement that doesn't fails with a `laravel_tenantry::Error` that names the table, the cause, and its fix.
+`scope` is easy to forget, so Tenantry checks each statement before it reaches the database. A statement on a tenant table must compare `tenant_id` with the current tenant's ID, and an insert must set it. A statement that doesn't fails with a `redhaven_tenantry::Error` that names the table, the cause, and its fix.
 
 The error names the line of your code that built the statement, as the framework gives it. Some framework functions don't pass on that line, such as a model's `get`, `first`, `find`, and `fresh`. For them, the error says that a framework function sent the statement.
 
@@ -435,13 +435,13 @@ Some framework features read a tenant table by `id` alone, so the guard stops th
 - In place of `Project::find(id)`, call `Project::ours().find(id)`. `find_or_fail` is the same.
 - In place of `fresh` and `refresh`, read the model again: `Project::ours().find(project.id)`.
 - In place of `project.update_values(values)`, update the row through `ours`: `Project::ours().filter(Project::id.eq(project.id)).update_values(values)`. It returns the number of rows that it changed, and doesn't reload the model. A model's `update_values` updates its row by its `id`, then reloads the model as `refresh` does. Its update sends the SQL of a model's save, so the guard can't stop it. The guard stops the reload, after the update ran: the call fails with `Error::Unscoped`, the row has the new values, and the model keeps the old ones. The error names the line of the call. Don't call it again for a value that SQL computes, such as `col("views") + 1`, because the value would change twice. A table with tenant keys doesn't have this limit: the guard stops the update by a key of another tenant, before it runs.
-- A handler takes `laravel_tenantry::Ours<Project>` in place of `Project`.
+- A handler takes `redhaven_tenantry::Ours<Project>` in place of `Project`.
 - A job carries the model's ID, and reads the model in `handle`. See "Queued jobs".
 
 `Ours` finds the project by its route key, among the projects of the request's tenant. A project of another tenant is a 404. `Ours` dereferences to the project, and `into_inner` takes it out:
 
 ```rust
-use laravel_tenantry::Ours;
+use redhaven_tenantry::Ours;
 
 // GET /projects/{project}
 pub async fn show(project: Ours<Project>) -> Json<Project> {
@@ -470,9 +470,9 @@ A tenant key names its tenant, so the guard can check a statement by the key alo
 
 ```rust
 use laravel::model::model;
-use laravel_tenantry::TenantKey;
+use redhaven_tenantry::TenantKey;
 
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model]
 pub struct Board {
     pub id: TenantKey,
@@ -534,7 +534,7 @@ table.check("cards_board_tenant_key", TenantKey::check("board_id", "tenant_id"))
 A `belongs_to_many` between two models with tenant keys keeps its links in a join table. The join table has a tenant key of each model, and no tenant column. Name it with `TenantTable::join`, after its models:
 
 ```rust
-use laravel_tenantry::{TenantTable, TenantryServiceProvider};
+use redhaven_tenantry::{TenantTable, TenantryServiceProvider};
 
 TenantryServiceProvider::new()
     .tenant_model::<Label>()
@@ -592,7 +592,7 @@ Limits of tenant keys:
 `tenant_database` takes the migrations that build a tenant's database. Keep them in a folder of their own, apart from the application's migrations.
 
 ```rust
-laravel_tenantry::tenant_migrations!(fn tenant_migrations = "database/migrations/tenant");
+redhaven_tenantry::tenant_migrations!(fn tenant_migrations = "database/migrations/tenant");
 
 TenantryServiceProvider::new().tenant_database(tenant_migrations())
 ```
@@ -630,7 +630,7 @@ Things to know:
 - The queue's jobs, its failed jobs, its batches, and the workflow runs stay in the application's database. Set `DB_QUEUE_CONNECTION` and its siblings only for another choice.
 - Tenantry reads the default connection before your `with_config` runs. If you change the default connection there, also name the queue's connection there.
 - Sessions, the database cache, and the feature flags follow the default connection, so each tenant keeps its own. Their tables belong in the tenant migrations and in the application's migrations.
-- Only a tenant in the `tenants` table gets a connection. `run` with any other ID opens no connection, and each query of its work on the default connection fails. `laravel_tenantry::migrate` is the exception: it builds the database of the ID that you give it.
+- Only a tenant in the `tenants` table gets a connection. `run` with any other ID opens no connection, and each query of its work on the default connection fails. `redhaven_tenantry::migrate` is the exception: it builds the database of the ID that you give it.
 - One process opens as many connections to a tenant's database as to the application's own. `TENANT_DATABASE_MAX_CONNECTIONS` gives another number, 1 or more. It doesn't change a connection from `tenant_connection`.
 - A process keeps a tenant's connection until it ends. After you change what `tenant_connection` reads, restart each server. When one process deletes a tenant, the other processes keep the connection, and its queries fail. After a `create` of the same ID, they reach the new tenant's database. See the limits.
 - Work that started as a tenant before the tenant's `delete` still runs, such as a job. In the process that deleted the tenant, each statement of that work on the tenant's database fails with `Error::Deleted` once the tenant's row is gone, in a `run` inside the work too. So the work writes nothing in the database of a new tenant with the same ID. Its statements on the application's database still run. The process keeps the ID and the generation of each tenant that it deletes until it ends.
@@ -648,7 +648,7 @@ Inside `run`, the tenant's database is the default connection. So a tenant model
 ```rust
 use laravel::model::model;
 
-#[laravel_tenantry::tenant_model]
+#[redhaven_tenantry::tenant_model]
 #[model(connection = "postgres")]
 pub struct Ticket {
     pub id: i64,
@@ -688,7 +688,7 @@ laravel tenants:down acme              # each request for the tenant gets a 503
 laravel tenants:up acme
 ```
 
-`tenants:migrate` runs the pending tenant migrations. Run it after you add a tenant migration. It also creates a database that is missing. `laravel_tenantry::migrate(id).await?` does the same for one tenant from your code. It returns an error for an ID that names no tenant.
+`tenants:migrate` runs the pending tenant migrations. Run it after you add a tenant migration. It also creates a database that is missing. `redhaven_tenantry::migrate(id).await?` does the same for one tenant from your code. It returns an error for an ID that names no tenant.
 
 `tenants:seed` runs a tenant seeder as each tenant. Give the provider each tenant seeder, with its name:
 
@@ -726,7 +726,7 @@ Without an ID, `tenants:down` and `tenants:up` change every tenant.
 The framework's cache, Redis connections, disks, and URL builder don't know about tenants. These helpers keep a tenant's values apart. Outside a tenant, `key` and `path` return their argument.
 
 ```rust
-use laravel_tenantry::{key, path, tenant};
+use redhaven_tenantry::{key, path, tenant};
 
 cache::put(&key("greeting"), "hello", 10.minutes()).await?;   // "tenant:acme:01jf3k5f0v8xg1m7c9q2r4t6yw:greeting"
 redis::incr(key("visits"), 1).await?;                         // "tenant:acme:01jf3k5f0v8xg1m7c9q2r4t6yw:visits"
@@ -745,12 +745,12 @@ A key holds the tenant's ID and its generation: a ULID that `tenants::create` wr
 
 Use `key` for each value in a store that the tenants share: a cache entry, a Redis key, a lock, or a rate limiter's key. The cache and the sessions in a tenant's own database need no `key`.
 
-The framework's `Throttle` middleware counts a client by user ID or by IP address only. In a shared store, the user `1` of two tenants then shares one count. `laravel_tenantry::throttle` counts each tenant apart:
+The framework's `Throttle` middleware counts a client by user ID or by IP address only. In a shared store, the user `1` of two tenants then shares one count. `redhaven_tenantry::throttle` counts each tenant apart:
 
 ```rust
 route
     .post("/uploads", uploads::store)
-    .middleware(laravel_tenantry::throttle("uploads", Throttle::per_minute(60)));
+    .middleware(redhaven_tenantry::throttle("uploads", Throttle::per_minute(60)));
 ```
 
 A throttle in the global middleware runs before identification, so it can't count each tenant apart.
@@ -777,13 +777,13 @@ pub struct OrderShipped {
     pub order_id: i64,
 }
 
-OrderShipped { tenant_id: laravel_tenantry::id()?, order_id }.dispatch().await?;
+OrderShipped { tenant_id: redhaven_tenantry::id()?, order_id }.dispatch().await?;
 ```
 
 `channel` builds the same name for a one-off broadcast, or for the browser:
 
 ```rust
-use laravel_tenantry::channel;
+use redhaven_tenantry::channel;
 
 broadcast::private(channel(format!("exports.{export_id}")))   // "tenants.acme.exports.9"
     .send("export.progress", json!({ "percent": 75 }))
@@ -798,7 +798,7 @@ pub fn routes(channel: &mut Channels) {
 }
 
 async fn order(Params((tenant, order)): Params<(String, i64)>, user: Authenticated<User>) -> laravel::Result<bool> {
-    Ok(laravel_tenantry::is(&tenant) && Order::query().filter(Order::id.eq(order) & Order::user_id.eq(user.id)).exists().await?)
+    Ok(redhaven_tenantry::is(&tenant) && Order::query().filter(Order::id.eq(order) & Order::user_id.eq(user.id)).exists().await?)
 }
 ```
 
@@ -811,13 +811,13 @@ A job doesn't get the tenant of the code that dispatches it. Give the job the te
 ```rust
 #[derive(Queueable)]
 pub struct ArchiveProjects {
-    pub tenant_id: laravel_tenantry::TenantId,
+    pub tenant_id: redhaven_tenantry::TenantId,
 }
 
 #[job]
 impl ArchiveProjects {
     fn middleware(&self) -> impl IntoMiddleware {
-        laravel_tenantry::in_tenant(self.tenant_id.clone())
+        redhaven_tenantry::in_tenant(self.tenant_id.clone())
     }
 
     async fn handle(self) -> laravel::Result<()> {
@@ -827,14 +827,14 @@ impl ArchiveProjects {
     }
 }
 
-ArchiveProjects { tenant_id: laravel_tenantry::id()? }.dispatch().await?;
+ArchiveProjects { tenant_id: redhaven_tenantry::id()? }.dispatch().await?;
 ```
 
 Things to know:
 
 - A job that runs inline, as the `sync` queue connection does in tests, does inherit the dispatcher's tenant. A job on a worker doesn't. Without the middleware, such a job passes your tests and fails on the worker.
 - The worker reads a model in a field of the job before the middleware runs. Carry the ID of a tenant's model, and read the model in `handle`.
-- The `failed` function of a job runs with no tenant. Call `laravel_tenantry::run` there.
+- The `failed` function of a job runs with no tenant. Call `redhaven_tenantry::run` there.
 
 Tenantry doesn't carry the tenant for you. The framework copies the context values of a request into each job, but one request has one set of values. Two tenants that run at the same time in one request, such as with `join!`, would share it, and a job could get the wrong tenant.
 

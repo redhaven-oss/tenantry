@@ -17,9 +17,9 @@ use crate::tenant;
 /// ```no_run
 /// use laravel::model::model;
 /// use laravel::routing::Router;
-/// use laravel_tenantry::Ours;
+/// use redhaven_tenantry::Ours;
 ///
-/// #[laravel_tenantry::tenant_model]
+/// #[redhaven_tenantry::tenant_model]
 /// #[model]
 /// pub struct Project {
 ///     pub id: i64,

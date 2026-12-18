@@ -5,7 +5,7 @@ use app::models::User;
 use app::testing::{central_url, id, tenant, url};
 use laravel::model::create;
 use laravel::testing::prelude::*;
-use laravel_tenantry::run;
+use redhaven_tenantry::run;
 
 #[laravel::test]
 async fn a_user_logs_in_on_the_tenants_host(app: Application) -> laravel::Result<()> {

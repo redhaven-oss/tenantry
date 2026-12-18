@@ -6,19 +6,19 @@ use std::str::FromStr;
 
 use laravel::db::{Builder, Condition, IntoCondition, IntoExpr};
 use laravel::model::{Column, Draft, Hooks, Model};
-pub use laravel_tenantry_macros::{hooks, tenant_model};
+pub use redhaven_tenantry_macros::{hooks, tenant_model};
 
 use crate::tenant;
 
 /// The model of a tenant table, whose rows belong to a tenant through its tenant column.
 ///
-/// `#[laravel_tenantry::tenant_model]` implements it. The attribute goes above `#[model]`:
+/// `#[redhaven_tenantry::tenant_model]` implements it. The attribute goes above `#[model]`:
 ///
 /// ```no_run
 /// use laravel::model::{create, model};
-/// use laravel_tenantry::TenantModel;
+/// use redhaven_tenantry::TenantModel;
 ///
-/// #[laravel_tenantry::tenant_model]
+/// #[redhaven_tenantry::tenant_model]
 /// #[model]
 /// pub struct Project {
 ///     pub id: i64,
@@ -27,7 +27,7 @@ use crate::tenant;
 /// }
 ///
 /// # async fn example() -> laravel::Result<()> {
-/// laravel_tenantry::run(2, || async {
+/// redhaven_tenantry::run(2, || async {
 ///     let delta = create!(Project { name: "Delta" }).await?;
 ///     assert_eq!(delta.tenant_id, 2);
 ///     Project::ours().order_by(Project::name).get().await
@@ -37,7 +37,7 @@ use crate::tenant;
 /// # }
 /// ```
 ///
-/// The tenant column is `tenant_id`. `#[laravel_tenantry::tenant_model(column = team_id)]` names
+/// The tenant column is `tenant_id`. `#[redhaven_tenantry::tenant_model(column = team_id)]` names
 /// another field.
 ///
 /// Name the model with [`tenant_model`](crate::TenantryServiceProvider::tenant_model), so that the
@@ -55,7 +55,7 @@ use crate::tenant;
 /// use laravel::model::model;
 ///
 /// #[model]
-/// #[laravel_tenantry::tenant_model]
+/// #[redhaven_tenantry::tenant_model]
 /// pub struct Project {
 ///     pub id: i64,
 ///     pub tenant_id: i64,
@@ -64,7 +64,7 @@ use crate::tenant;
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a tenant model",
     label = "expected a tenant model",
-    note = "put `#[laravel_tenantry::tenant_model]` above `#[model]` on `{Self}`"
+    note = "put `#[redhaven_tenantry::tenant_model]` above `#[model]` on `{Self}`"
 )]
 pub trait TenantModel: Model + TenantHooks {
     /// The type of the tenant column, such as `i64`.
@@ -87,7 +87,7 @@ pub trait TenantModel: Model + TenantHooks {
     ///
     /// ```no_run
     /// use laravel::model::{HasMany, model};
-    /// use laravel_tenantry::TenantModel;
+    /// use redhaven_tenantry::TenantModel;
     ///
     /// #[model]
     /// pub struct User {
@@ -96,7 +96,7 @@ pub trait TenantModel: Model + TenantHooks {
     ///     pub projects: HasMany<Project>,
     /// }
     ///
-    /// #[laravel_tenantry::tenant_model]
+    /// #[redhaven_tenantry::tenant_model]
     /// #[model]
     /// pub struct Project {
     ///     pub id: i64,
@@ -135,14 +135,14 @@ pub trait TenantModel: Model + TenantHooks {
 
 /// A tenant model whose `creating` hook sets its tenant column.
 ///
-/// `#[laravel_tenantry::tenant_model]` implements it with the hook that it writes. A model with
-/// `#[model(hooks)]` keeps its own `impl Hooks`, and marks it with `#[laravel_tenantry::hooks]`,
+/// `#[redhaven_tenantry::tenant_model]` implements it with the hook that it writes. A model with
+/// `#[model(hooks)]` keeps its own `impl Hooks`, and marks it with `#[redhaven_tenantry::hooks]`,
 /// which implements it. Its `creating` then sets the tenant column first:
 ///
 /// ```no_run
 /// use laravel::model::{Draft, Hooks, model};
 ///
-/// #[laravel_tenantry::tenant_model]
+/// #[redhaven_tenantry::tenant_model]
 /// #[model(hooks)]
 /// pub struct Project {
 ///     pub id: i64,
@@ -150,7 +150,7 @@ pub trait TenantModel: Model + TenantHooks {
 ///     pub name: String,
 /// }
 ///
-/// #[laravel_tenantry::hooks]
+/// #[redhaven_tenantry::hooks]
 /// impl Hooks for Project {
 ///     async fn creating(project: &mut Draft<Self>) -> laravel::Result<()> {
 ///         let name = project.get(Project::name).map(|name| name.trim().to_owned());
@@ -165,7 +165,7 @@ pub trait TenantModel: Model + TenantHooks {
 /// ```compile_fail,E0277
 /// use laravel::model::{Draft, Hooks, model};
 ///
-/// #[laravel_tenantry::tenant_model]
+/// #[redhaven_tenantry::tenant_model]
 /// #[model(hooks)]
 /// pub struct Project {
 ///     pub id: i64,
@@ -182,9 +182,9 @@ pub trait TenantModel: Model + TenantHooks {
 /// }
 /// ```
 #[diagnostic::on_unimplemented(
-    message = "the `impl Hooks for {Self}` has no `#[laravel_tenantry::hooks]`, so its `creating` doesn't set the tenant",
+    message = "the `impl Hooks for {Self}` has no `#[redhaven_tenantry::hooks]`, so its `creating` doesn't set the tenant",
     label = "a tenant model with `#[model(hooks)]`",
-    note = "put `#[laravel_tenantry::hooks]` above `impl Hooks for {Self}`"
+    note = "put `#[redhaven_tenantry::hooks]` above `impl Hooks for {Self}`"
 )]
 pub trait TenantHooks: Hooks {}
 
@@ -197,9 +197,9 @@ pub trait TenantHooks: Hooks {}
 ///
 /// ```no_run
 /// use laravel::model::{BelongsTo, HasMany, model};
-/// use laravel_tenantry::TenantModel;
+/// use redhaven_tenantry::TenantModel;
 ///
-/// #[laravel_tenantry::tenant_model]
+/// #[redhaven_tenantry::tenant_model]
 /// #[model]
 /// pub struct Project {
 ///     pub id: i64,
@@ -213,7 +213,7 @@ pub trait TenantHooks: Hooks {}
 ///     pub user: BelongsTo<User>,
 /// }
 ///
-/// #[laravel_tenantry::tenant_model]
+/// #[redhaven_tenantry::tenant_model]
 /// #[model]
 /// pub struct Task {
 ///     pub id: i64,
@@ -234,7 +234,7 @@ pub trait TenantHooks: Hooks {}
 /// ```compile_fail,E0277
 /// use laravel::model::{HasMany, model};
 ///
-/// #[laravel_tenantry::tenant_model]
+/// #[redhaven_tenantry::tenant_model]
 /// #[model]
 /// pub struct Project {
 ///     pub id: i64,
@@ -243,7 +243,7 @@ pub trait TenantHooks: Hooks {}
 ///     pub tasks: HasMany<Task>,
 /// }
 ///
-/// #[laravel_tenantry::tenant_model]
+/// #[redhaven_tenantry::tenant_model]
 /// #[model]
 /// pub struct Task {
 ///     pub id: i64,
@@ -257,7 +257,7 @@ pub trait TenantHooks: Hooks {}
 /// ```compile_fail,E0277
 /// use laravel::model::{HasMany, model};
 ///
-/// #[laravel_tenantry::tenant_model]
+/// #[redhaven_tenantry::tenant_model]
 /// #[model]
 /// pub struct Project {
 ///     pub id: i64,
@@ -266,7 +266,7 @@ pub trait TenantHooks: Hooks {}
 ///     pub tasks: HasMany<Task>,
 /// }
 ///
-/// #[laravel_tenantry::tenant_model]
+/// #[redhaven_tenantry::tenant_model]
 /// #[model]
 /// pub struct Task {
 ///     pub id: i64,

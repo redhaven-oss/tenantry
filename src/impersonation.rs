@@ -22,7 +22,7 @@
 //! #     #[serde(skip)]
 //! #     pub remember_token: Option<RememberToken>,
 //! # }
-//! use laravel_tenantry::{TenantId, impersonation, tenants};
+//! use redhaven_tenantry::{TenantId, impersonation, tenants};
 //!
 //! /// On the central application: send the admin to the tenant, as the user.
 //! pub async fn store(Params((tenant, user_id)): Params<(String, i64)>) -> laravel::Result<Redirect> {

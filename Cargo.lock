@@ -2288,58 +2288,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "laravel-tenantry"
-version = "0.11.0"
-dependencies = [
- "form_urlencoded",
- "inventory",
- "laravel-rust",
- "laravel-rust-database",
- "laravel-tenantry-database-url",
- "laravel-tenantry-guard",
- "laravel-tenantry-host",
- "laravel-tenantry-macros",
- "proc-macro2",
- "proptest",
- "serde",
- "serde_json",
- "stateright",
- "syn 2.0.119",
- "thiserror",
- "tokio",
- "tokio-postgres",
- "url",
-]
-
-[[package]]
-name = "laravel-tenantry-database-url"
-version = "0.11.0"
-
-[[package]]
-name = "laravel-tenantry-guard"
-version = "0.11.0"
-dependencies = [
- "proptest",
- "sqlparser",
-]
-
-[[package]]
-name = "laravel-tenantry-host"
-version = "0.11.0"
-dependencies = [
- "proptest",
-]
-
-[[package]]
-name = "laravel-tenantry-macros"
-version = "0.11.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "laravel-vite-rust"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2986,6 +2934,58 @@ version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76009fbe0614077fc1a2ce255e3a1881a2e3a3527097d5dc6d8212c585e7e38b"
 dependencies = [
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "redhaven-tenantry"
+version = "0.12.0"
+dependencies = [
+ "form_urlencoded",
+ "inventory",
+ "laravel-rust",
+ "laravel-rust-database",
+ "proc-macro2",
+ "proptest",
+ "redhaven-tenantry-database-url",
+ "redhaven-tenantry-guard",
+ "redhaven-tenantry-host",
+ "redhaven-tenantry-macros",
+ "serde",
+ "serde_json",
+ "stateright",
+ "syn 2.0.119",
+ "thiserror",
+ "tokio",
+ "tokio-postgres",
+ "url",
+]
+
+[[package]]
+name = "redhaven-tenantry-database-url"
+version = "0.12.0"
+
+[[package]]
+name = "redhaven-tenantry-guard"
+version = "0.12.0"
+dependencies = [
+ "proptest",
+ "sqlparser",
+]
+
+[[package]]
+name = "redhaven-tenantry-host"
+version = "0.12.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
+name = "redhaven-tenantry-macros"
+version = "0.12.0"
+dependencies = [
+ "proc-macro2",
  "quote",
  "syn 2.0.119",
 ]

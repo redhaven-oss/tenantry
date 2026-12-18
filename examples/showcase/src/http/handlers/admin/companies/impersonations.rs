@@ -1,6 +1,6 @@
 use laravel::inertia::{self, HttpResponse};
 use laravel::prelude::*;
-use laravel_tenantry::{TenantId, impersonation, tenants};
+use redhaven_tenantry::{TenantId, impersonation, tenants};
 
 use crate::http::handlers;
 
