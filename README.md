@@ -11,7 +11,7 @@ Tenantry finds the tenant of each request and runs the request as that tenant. A
 
 It needs `laravel-rust` 0.3. Its tests run on PostgreSQL, MySQL, MariaDB, and SQLite.
 
-[`examples/showcase`](examples/showcase) is a project tracker that uses each feature of this README. Its feature map names the line of each one.
+[`examples/showcase`](examples/showcase) is a project tracker that uses each feature of this README that such an application needs. Its feature map names the line of each one, and its README lists what it leaves out.
 
 ## Installation
 
@@ -65,7 +65,7 @@ A tenant ID is a `TenantId`. It has 1 to 63 lower case letters, digits, `-`, or 
 
 An ID has no upper case letter, on any database. MySQL and MariaDB compare text without case by default, so `ACME` found the tenant `acme` there and read its rows. A tenant's database and its files can ignore case too: MySQL's database names do on Windows and macOS, and so do the file systems there. So no two tenants differ only in case, and a tenant column that compares text without case still reads only its tenant's rows.
 
-0.4 took upper case letters. A row of `tenants` with one now fails each read of it with `Error::InvalidId`, such as `tenants::all()`. Rename the tenant in lower case: its row, its domains, its tenant columns, and its database.
+Tenantry 0.4 took upper case letters. A row of `tenants` with one now fails each read of it with `Error::InvalidId`, such as `tenants::all()`. Rename the tenant in lower case: its row, its domains, its tenant columns, and its database.
 
 Inside a tenant:
 
@@ -191,7 +191,7 @@ With a tenant database, `create` also creates the database and migrates it. `del
 - The work that builds the tenant runs as the tenant. So a `TenantEntered` listener reads it with `laravel_tenantry::tenant()`, and can call `migrate` for it. The `tenants` table doesn't have it yet: `tenants::find` returns nothing, `tenants::add_domain` gets "the tenant doesn't exist", and a central row can't refer to it. Do that work in a `TenantCreated` listener.
 - One `create` runs at a time in a process, and the others wait. So a second `create` of the same ID gets "the tenant already exists".
 - A lock for the tenant's database lets one process migrate it at a time. So when two processes create the same ID at the same moment, the second one waits, runs no migration, and gets "the tenant already exists". Two `tenants:migrate` commands are safe for the same reason. A SQLite database in memory has no such lock, because one process owns it.
-- On PostgreSQL, 0.1 took its lock inside the tenant's database, and 0.3 doesn't take that lock. So to upgrade from 0.1, deploy 0.2 to each process before 0.3.
+- On PostgreSQL, Tenantry 0.1 took its lock inside the tenant's database, and Tenantry 0.3 doesn't take that lock. So to upgrade from Tenantry 0.1, deploy 0.2 to each process before 0.3.
 
 `create` dispatches `TenantCreated`, and `delete` dispatches `TenantDeleted`. `update`, `add_domain`, and `remove_domain` dispatch `TenantUpdated`. `update` gives your closure the tenant's `data` in a transaction that locks the row, so two changes at the same time both stay. Write a listener to give a new tenant its first user or its default data:
 
@@ -629,7 +629,7 @@ Things to know:
 - Tenantry reads the default connection before your `with_config` runs. If you change the default connection there, also name the queue's connection there.
 - Sessions, the database cache, and the feature flags follow the default connection, so each tenant keeps its own. Their tables belong in the tenant migrations and in the application's migrations.
 - Only a tenant in the `tenants` table gets a connection. `run` with any other ID opens no connection, and each query of its work on the default connection fails. `laravel_tenantry::migrate` is the exception: it builds the database of the ID that you give it.
-- One process opens as many connections to a tenant's database as to the application's own. `TENANT_DATABASE_MAX_CONNECTIONS` gives another number, 1 or more. It doesn't change a connection from `tenant_connection`. An unused connection closes after 60 seconds.
+- One process opens as many connections to a tenant's database as to the application's own. `TENANT_DATABASE_MAX_CONNECTIONS` gives another number, 1 or more. It doesn't change a connection from `tenant_connection`.
 - A process keeps a tenant's connection until it ends. After you change what `tenant_connection` reads, restart each server. When one process deletes a tenant, the other processes keep the connection, and its queries fail. After a `create` of the same ID, they reach the new tenant's database. See the limits.
 - Work that started as a tenant before the tenant's `delete` still runs, such as a job. In the process that deleted the tenant, each statement of that work on the tenant's database fails with `Error::Deleted` once the tenant's row is gone, in a `run` inside the work too. So the work writes nothing in the database of a new tenant with the same ID. Its statements on the application's database still run. The process keeps the ID and the generation of each tenant that it deletes until it ends.
 - The tenants' databases share the application's account, and the account opens each of them. So on MySQL and MariaDB, raw SQL on a tenant's connection reaches the other tenants' databases by their names, as in `select body from tenant_globex.notes`. A `tenant_connection` with an account for each tenant, with rights on its own database alone, closes that. On SQLite, a connection reaches another file only through `attach`, which fails, as the next point says. On PostgreSQL, a query can't name another database.

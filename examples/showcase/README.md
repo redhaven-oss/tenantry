@@ -136,5 +136,6 @@ Each row names a section of Tenantry's README, the line of the showcase that use
 - `tenant_connection`: each tenant's database is on the central database's server.
 - `TenantTable::new(..)` with `column`, `key`, or `tenant_key`: the tenant table `usage_events` has the names that `tenant_table` expects.
 - `TenantKey::of`: the showcase creates each row of a tenant table in `run`.
+- `TenantTable::join` and `TenantKey::same_tenant`: the showcase has no `belongs_to_many` between two models with tenant keys.
 - `id::<i64>()` and integer tenant columns: the IDs are text.
 - `TenantUpdated`, `TenantDeleted`, `TenantEntered`, and `TenantLeft`: the showcase has no work at those times.
