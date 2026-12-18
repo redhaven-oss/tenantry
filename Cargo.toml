@@ -6,7 +6,7 @@ default-members = [".", "crates/database-url", "crates/guard", "crates/host", "c
 exclude = ["examples/showcase"]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -49,11 +49,11 @@ exclude = [
 ]
 
 [dependencies]
-laravel-rust = { version = "0.3", default-features = false, features = ["database"] }
-laravel-tenantry-database-url = { version = "0.10.0", path = "crates/database-url" }
-laravel-tenantry-guard = { version = "0.10.0", path = "crates/guard" }
-laravel-tenantry-host = { version = "0.10.0", path = "crates/host" }
-laravel-tenantry-macros = { version = "0.10.0", path = "crates/macros" }
+laravel-rust = { version = "0.4", default-features = false, features = ["database"] }
+laravel-tenantry-database-url = { version = "0.11.0", path = "crates/database-url" }
+laravel-tenantry-guard = { version = "0.11.0", path = "crates/guard" }
+laravel-tenantry-host = { version = "0.11.0", path = "crates/host" }
+laravel-tenantry-macros = { version = "0.11.0", path = "crates/macros" }
 form_urlencoded = "1"
 inventory = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -73,7 +73,7 @@ database-sqlite = ["laravel-rust/database-sqlite"]
 features = ["database-sqlite"]
 
 [dev-dependencies]
-laravel-rust = { version = "0.3", default-features = false, features = [
+laravel-rust = { version = "0.4", default-features = false, features = [
     "database-mysql",
     "database-postgres",
     "database-sqlite",
@@ -81,7 +81,7 @@ laravel-rust = { version = "0.3", default-features = false, features = [
 # The framework's own crate, outside its public API. Only `tests/migrator.rs` uses it: it runs the
 # framework's migrator beside Tenantry's, and compares what they write. `laravel-rust` pins the
 # same version.
-laravel_database = { package = "laravel-rust-database", version = "0.3", default-features = false }
+laravel_database = { package = "laravel-rust-database", version = "0.4", default-features = false }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 stateright = "0.31"

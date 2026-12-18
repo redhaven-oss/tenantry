@@ -514,41 +514,35 @@ async fn creates_of_other_tenants_at_the_same_moment_all_succeed() -> laravel::R
     deployment.run(deployment.without_databases(), test).await
 }
 
-/// Another create commits the tenant while the insert of this create waits for it.
+/// Another create commits the tenant while this create waits for it. The insert of this create
+/// waits for the other's row. On SQLite, the transaction of this create waits to begin.
 #[laravel::test]
 async fn a_create_that_another_create_overtakes_says_that_the_tenant_exists() -> laravel::Result<()>
 {
     let deployment = Deployment::new("overtaken_tenant");
     let test = async |_| {
-        let (held, inserting) = (Notify::new(), Arc::new(Notify::new()));
-        let inserts = AtomicUsize::new(0);
-        db::manager().before_executing({
-            let inserting = Arc::clone(&inserting);
-            move |query| {
-                let sql = query.sql.to_ascii_lowercase();
-                if sql.starts_with("insert") && sql.contains("tenants") {
-                    // The first insert is the other create's.
-                    if inserts.fetch_add(1, Ordering::SeqCst) == 1 {
-                        inserting.notify_one();
-                    }
-                }
-                Ok(())
-            }
-        });
+        let (held, waited) = (Notify::new(), Notify::new());
 
-        // The other create holds its row until this create inserts.
+        // The other create holds its row until this create waits for it.
         let other = central(|| {
             db::transaction(async |_| {
                 let twin = values! { id: "twin", data: &json!({}) };
                 db::table("tenants").insert(twin).await?;
                 held.notify_one();
-                inserting.notified().await;
+                waited.notified().await;
                 Ok(())
             })
         });
         let this = async {
             held.notified().await;
-            tenants::create().id(tenant_id("twin")).await
+            let mut created = tenants::create().id(tenant_id("twin")).into_future();
+            let early = tokio::time::timeout(Duration::from_millis(500), &mut created).await;
+            assert!(
+                early.is_err(),
+                "the create didn't wait for the other create"
+            );
+            waited.notify_one();
+            created.await
         };
         let (other, created) = tokio::join!(other, this);
         other?;

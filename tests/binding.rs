@@ -36,6 +36,7 @@ fn web(route: &mut Router) {
             .get("/users/{user}/projects/{project}", show)
             .without_scoped_bindings();
         route.get("/users/{user}/owned/{project}", plain);
+        route.get("/users/{user}/scoped/{project}", show);
     });
     route.get("/users/{user}/named/{project:name}", plain);
 }
@@ -170,6 +171,24 @@ async fn ours_finds_a_project_of_its_tenant_under_a_parent(
         .await
         .assert_not_found()
         .assert_dont_see("Gamma");
+    Ok(())
+}
+
+/// Only a `#[model]` supports scoped bindings. So the framework fails a request for `Ours` on a
+/// route that scopes its bindings, and its message names `without_scoped_bindings`.
+#[laravel::test(app = app)]
+async fn ours_fails_on_a_route_that_scopes_its_bindings(app: Application) -> laravel::Result<()> {
+    let taylor = seed().await?.id;
+    let alpha = project("Alpha").await?;
+
+    for tenant in ["1", "2"] {
+        app.get(format!("/users/{taylor}/scoped/{alpha}"))
+            .header("X-Tenant", tenant)
+            .await
+            .assert_status(500)
+            .assert_see("only a `#[model]` supports scoped bindings")
+            .assert_see("without_scoped_bindings");
+    }
     Ok(())
 }
 

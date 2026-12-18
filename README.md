@@ -9,19 +9,21 @@ Tenantry finds the tenant of each request and runs the request as that tenant. A
 - **One database.** Tenant rows share tables and carry a `tenant_id`. A query on a tenant table that doesn't filter on its `tenant_id` fails before it reaches the database.
 - **A database for each tenant.** Inside a tenant, the tenant's database is the default connection. Tenantry creates, migrates, and drops the databases.
 
-It needs `laravel-rust` 0.3. Its tests run on PostgreSQL, MySQL, MariaDB, and SQLite.
+It needs `laravel-rust` 0.4. Its tests run on PostgreSQL, MySQL, MariaDB, and SQLite.
 
-[`examples/showcase`](examples/showcase) is a project tracker that uses each feature of this README. Its feature map names the line of each one.
+[`examples/showcase`](examples/showcase) is a project tracker that uses each feature of this README that such an application needs. Its feature map names the line of each one, and its README lists what it leaves out.
 
 ## Installation
 
 ```toml
 [dependencies]
-laravel-rust = { version = "0.3", features = ["database-postgres"] }
-laravel-tenantry = "0.10"
+laravel-rust = { version = "0.4", features = ["database-postgres"] }
+laravel-tenantry = "0.11"
 ```
 
 Your application's `laravel-rust` selects the database driver: `database-postgres`, `database-mysql`, or `database-sqlite`. Tenantry uses that driver. Without one, the framework's database crate doesn't compile, and its errors don't name the cause.
+
+Tenantry 0.11 needs `laravel-rust` 0.4, and Tenantry 0.10 needs `laravel-rust` 0.3. With the other version in your application, Cargo builds both versions of the framework, one without a driver, and the build fails with those errors.
 
 Tenantry brings its own crates with it, such as `laravel-tenantry-guard` and `laravel-tenantry-macros`. Don't add them to your `Cargo.toml`.
 
@@ -65,7 +67,7 @@ A tenant ID is a `TenantId`. It has 1 to 63 lower case letters, digits, `-`, or 
 
 An ID has no upper case letter, on any database. MySQL and MariaDB compare text without case by default, so `ACME` found the tenant `acme` there and read its rows. A tenant's database and its files can ignore case too: MySQL's database names do on Windows and macOS, and so do the file systems there. So no two tenants differ only in case, and a tenant column that compares text without case still reads only its tenant's rows.
 
-0.4 took upper case letters. A row of `tenants` with one now fails each read of it with `Error::InvalidId`, such as `tenants::all()`. Rename the tenant in lower case: its row, its domains, its tenant columns, and its database.
+Tenantry 0.4 took upper case letters. A row of `tenants` with one now fails each read of it with `Error::InvalidId`, such as `tenants::all()`. Rename the tenant in lower case: its row, its domains, its tenant columns, and its database.
 
 Inside a tenant:
 
@@ -191,7 +193,7 @@ With a tenant database, `create` also creates the database and migrates it. `del
 - The work that builds the tenant runs as the tenant. So a `TenantEntered` listener reads it with `laravel_tenantry::tenant()`, and can call `migrate` for it. The `tenants` table doesn't have it yet: `tenants::find` returns nothing, `tenants::add_domain` gets "the tenant doesn't exist", and a central row can't refer to it. Do that work in a `TenantCreated` listener.
 - One `create` runs at a time in a process, and the others wait. So a second `create` of the same ID gets "the tenant already exists".
 - A lock for the tenant's database lets one process migrate it at a time. So when two processes create the same ID at the same moment, the second one waits, runs no migration, and gets "the tenant already exists". Two `tenants:migrate` commands are safe for the same reason. A SQLite database in memory has no such lock, because one process owns it.
-- On PostgreSQL, 0.1 took its lock inside the tenant's database, and 0.3 doesn't take that lock. So to upgrade from 0.1, deploy 0.2 to each process before 0.3.
+- On PostgreSQL, Tenantry 0.1 took its lock inside the tenant's database, and Tenantry 0.3 doesn't take that lock. So to upgrade from Tenantry 0.1, deploy 0.2 to each process before 0.3.
 
 `create` dispatches `TenantCreated`, and `delete` dispatches `TenantDeleted`. `update`, `add_domain`, and `remove_domain` dispatch `TenantUpdated`. `update` gives your closure the tenant's `data` in a transaction that locks the row, so two changes at the same time both stay. Write a listener to give a new tenant its first user or its default data:
 
@@ -405,7 +407,7 @@ impl Hooks for Project {
 
 `scope` is easy to forget, so Tenantry checks each statement before it reaches the database. A statement on a tenant table must compare `tenant_id` with the current tenant's ID, and an insert must set it. A statement that doesn't fails with a `laravel_tenantry::Error` that names the table, the cause, and its fix.
 
-The error names the line of your code that built the statement, as the framework gives it. Some framework functions don't pass on that line, such as a model's `get`, `first`, `find`, `fresh`, and `refresh`. For them, the error says that a framework function sent the statement.
+The error names the line of your code that built the statement, as the framework gives it. Some framework functions don't pass on that line, such as a model's `get`, `first`, `find`, and `fresh`. For them, the error says that a framework function sent the statement.
 
 The guard reads only `tenant_id = <the tenant>` joined to the rest of the conditions with `AND`. Under `OR` or `NOT`, the tenant condition can match the rows of other tenants. So `.filter(scope(Project::tenant_id) | Project::name.eq("Alpha"))` fails with `Error::Unscoped`, and its `condition` is `TenantCondition::Loose`. Join `scope` to the other conditions with `&`, or give it a `filter` of its own.
 
@@ -432,7 +434,7 @@ Some framework features read a tenant table by `id` alone, so the guard stops th
 
 - In place of `Project::find(id)`, call `Project::ours().find(id)`. `find_or_fail` is the same.
 - In place of `fresh` and `refresh`, read the model again: `Project::ours().find(project.id)`.
-- In place of `project.update_values(values)`, update the row through `ours`: `Project::ours().filter(Project::id.eq(project.id)).update_values(values)`. It returns the number of rows that it changed, and doesn't reload the model. A model's `update_values` updates its row by its `id`, then reloads the model as `refresh` does. Its update sends the SQL of a model's save, so the guard can't stop it. The guard stops the reload, after the update ran: the call fails with `Error::Unscoped`, the row has the new values, and the model keeps the old ones. Don't call it again for a value that SQL computes, such as `col("views") + 1`, because the value would change twice. A table with tenant keys doesn't have this limit: the guard stops the update by a key of another tenant, before it runs.
+- In place of `project.update_values(values)`, update the row through `ours`: `Project::ours().filter(Project::id.eq(project.id)).update_values(values)`. It returns the number of rows that it changed, and doesn't reload the model. A model's `update_values` updates its row by its `id`, then reloads the model as `refresh` does. Its update sends the SQL of a model's save, so the guard can't stop it. The guard stops the reload, after the update ran: the call fails with `Error::Unscoped`, the row has the new values, and the model keeps the old ones. The error names the line of the call. Don't call it again for a value that SQL computes, such as `col("views") + 1`, because the value would change twice. A table with tenant keys doesn't have this limit: the guard stops the update by a key of another tenant, before it runs.
 - A handler takes `laravel_tenantry::Ours<Project>` in place of `Project`.
 - A job carries the model's ID, and reads the model in `handle`. See "Queued jobs".
 
@@ -458,7 +460,7 @@ route.scope_bindings().group(|route| {
 });
 ```
 
-`laravel-rust` 0.3 lets `Ours` pass there without the call. The release after it fails the request with a 500: only a `#[model]` supports scoped bindings. Any parameter before `{project}` counts, in the path or the domain, such as the `{tenant}` of `by::path()`. The route of `routing.channels` scopes its bindings too, so a channel callback takes the ID through `Params`, as in "Broadcast channels".
+Without the call, the framework fails the request with a 500: only a `#[model]` supports scoped bindings. Any parameter before `{project}` counts, in the path or the domain, such as the `{tenant}` of `by::path()`. The route of `routing.channels` scopes its bindings too, so a channel callback takes the ID through `Params`, as in "Broadcast channels".
 
 To find the project among the parent's, take `Project` under a parent that isn't a tenant model, as in `/users/{user}/projects/{project:slug}`. The framework finds the project through `User::projects`, and that relationship's `filter = Project::scope()` holds the tenant's condition. Without that filter, or without a parent, the guard stops the read.
 
@@ -629,7 +631,7 @@ Things to know:
 - Tenantry reads the default connection before your `with_config` runs. If you change the default connection there, also name the queue's connection there.
 - Sessions, the database cache, and the feature flags follow the default connection, so each tenant keeps its own. Their tables belong in the tenant migrations and in the application's migrations.
 - Only a tenant in the `tenants` table gets a connection. `run` with any other ID opens no connection, and each query of its work on the default connection fails. `laravel_tenantry::migrate` is the exception: it builds the database of the ID that you give it.
-- One process opens as many connections to a tenant's database as to the application's own. `TENANT_DATABASE_MAX_CONNECTIONS` gives another number, 1 or more. It doesn't change a connection from `tenant_connection`. An unused connection closes after 60 seconds.
+- One process opens as many connections to a tenant's database as to the application's own. `TENANT_DATABASE_MAX_CONNECTIONS` gives another number, 1 or more. It doesn't change a connection from `tenant_connection`.
 - A process keeps a tenant's connection until it ends. After you change what `tenant_connection` reads, restart each server. When one process deletes a tenant, the other processes keep the connection, and its queries fail. After a `create` of the same ID, they reach the new tenant's database. See the limits.
 - Work that started as a tenant before the tenant's `delete` still runs, such as a job. In the process that deleted the tenant, each statement of that work on the tenant's database fails with `Error::Deleted` once the tenant's row is gone, in a `run` inside the work too. So the work writes nothing in the database of a new tenant with the same ID. Its statements on the application's database still run. The process keeps the ID and the generation of each tenant that it deletes until it ends.
 - The tenants' databases share the application's account, and the account opens each of them. So on MySQL and MariaDB, raw SQL on a tenant's connection reaches the other tenants' databases by their names, as in `select body from tenant_globex.notes`. A `tenant_connection` with an account for each tenant, with rights on its own database alone, closes that. On SQLite, a connection reaches another file only through `attach`, which fails, as the next point says. On PostgreSQL, a query can't name another database.
