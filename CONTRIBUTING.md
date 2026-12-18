@@ -32,8 +32,8 @@ If you think a check is wrong, change it in a pull request of its own, and say w
 
 Branch from `main`, and open the pull request against `main`. A pull request merges when:
 
-- One person other than its author approves it.
-- The owner in [`.github/CODEOWNERS`](.github/CODEOWNERS) approves it, if it changes a file that holds rules. The `rules` job of CI warns on each such file.
+- The owner in [`.github/CODEOWNERS`](.github/CODEOWNERS) approves it. The owner's own pull request needs no approval.
+- The `rules` job of CI warns on each file that holds rules. `.github/CODEOWNERS` names those files by their path.
 - Each CI job passes: `tests`, `semver`, `rules`, and `mutants (0)` to `mutants (3)`. CI runs the tests on SQLite, PostgreSQL, MySQL, and MariaDB.
 - Each review conversation is resolved.
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Lists each file of the diff from main that `.github/CODEOWNERS` owns: the files that hold the
-# rules of the crate. In CI, each one is a warning on the pull request, so a change to a rule is
+# Lists each file of the diff from main that `.github/CODEOWNERS` names by its path: the files that
+# hold the rules of the crate. In CI, each one is a warning on the pull request, so a change to a rule is
 # seen before the merge. It never fails.
 set -euo pipefail
 cd "$(dirname "$0")/.."
