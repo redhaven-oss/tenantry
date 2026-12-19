@@ -187,9 +187,9 @@ const AWAITS: &[(&str, &[&str])] = &[
         "registry::remove",
         &[
             "transaction(Ok)",
-            "value",
             "delete_rows",
             "delete",
+            "value",
             "delete",
         ],
     ),
@@ -307,8 +307,9 @@ enum Step {
     /// connection doesn't have holds no rows there, and the step skips it: with a database for
     /// each tenant, such a table is in the tenant's database, and goes with the `Drop` step. A
     /// tenant table on another connection loses its rows in a statement of its own, so the model
-    /// has the tenant tables of the application's connection. The transaction reads the row's
-    /// generation, and with a database for each tenant, `database::deleted` keeps it in the process.
+    /// has the tenant tables of the application's connection. Before it deletes the row, the
+    /// transaction locks the row and reads its generation, and with a database for each tenant,
+    /// `database::deleted` keeps it in the process.
     Remove,
     /// `database::when_migrated`: inside the lock, an up reads the migrations that ran. A
     /// database without each of them refuses the up.
