@@ -186,11 +186,13 @@ const AWAITS: &[(&str, &[&str])] = &[
     (
         "registry::remove",
         &[
-            "transaction(Ok)",
+            "transaction",
             "delete_rows",
             "delete",
             "value",
             "delete",
+            "delete",
+            "close",
         ],
     ),
     ("registry::run", &["run_as"]),
@@ -309,7 +311,11 @@ enum Step {
     /// tenant table on another connection loses its rows in a statement of its own, so the model
     /// has the tenant tables of the application's connection. Before it deletes the row, the
     /// transaction locks the row and reads its generation, and with a database for each tenant,
-    /// `database::deleted` keeps it in the process.
+    /// `database::deleted` keeps it in the process. Then it deletes the rows of the tenant tables
+    /// again. On MySQL and MariaDB, the transaction runs at READ COMMITTED, on a connection of its
+    /// own that closes after it. There, and on PostgreSQL, work of the tenant can write a row
+    /// between the first delete and the lock. The second delete removes it, and a later row with
+    /// a foreign key to the tenant's row waits for the lock. So the step is one step.
     Remove,
     /// `database::when_migrated`: inside the lock, an up reads the migrations that ran. A
     /// database without each of them refuses the up.

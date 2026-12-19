@@ -131,7 +131,7 @@ fn deleted_tables(statements: &[String]) -> Vec<String> {
 }
 
 #[laravel::test(app = with_package_tables)]
-async fn delete_removes_the_rows_of_the_application_first_then_each_package_table_once_by_name(
+async fn delete_removes_the_rows_of_the_application_first_then_each_package_table_once_by_name_before_and_after_the_lock(
     _app: Application,
 ) -> laravel::Result<()> {
     two_tenants().await?;
@@ -139,17 +139,16 @@ async fn delete_removes_the_rows_of_the_application_first_then_each_package_tabl
 
     tenants::delete(tenant_id("acme")).await?;
 
+    let tables = [
+        "shared_rows",
+        "package_notes",
+        "package_events",
+        "package_rows",
+    ];
+    let before_the_lock = ["domains", "tenant_impersonations"];
     assert_eq!(
         deleted_tables(&statements.lock().unwrap()),
-        [
-            "shared_rows",
-            "package_notes",
-            "package_events",
-            "package_rows",
-            "domains",
-            "tenant_impersonations",
-            "tenants",
-        ]
+        [&tables[..], &before_the_lock, &tables, &["tenants"]].concat()
     );
     Ok(())
 }
