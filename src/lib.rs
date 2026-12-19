@@ -382,6 +382,7 @@ impl TenantryServiceProvider {
 
 impl ServiceProvider for TenantryServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
+        tenant::stop_on_a_second_tenancy_package();
         let mut tenancy = self.tenancy.clone();
         tenancy.rows = TenantRows::with_the_tables_of_packages(tenancy.rows);
         if let Some(domains) = env.get::<host::CentralDomains>("CENTRAL_DOMAINS") {

@@ -3,6 +3,9 @@
 /// The tenant column holds the [`Id`](crate::Id) of each row's tenant. A package submits each such
 /// table with [`tenant_table!`](crate::tenant_table!), and the tenancy package reads them all with
 /// [`tenant_tables`].
+///
+/// A tenancy package that deletes a tenant deletes the tenant's rows of each such table, before the
+/// tenant's ID can be used again. Else a new tenant with the same ID reads the old tenant's rows.
 pub struct TenantTable {
     table: &'static str,
     column: &'static str,
@@ -33,6 +36,10 @@ inventory::collect!(TenantTable);
 /// Each tenant table that a crate of this program submits, in no set order.
 ///
 /// It holds them from before `main`, with no boot step. A crate is linked when the program uses it.
+///
+/// A tenancy package that deletes a tenant deletes that tenant's rows in each of these tables,
+/// before the tenant's ID can be used again. Else a new tenant with the same ID reads the old
+/// tenant's rows.
 pub fn tenant_tables() -> impl Iterator<Item = &'static TenantTable> {
     inventory::iter::<TenantTable>.into_iter()
 }

@@ -18,6 +18,10 @@ use crate::{Error, Tenancy};
 
 redhaven_tenant::tenancy!(redhaven_tenant::Tenancy::new(env!("CARGO_PKG_NAME")));
 
+pub(crate) fn stop_on_a_second_tenancy_package() {
+    let _linked = redhaven_tenant::tenancy();
+}
+
 tokio::task_local! {
     static SCOPE: Scope;
 }
@@ -349,12 +353,12 @@ pub(crate) fn connection_of(id: &TenantId) -> String {
 
 pub(crate) fn in_another_tenant(connection: &str) -> Option<(TenantId, TenantId)> {
     let of = connection.strip_prefix(A_TENANTS_CONNECTION_STARTS_WITH)?;
-    let current = SCOPE.try_with(|scope| match scope {
-        Scope::Tenant(id, ..) if id != of => Some(id.clone()),
-        _ => None,
-    });
+    let current = match Scope::current()? {
+        Scope::Tenant(id, ..) if id != of => id,
+        _ => return None,
+    };
 
-    Some((current.ok().flatten()?, TenantId::new(of).ok()?))
+    Some((current, TenantId::new(of).ok()?))
 }
 
 pub(crate) fn is_a_tenants_connection(name: &str) -> bool {

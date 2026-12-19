@@ -18,6 +18,10 @@
 //! starts outside each scope. So the tenancy package reads [`current`] before it spawns, and
 //! enters that state again in the task. `enter` with [`Current::Outside`] leaves a scope.
 //!
+//! A tenancy package that deletes a tenant deletes that tenant's rows in each table of
+//! [`tenant_tables`], before the tenant's ID can be used again. Else a new tenant with the same ID
+//! reads the old tenant's rows.
+//!
 //! ```
 //! use redhaven_tenant::{Current, Id, Tenancy};
 //!
@@ -46,6 +50,9 @@
 //! [`tenancy()`] is `Some`, work outside both is a mistake: refuse it. When `tenancy` is `None`, the
 //! program runs no tenants, and all work is outside.
 //!
+//! `tenancy()` is `Some` only in a program that uses the tenancy package. So a package checks its
+//! rules for tenants in a test only when that test's program uses the tenancy package too.
+//!
 //! ```
 //! use redhaven_tenant::{Current, Id, TenantTable};
 //!
@@ -61,6 +68,11 @@
 //!     }
 //! }
 //! ```
+//!
+//! # A tenant's ID
+//!
+//! A tenant's ID is text of 1 to 63 characters, never empty. [`Id`] checks nothing, so the tenancy
+//! package keeps the rule. A package with tenant data may refuse an ID outside it.
 //!
 //! # 1.x, and no 2.0
 //!

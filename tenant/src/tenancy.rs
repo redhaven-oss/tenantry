@@ -2,6 +2,11 @@
 ///
 /// Its fields are private, so a 1.x release can add to it. A tenancy package submits one with
 /// [`tenancy!`](crate::tenancy!).
+///
+/// A tenancy package has two duties beside its scopes. Each tenant's ID is text of 1 to 63
+/// characters, never empty. When it deletes a tenant, it deletes that tenant's rows in each table
+/// of [`tenant_tables`](crate::tenant_tables), before the ID can be used again. Else a new tenant
+/// with the same ID reads the old tenant's rows.
 pub struct Tenancy {
     name: &'static str,
 }
@@ -25,27 +30,35 @@ inventory::collect!(Tenancy);
 /// The tenancy package of this program, if one is linked. `None` means the program runs no tenants.
 ///
 /// It is `Some` from before `main`, with no boot step, in each program that links a crate that
-/// submits a [`Tenancy`]. A crate is linked when the program uses it.
+/// submits a [`Tenancy`]. A crate is linked when the program uses it. So it is `Some` only in a
+/// program that uses the tenancy package. A package checks its rules for tenants in a test only
+/// when that test's program uses the tenancy package too.
+///
+/// It allocates nothing, so a package can call it on each request.
 ///
 /// # Panics
 ///
 /// When two tenancy packages are linked. A program has one. The message names each, in order.
 #[must_use]
 pub fn tenancy() -> Option<&'static Tenancy> {
-    let mut linked: Vec<&'static Tenancy> = inventory::iter::<Tenancy>.into_iter().collect();
-    if linked.len() > 1 {
-        two_tenancies(&mut linked);
+    let mut linked = inventory::iter::<Tenancy>.into_iter();
+    let first = linked.next();
+    if linked.next().is_some() {
+        two_tenancies();
     }
-    linked.pop()
+    first
 }
 
 #[expect(
     clippy::panic,
     reason = "the scope of one tenancy package would hold the tenants of the other"
 )]
-fn two_tenancies(linked: &mut [&'static Tenancy]) -> ! {
-    linked.sort_by_key(|tenancy| tenancy.name);
-    let names: Vec<&str> = linked.iter().map(|tenancy| tenancy.name).collect();
+fn two_tenancies() -> ! {
+    let mut names: Vec<&str> = inventory::iter::<Tenancy>
+        .into_iter()
+        .map(|tenancy| tenancy.name)
+        .collect();
+    names.sort_unstable();
     panic!(
         "{} tenancy packages are linked: `{}`. A program has one. Remove the others from its \
          `Cargo.toml`.",

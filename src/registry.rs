@@ -524,6 +524,9 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 /// a table of the provider can refer to them. They go in the order of their names. A table that the
 /// provider names keeps the provider's column. The guard doesn't check the tables of packages.
 ///
+/// The rows of a package's table go on the application's connection only. Rows that a package
+/// wrote on another connection stay, and the application deletes them itself.
+///
 /// In the `testing` environment, the database stays, because tests share it. The directory
 /// doesn't stay, so a test that deletes a tenant needs a `storage::fake` of each disk.
 ///

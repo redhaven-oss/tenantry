@@ -28,6 +28,8 @@ inventory = "0.3"
 tokio = { version = "1", default-features = false, features = ["rt"] }
 
 [dev-dependencies]
+# `tests/allocations.rs` counts what `tenancy()` allocates. Its allocator holds the `unsafe`.
+allocation-counter = "0.8"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "2", features = ["full", "visit"] }
 # The tests run scopes on the runtime, spawn tasks, and start tasks at the same moment.

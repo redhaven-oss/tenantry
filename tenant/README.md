@@ -9,6 +9,13 @@ This crate is the agreement between a tenancy package and the packages that hold
 
 An application calls none of them. It uses the functions of its tenancy package.
 
+## The duties of a tenancy package
+
+- A tenant's ID is text of 1 to 63 characters, never empty. `Id` checks nothing, so the tenancy package keeps the rule, and a package with tenant data may refuse an ID outside it.
+- A tenancy package that deletes a tenant deletes that tenant's rows in each table of `tenant_tables()`, before the tenant's ID can be used again. Else a new tenant with the same ID reads the old tenant's rows.
+
+`tenancy()` is `Some` only in a program that uses the tenancy package. So a package checks its rules for tenants in a test only when that test's program uses the tenancy package too.
+
 ## One copy in a build
 
 A program has one copy of this crate. Two copies would each hold their own scope: the tenancy package would write one, and the other package would read "outside" from the other, with no error. So the crate is 1.x forever, and has no 2.0. Its `links` key makes Cargo refuse a second copy. A 1.x release only adds to the public API.

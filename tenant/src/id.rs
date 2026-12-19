@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 /// A tenant's ID, as text.
 ///
-/// The tenancy package checks the text. This type keeps it as it is.
+/// A tenant's ID is text of 1 to 63 characters, never empty. This type checks nothing, and keeps
+/// the text as it is. So the tenancy package keeps the rule, and a package with tenant data may
+/// refuse an ID outside it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Id(Arc<str>);
 

@@ -102,6 +102,9 @@ const CENTRAL: [&str; 4] = ["identify", "impersonation", "registry", "tenant"];
 /// `redhaven-tenant` with it.
 const ENTERS_THE_SCOPES: &str = "in_scope";
 
+/// The one function of `src/tenant.rs` that reads Tenantry's own scope.
+const READS_THE_SCOPE: &str = "Scope::current";
+
 #[test]
 fn each_module_uses_only_the_modules_below_it() {
     let source = Source::read();
@@ -292,6 +295,30 @@ fn only_one_function_enters_the_scopes() {
                  `{ENTERS_THE_SCOPES}` with the `Scope` instead.",
                 entry.what(),
             ));
+        }
+        for (function, name, line) in found.names {
+            let at = format!("src/{module}.rs:{line}");
+            match name {
+                ScopeName::Read
+                    if module == "tenant" && function.as_deref() == Some(READS_THE_SCOPE) => {}
+                ScopeName::Read => broken.push(format!(
+                    "{at} reads `SCOPE` outside `tenant::{READS_THE_SCOPE}`. One function reads \
+                     Tenantry's own scope, so this rule can tell each other `SCOPE` from an entry. \
+                     Call `{READS_THE_SCOPE}()` instead."
+                )),
+                ScopeName::Key => broken.push(format!(
+                    "{at} names `SCOPE` in another way than `SCOPE.scope` in \
+                     `tenant::{ENTERS_THE_SCOPES}` and `SCOPE.try_with` in \
+                     `tenant::{READS_THE_SCOPE}`, such as `LocalKey::scope(&SCOPE, ..)`. That \
+                     enters Tenantry's scope without the scope of `redhaven-tenant`. Enter a scope \
+                     with `{ENTERS_THE_SCOPES}`, and read it with `{READS_THE_SCOPE}()`."
+                )),
+                ScopeName::Renamed(renamed) => broken.push(format!(
+                    "{at} renames: `{renamed}`. Under another name, an entry of a scope hides \
+                     from this rule. Write `redhaven_tenant::enter` and `SCOPE` as they are, in \
+                     `tenant::{ENTERS_THE_SCOPES}` alone, and delete the rename."
+                )),
+            }
         }
     }
     assert_eq!(
@@ -528,6 +555,37 @@ fn each_crate_has_the_lints_of_the_library() {
         "\nThe lints at the top of {} differ from those of src/lib.rs. Give each library crate \
          the same list.\n",
         differ.join(", "),
+    );
+}
+
+#[test]
+fn tenantry_asks_for_the_version_of_redhaven_tenant_in_tenant() {
+    let quoted = |text: &str| text.split('"').nth(1).map(str::to_owned);
+    let root = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("Cargo.toml is readable");
+    let asked = root
+        .lines()
+        .find_map(|line| line.strip_prefix("redhaven-tenant = "))
+        .and_then(|requirement| requirement.split_once("version = "))
+        .and_then(|(_, version)| quoted(version));
+    let shared = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tenant/Cargo.toml"))
+        .expect("tenant/Cargo.toml is readable");
+    let version = shared
+        .lines()
+        .take_while(|line| !line.starts_with("[dependencies]"))
+        .find_map(|line| line.strip_prefix("version = "))
+        .and_then(quoted);
+
+    assert!(
+        asked.is_some() && asked == version,
+        "\n`redhaven-tenant` in [dependencies] of Cargo.toml asks for {asked:?}, and \
+         tenant/Cargo.toml is {version:?}. Write `redhaven-tenant = {{ version = \"{}\", path = \
+         \"tenant\" }}`. Tenantry builds against the crate in tenant/, so it can use an item of \
+         that version. If it asks for an older one, a user whose lock file holds the older version \
+         can't build Tenantry.\n",
+        version
+            .as_deref()
+            .unwrap_or("the version of tenant/Cargo.toml"),
     );
 }
 
@@ -1363,13 +1421,27 @@ impl ScopeEntry {
     }
 }
 
+/// A name of a scope that hides from `ScopeEntry`.
+#[derive(Clone, Debug)]
+enum ScopeName {
+    /// `SCOPE.try_with` or `SCOPE.with`: a read of Tenantry's own scope.
+    Read,
+    /// Any other `SCOPE`, such as `LocalKey::scope(&SCOPE, ..)`, which enters it by another name.
+    Key,
+    /// A `use` or an `extern crate` that renames `redhaven_tenant`, an item of it, or `SCOPE`.
+    Renamed(String),
+}
+
 /// Each entry of a scope in a file, with the function that it is in and its line. In code, in
 /// `use` items, and in the tokens of macro calls.
 #[derive(Default)]
 struct ScopeEntries {
-    /// The function that the visit is in, innermost last.
+    /// The function that the visit is in, innermost last. A method is `Type::method`.
     within: Vec<String>,
+    /// The type of the `impl` that the visit is in.
+    of_type: Option<String>,
     entries: Vec<(Option<String>, ScopeEntry, usize)>,
+    names: Vec<(Option<String>, ScopeName, usize)>,
 }
 
 impl ScopeEntries {
@@ -1378,12 +1450,47 @@ impl ScopeEntries {
             .push((self.within.last().cloned(), entry, line));
     }
 
+    fn name(&mut self, name: ScopeName, line: usize) {
+        self.names.push((self.within.last().cloned(), name, line));
+    }
+
     fn add_path(&mut self, segments: &[String], line: usize) {
         let named = segments
             .windows(2)
             .any(|pair| pair[0] == "redhaven_tenant" && (pair[1] == "enter" || pair[1] == "*"));
         if named {
             self.add(ScopeEntry::Shared, line);
+        }
+        if segments.iter().any(|segment| segment == "SCOPE") {
+            self.name(ScopeName::Key, line);
+        }
+    }
+
+    /// Each rename in `tree`, below the path `prefix`.
+    fn renames(&mut self, tree: &UseTree, prefix: &mut Vec<String>, line: usize) {
+        match tree {
+            UseTree::Path(tree) => {
+                prefix.push(tree.ident.to_string());
+                self.renames(&tree.tree, prefix, line);
+                prefix.pop();
+            }
+            UseTree::Rename(tree) => {
+                let mut path = prefix.clone();
+                path.push(tree.ident.to_string());
+                if path
+                    .iter()
+                    .any(|segment| segment == "redhaven_tenant" || segment == "SCOPE")
+                {
+                    let renamed = format!("{} as {}", path.join("::"), tree.rename);
+                    self.name(ScopeName::Renamed(renamed), line);
+                }
+            }
+            UseTree::Group(group) => {
+                for tree in &group.items {
+                    self.renames(tree, prefix, line);
+                }
+            }
+            UseTree::Name(_) | UseTree::Glob(_) => {}
         }
     }
 
@@ -1405,12 +1512,19 @@ impl ScopeEntries {
                     }
                 }
                 TokenTree::Ident(first) if first == "SCOPE" => {
-                    if let (Some(TokenTree::Punct(dot)), Some(TokenTree::Ident(method))) =
-                        (next(1), next(2))
-                        && dot.as_char() == '.'
-                        && (method == "scope" || method == "sync_scope")
-                    {
-                        self.add(ScopeEntry::Own, first.span().start().line);
+                    let line = first.span().start().line;
+                    let method = match (next(1), next(2)) {
+                        (Some(TokenTree::Punct(dot)), Some(TokenTree::Ident(method)))
+                            if dot.as_char() == '.' =>
+                        {
+                            method.to_string()
+                        }
+                        _ => String::new(),
+                    };
+                    match method.as_str() {
+                        "scope" | "sync_scope" => self.add(ScopeEntry::Own, line),
+                        "try_with" | "with" => self.name(ScopeName::Read, line),
+                        _ => self.name(ScopeName::Key, line),
                     }
                 }
                 _ => {}
@@ -1426,15 +1540,40 @@ impl Visit<'_> for ScopeEntries {
         self.within.pop();
     }
 
+    fn visit_item_impl(&mut self, item: &syn::ItemImpl) {
+        let of_type = match &*item.self_ty {
+            syn::Type::Path(path) => Some(last(&path.path)),
+            _ => None,
+        };
+        let outer = std::mem::replace(&mut self.of_type, of_type);
+        visit::visit_item_impl(self, item);
+        self.of_type = outer;
+    }
+
     fn visit_impl_item_fn(&mut self, item: &syn::ImplItemFn) {
-        self.within.push(item.sig.ident.to_string());
+        let name = match &self.of_type {
+            Some(of_type) => format!("{of_type}::{}", item.sig.ident),
+            None => item.sig.ident.to_string(),
+        };
+        self.within.push(name);
         visit::visit_impl_item_fn(self, item);
         self.within.pop();
     }
 
     fn visit_item_use(&mut self, item: &syn::ItemUse) {
+        let line = item.span().start().line;
         for path in expand(&item.tree) {
-            self.add_path(&path, item.span().start().line);
+            self.add_path(&path, line);
+        }
+        self.renames(&item.tree, &mut Vec::new(), line);
+    }
+
+    fn visit_item_extern_crate(&mut self, item: &syn::ItemExternCrate) {
+        if let Some((_, rename)) = &item.rename
+            && item.ident == "redhaven_tenant"
+        {
+            let renamed = format!("{} as {rename}", item.ident);
+            self.name(ScopeName::Renamed(renamed), item.span().start().line);
         }
     }
 
@@ -1449,18 +1588,29 @@ impl Visit<'_> for ScopeEntries {
     }
 
     fn visit_expr_method_call(&mut self, call: &syn::ExprMethodCall) {
-        if let syn::Expr::Path(receiver) = &*call.receiver
-            && receiver.path.is_ident("SCOPE")
-            && (call.method == "scope" || call.method == "sync_scope")
-        {
-            self.add(ScopeEntry::Own, call.method.span().start().line);
+        let on_the_key =
+            matches!(&*call.receiver, syn::Expr::Path(receiver) if receiver.path.is_ident("SCOPE"));
+        if !on_the_key {
+            visit::visit_expr_method_call(self, call);
+            return;
         }
-        visit::visit_expr_method_call(self, call);
+        let line = call.method.span().start().line;
+        match call.method.to_string().as_str() {
+            "scope" | "sync_scope" => self.add(ScopeEntry::Own, line),
+            "try_with" | "with" => self.name(ScopeName::Read, line),
+            _ => self.name(ScopeName::Key, line),
+        }
+        for argument in &call.args {
+            self.visit_expr(argument);
+        }
     }
 
     fn visit_macro(&mut self, mac: &syn::Macro) {
         visit::visit_macro(self, mac);
-        self.add_tokens(mac.tokens.clone());
+        let declares_the_key = self.within.is_empty() && last(&mac.path) == "task_local";
+        if !declares_the_key {
+            self.add_tokens(mac.tokens.clone());
+        }
     }
 }
 

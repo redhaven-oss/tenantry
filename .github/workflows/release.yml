@@ -2,10 +2,11 @@ name: Release
 
 # Publishes each crate of the workspace to crates.io when a tag such as `v0.2.0` is pushed. The tag
 # names a commit of main, and the version in `Cargo.toml`. Only an admin can push such a tag: the
-# ruleset "Release tags" stops the others. `redhaven-tenant` keeps a version of its own, and goes
-# only when crates.io doesn't have that version yet. The secret `CARGO_REGISTRY_TOKEN` of the
-# environment `release` holds a crates.io token that may publish each crate of the workspace. Only
-# a `v*` tag can use that environment, so a workflow on a branch can't read the token.
+# ruleset "Release tags" stops the others. `scripts/publish` leaves out each crate whose version
+# crates.io has, such as `redhaven-tenant`, which keeps a version of its own. The secret
+# `CARGO_REGISTRY_TOKEN` of the environment `release` holds a crates.io token that may publish each
+# crate of the workspace. Only a `v*` tag can use that environment, so a workflow on a branch can't
+# read the token.
 on:
   push:
     tags: ["v*"]
