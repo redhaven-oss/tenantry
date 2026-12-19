@@ -1071,6 +1071,123 @@ async fn a_delete_in_one_database_that_loses_the_database_keeps_each_row_or_none
     deployment.run(app, test).await
 }
 
+impl Deployment {
+    /// An application in one database, with tickets and their replies as tenant tables. On
+    /// MariaDB, its connection has `innodb_snapshot_isolation` on, as MariaDB 11.6.2 and later
+    /// have it by default. Then a transaction that read a row without a lock fails with error 1020
+    /// when a statement of it meets a row that changed after that read.
+    fn with_tickets(&self) -> Application {
+        let mariadb = self
+            .server
+            .as_ref()
+            .is_some_and(|url| url.starts_with("mariadb:"));
+        let provider = TenantryServiceProvider::new()
+            .identify(by::domain())
+            .tenant_model::<Ticket>()
+            .tenant_table("replies");
+
+        self.configure()
+            .with_migrations(common::ticket_migrations())
+            .with_config(move |config, _| {
+                // CI turns the setting off on the server, for the framework's `refresh_database`.
+                if mariadb {
+                    let app = config.database.connections.get_mut("app").unwrap();
+                    *app = app
+                        .clone()
+                        .initialize("SET SESSION innodb_snapshot_isolation = ON");
+                }
+            })
+            .with_providers(|providers| {
+                providers.add(provider);
+            })
+            .create()
+    }
+}
+
+/// Work as acme that started before the delete changes acme's ticket after the delete's
+/// transaction begins, and before the transaction deletes the tickets. Other work holds acme's
+/// reply until then, so the delete waits at the replies.
+#[laravel::test]
+async fn a_delete_removes_the_rows_that_work_changes_while_the_delete_runs() -> laravel::Result<()>
+{
+    let deployment = Deployment::new("changed_rows");
+    let test = async |_| {
+        // SQLite has no row locks. The other work would lock the file, and the delete would wait
+        // for it before its transaction.
+        if deployment.server.is_none() {
+            return Ok(());
+        }
+        let acme = tenant_id("acme");
+        tenants::create().id(&acme).await?;
+        run(&acme, common::write_ticket).await?;
+        let (held, deleting, changed) = (Notify::new(), Arc::new(Notify::new()), Notify::new());
+        db::manager().before_executing({
+            let deleting = Arc::clone(&deleting);
+            move |query| {
+                if query.sql.starts_with("delete") && query.sql.contains("replies") {
+                    deleting.notify_one();
+                }
+                Ok(())
+            }
+        });
+
+        // The other work holds acme's reply until the work as acme has changed the ticket.
+        let other = central(|| {
+            db::transaction(async |_| {
+                let reply = db::table("replies").filter(col("tenant_id").eq("acme"));
+                let _: Vec<String> = reply.lock_for_update().pluck("body").await?;
+                held.notify_one();
+                changed.notified().await;
+                Ok(())
+            })
+        });
+        let work = run(&acme, || async {
+            deleting.notified().await;
+            let ticket = db::table("tickets").filter(scope(col("tenant_id")));
+            ticket.update(values! { subject: "changed" }).await?;
+            changed.notify_one();
+            Ok(())
+        });
+        let delete = async {
+            held.notified().await;
+            tenants::delete(&acme).await
+        };
+        let (other, worked, deleted) = tokio::join!(other, work, delete);
+        other?;
+        worked?;
+        deleted?;
+
+        assert_eq!(every_ticket().await?, [0, 0]);
+        assert!(tenants::find(&acme).await?.is_none());
+        Ok(())
+    };
+
+    deployment.run(deployment.with_tickets(), test).await
+}
+
+/// In one database, no lock keeps the deletes of one tenant apart. A delete that another overtakes
+/// waits for the other's rows, and then finds no tenant.
+#[laravel::test]
+async fn deletes_of_one_tenant_in_one_database_at_the_same_moment_have_one_winner()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("one_database_winner");
+    let test = async |_| {
+        tenants::create().id(tenant_id("twin")).await?;
+        run(tenant_id("twin"), common::write_ticket).await?;
+
+        let deleted = together((0..6).map(|_| tenants::delete(tenant_id("twin")))).await;
+        let (won, lost): (Vec<_>, Vec<_>) = deleted.into_iter().partition(Result::is_ok);
+        assert_eq!(won.len(), 1);
+        for lost in lost {
+            assert_stopped!(Error::UnknownTenant { .. }, [async { lost }]);
+        }
+        assert_eq!(every_ticket().await?, [0, 0]);
+        Ok(())
+    };
+
+    deployment.run(deployment.with_tickets(), test).await
+}
+
 /// A tenant model on a connection that isn't the application's.
 #[redhaven_tenantry::tenant_model]
 #[model(connection = "archive")]

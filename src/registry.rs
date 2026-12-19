@@ -471,7 +471,6 @@ async fn integer_column(connection: &Connection, table: &TenantRows) -> laravel:
 async fn remove(id: &TenantId) -> laravel::Result<bool> {
     let removed = db::transaction(async |_| {
         let row = || db::table("tenants").filter(col("id").eq(id.as_str()));
-        let generation = row().value::<String>("generation").await?;
         delete_rows(id).await?;
         for table in ["domains", "tenant_impersonations"] {
             db::table(table)
@@ -479,6 +478,10 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
                 .delete()
                 .await?;
         }
+        let generation = row()
+            .lock_for_update()
+            .value::<String>("generation")
+            .await?;
         let removed = row().delete().await?;
         Ok((removed > 0).then_some(generation))
     })
@@ -498,10 +501,12 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 /// It takes the tenant [down](down) first, inside the lock on the tenant's database, so no request
 /// writes to a tenant that loses its database. The row goes last, so no new tenant gets the ID
 /// while the database or a file stays. The rows of the tenant tables go in the transaction that
-/// removes the row, so no new tenant reads them. A [`migrate`] or an [`up`] in any process waits
-/// for the drop and the row, so it doesn't build the database again, or bring up a tenant without
-/// one. Then it dispatches [`TenantDeleted`]. It works on the tenant's database in
-/// [`central`](crate::central), so the [`run`] of another tenant can delete it.
+/// removes the row, so no new tenant reads them. The transaction reads no row without a lock. So
+/// with MariaDB's `innodb_snapshot_isolation` on, a row that other work changes during the delete
+/// doesn't fail it. A [`migrate`] or an [`up`] in any process waits for the drop and the row, so
+/// it doesn't build the database again, or bring up a tenant without one. Then it dispatches
+/// [`TenantDeleted`]. It works on the tenant's database in [`central`](crate::central), so the
+/// [`run`] of another tenant can delete it.
 ///
 /// Work that started as the tenant before the delete still runs, such as a job. With a [database
 /// for each tenant](crate::TenantryServiceProvider::tenant_database), once the row is gone, each
