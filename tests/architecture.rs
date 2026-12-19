@@ -25,7 +25,14 @@ const LAYERS: [&str; 12] = [
 ];
 
 /// The framework's surfaces, and the only modules that use each one.
-const SURFACES: [(&str, &[&str], &str); 10] = [
+const SURFACES: [(&str, &[&str], &str); 11] = [
+    (
+        "redhaven_tenant",
+        &["registry", "tenant"],
+        "`src/tenant.rs` enters the scope of `redhaven-tenant` and submits Tenantry's `Tenancy`, \
+         and `src/registry.rs` reads the tenant tables of packages for `tenants::delete`. Add what \
+         you need to one of them.",
+    ),
     (
         "sqlparser",
         &[],
@@ -90,6 +97,10 @@ const BEFORE_A_TABLE: [&str; 6] = ["from", "into", "update", "join", "table", "e
 
 /// The modules that may turn off the tenant guard with `central`.
 const CENTRAL: [&str; 4] = ["identify", "impersonation", "registry", "tenant"];
+
+/// The one function of `src/tenant.rs` that enters a scope: Tenantry's own, and the scope of
+/// `redhaven-tenant` with it.
+const ENTERS_THE_SCOPES: &str = "in_scope";
 
 #[test]
 fn each_module_uses_only_the_modules_below_it() {
@@ -258,6 +269,38 @@ fn only_registry_identify_and_impersonation_turn_off_the_guard() {
             }
         }
     }
+
+    assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
+}
+
+#[test]
+fn only_one_function_enters_the_scopes() {
+    let mut broken = Vec::new();
+    let mut entered = BTreeSet::new();
+    for (module, text) in files() {
+        let mut found = ScopeEntries::default();
+        found.visit_file(&syn::parse_file(&text).expect("a file of src/ parses"));
+        for (function, entry, line) in found.entries {
+            if module == "tenant" && function.as_deref() == Some(ENTERS_THE_SCOPES) {
+                entered.insert(entry);
+                continue;
+            }
+            broken.push(format!(
+                "src/{module}.rs:{line} {} outside `tenant::{ENTERS_THE_SCOPES}`. Tenantry's \
+                 scope and the scope of `redhaven-tenant` hold the same tenant, or central, on \
+                 each path, so one function enters both, from one `Scope`. Call \
+                 `{ENTERS_THE_SCOPES}` with the `Scope` instead.",
+                entry.what(),
+            ));
+        }
+    }
+    assert_eq!(
+        entered,
+        BTreeSet::from([ScopeEntry::Shared, ScopeEntry::Own]),
+        "`tenant::{ENTERS_THE_SCOPES}` doesn't both name `redhaven_tenant::enter` and call \
+         `SCOPE.scope`. If another function of src/tenant.rs enters the two scopes now, name it in \
+         `ENTERS_THE_SCOPES` of tests/architecture.rs."
+    );
 
     assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
 }
@@ -1292,6 +1335,127 @@ fn last(path: &syn::Path) -> String {
 /// `Box::pin` or `pin::pin`, whose future is its argument's.
 fn is_a_pin(path: &syn::Path) -> bool {
     path.segments.len() == 2 && last(path) == "pin"
+}
+
+/// A way of code to enter a scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ScopeEntry {
+    /// `redhaven_tenant::enter`, or a glob `use` of `redhaven_tenant`, which brings it in.
+    Shared,
+    /// `SCOPE.scope` or `SCOPE.sync_scope`: Tenantry's own scope.
+    Own,
+}
+
+impl ScopeEntry {
+    fn what(self) -> &'static str {
+        match self {
+            Self::Shared => {
+                "names `redhaven_tenant::enter`, which enters the scope of `redhaven-tenant`,"
+            }
+            Self::Own => "calls `SCOPE.scope`, which enters Tenantry's own scope,",
+        }
+    }
+}
+
+/// Each entry of a scope in a file, with the function that it is in and its line. In code, in
+/// `use` items, and in the tokens of macro calls.
+#[derive(Default)]
+struct ScopeEntries {
+    /// The function that the visit is in, innermost last.
+    within: Vec<String>,
+    entries: Vec<(Option<String>, ScopeEntry, usize)>,
+}
+
+impl ScopeEntries {
+    fn add(&mut self, entry: ScopeEntry, line: usize) {
+        self.entries
+            .push((self.within.last().cloned(), entry, line));
+    }
+
+    fn add_path(&mut self, segments: &[String], line: usize) {
+        let named = segments
+            .windows(2)
+            .any(|pair| pair[0] == "redhaven_tenant" && (pair[1] == "enter" || pair[1] == "*"));
+        if named {
+            self.add(ScopeEntry::Shared, line);
+        }
+    }
+
+    fn add_tokens(&mut self, tokens: TokenStream) {
+        let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+        for (at, token) in tokens.iter().enumerate() {
+            let next = |offset: usize| tokens.get(at + offset);
+            match token {
+                TokenTree::Group(group) => self.add_tokens(group.stream()),
+                TokenTree::Ident(first) if first == "redhaven_tenant" => {
+                    if let (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b))) =
+                        (next(1), next(2))
+                        && a.as_char() == ':'
+                        && b.as_char() == ':'
+                        && let Some(TokenTree::Ident(name)) = next(3)
+                        && name == "enter"
+                    {
+                        self.add(ScopeEntry::Shared, first.span().start().line);
+                    }
+                }
+                TokenTree::Ident(first) if first == "SCOPE" => {
+                    if let (Some(TokenTree::Punct(dot)), Some(TokenTree::Ident(method))) =
+                        (next(1), next(2))
+                        && dot.as_char() == '.'
+                        && (method == "scope" || method == "sync_scope")
+                    {
+                        self.add(ScopeEntry::Own, first.span().start().line);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Visit<'_> for ScopeEntries {
+    fn visit_item_fn(&mut self, item: &syn::ItemFn) {
+        self.within.push(item.sig.ident.to_string());
+        visit::visit_item_fn(self, item);
+        self.within.pop();
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &syn::ImplItemFn) {
+        self.within.push(item.sig.ident.to_string());
+        visit::visit_impl_item_fn(self, item);
+        self.within.pop();
+    }
+
+    fn visit_item_use(&mut self, item: &syn::ItemUse) {
+        for path in expand(&item.tree) {
+            self.add_path(&path, item.span().start().line);
+        }
+    }
+
+    fn visit_path(&mut self, path: &syn::Path) {
+        let segments: Vec<String> = path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect();
+        self.add_path(&segments, path.span().start().line);
+        visit::visit_path(self, path);
+    }
+
+    fn visit_expr_method_call(&mut self, call: &syn::ExprMethodCall) {
+        if let syn::Expr::Path(receiver) = &*call.receiver
+            && receiver.path.is_ident("SCOPE")
+            && (call.method == "scope" || call.method == "sync_scope")
+        {
+            self.add(ScopeEntry::Own, call.method.span().start().line);
+        }
+        visit::visit_expr_method_call(self, call);
+    }
+
+    fn visit_macro(&mut self, mac: &syn::Macro) {
+        visit::visit_macro(self, mac);
+        self.add_tokens(mac.tokens.clone());
+    }
 }
 
 /// The name of each `Deployment::new` of a test file, with its line. `None` for a name that isn't a

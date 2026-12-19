@@ -9,11 +9,14 @@ use laravel::context::Context;
 use laravel::db::{self, Condition, IntoExpr};
 use laravel::event::{self, Event};
 use laravel::task;
+use redhaven_tenant::{Current, Id};
 use serde::de::{self, Deserialize, DeserializeOwned, Deserializer};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 
 use crate::{Error, Tenancy};
+
+redhaven_tenant::tenancy!(redhaven_tenant::Tenancy::new(env!("CARGO_PKG_NAME")));
 
 tokio::task_local! {
     static SCOPE: Scope;
@@ -430,12 +433,21 @@ where
     F: FnOnce() -> W,
     W: IntoFuture<Output = T>,
 {
-    let work = SCOPE.scope(scope, async move { work().await });
+    let work = in_scope(scope, async move { work().await });
 
     match connection {
         Some(connection) => Box::pin(db::using_connection(connection, work)).await,
         None => Box::pin(work).await,
     }
+}
+
+fn in_scope<F: Future>(scope: Scope, work: F) -> impl Future<Output = F::Output> {
+    let shared = match &scope {
+        Scope::Tenant(id, ..) => Current::Tenant(Id::from(Arc::clone(&id.0))),
+        Scope::Central => Current::Central,
+    };
+
+    SCOPE.scope(scope, redhaven_tenant::enter(shared, work))
 }
 
 /// Spawns `work` as a task that runs as the same tenant, or in the same [`central`] work, as the
@@ -451,7 +463,7 @@ where
     F::Output: Send + 'static,
 {
     match Scope::current() {
-        Some(scope) => laravel::task::spawn(SCOPE.scope(scope, work)),
+        Some(scope) => laravel::task::spawn(in_scope(scope, work)),
         None => laravel::task::spawn(work),
     }
 }

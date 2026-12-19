@@ -153,6 +153,10 @@ impl TenantryServiceProvider {
     /// connection. It reads the type of the tenant column from the database, and skips a table
     /// that the connection doesn't have.
     ///
+    /// A package names its own tenant tables through the crate `redhaven-tenant`. The guard doesn't
+    /// check them, and [`tenants::delete`] deletes their rows after the rows of the provider's
+    /// tables. A table that the provider names keeps the provider's column.
+    ///
     /// [`TenantTable::join`] names the join table of a `belongs_to_many` between two models with
     /// tenant keys. It has no tenant column, so a statement on it passes by a key of the current
     /// tenant, and [`tenants::delete`] deletes each row with a key of the tenant. Name it after
@@ -379,6 +383,7 @@ impl TenantryServiceProvider {
 impl ServiceProvider for TenantryServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
         let mut tenancy = self.tenancy.clone();
+        tenancy.rows = TenantRows::with_the_tables_of_packages(tenancy.rows);
         if let Some(domains) = env.get::<host::CentralDomains>("CENTRAL_DOMAINS") {
             tenancy.central_domains = Some(domains.0);
         }
