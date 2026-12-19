@@ -10,11 +10,24 @@ Each rule of this crate is a check, and each failure names its fix:
 - The top of `src/lib.rs`: the lints for the library alone.
 - `crates/`: code that needs nothing of tenants or of the framework, so the compiler keeps them out. `crates/guard` is the SQL check, `crates/host` the hosts of requests, and `crates/database-url` the URLs of tenant databases, and `crates/macros` the attributes of tenant models and `tenant_migrations!`. One module of `src/` is the way in to each, and `src/migrator.rs` is the way in to `tenant_migrations!`.
 - `tests/architecture.rs`: which module uses which, and which modules use each framework surface and each crate of `crates/`. The library crates have no `//` comments, and no doc lines on items that aren't `pub`. Each crate of `crates/` says in its README, its description, and its docs that it is internal.
+- `tenant/`: the crate `redhaven-tenant`, with rules of its own. The section below lists them.
 - `tests/lifecycle.rs`: a Stateright model of one tenant's create, work, migrate, down, up, and delete in two processes, with a crash at any step. Its `AWAITS` lists the `.await`s of each function that it models, and `tests/architecture.rs` fails when src/ differs. Then change the model's steps first, and `AWAITS` after them.
-- `scripts/semver`: CI compares the public API of each crate with its version on crates.io. A break needs a new minor version in `Cargo.toml`. A tag such as `v0.2.0` on main publishes the five crates, from `.github/workflows/release.yml`.
+- `scripts/semver`: CI compares the public API of each crate with its version on crates.io. A break needs a new minor version in `Cargo.toml`. A break of `redhaven-tenant` always fails: it has no 2.0. A tag such as `v0.2.0` on main publishes the crates, from `.github/workflows/release.yml` and `scripts/publish`, which leaves out each crate whose version crates.io has.
 - `scripts/mutants-in-diff`: CI runs it on each pull request, on each database. A missed mutant is a changed line that no test checks. cargo-mutants makes no mutant in a function named `new` or in an `impl Default`, so `tests/architecture.rs` fails when one holds logic. Run `scripts/mutants-in-diff --last` to see them on SQLite before you push.
 
 When a review corrects the same mistake twice, add a check instead of a line in this file. Take the first that fits: a type that makes the mistake impossible, a `clippy.toml` entry, a lint, a rule in `tests/architecture.rs`, a behaviour test. Write its message for the next agent, and name the fix in it.
+
+## redhaven-tenant
+
+`tenant/` holds `redhaven-tenant`: the agreement between a tenancy package and the packages that hold tenant data, so that neither depends on the other. It is public, while each crate of `crates/` is internal. It has a version of its own, and Tenantry depends on it like any other package. Its own tests in `tenant/tests/` hold its three rules:
+
+1. One copy in a build. Two copies would each hold their own scope, and a package with tenant data would read `Outside` while Tenantry writes a tenant. `links` and `build.rs` make Cargo refuse a second copy. Delete neither, and never change the `links` value. `tenant/tests/manifest.rs` checks both.
+2. 1.x forever, since a 2.0 would be a second copy. `PUBLIC_API` in `tenant/tests/architecture.rs` is the whole public API. It names no type of another crate, has no public field and no error type, and each public enum is `#[non_exhaustive]`. An item joins only when both sides need it, with a new minor version. A new ability of a tenancy package is a private field of `Tenancy`, set with a `const fn`, as `tenant/tests/tenancy.rs` shows. `scripts/semver` fails on each break.
+3. `tokio` with `rt` alone, and `inventory`: no other dependency, as `tenant/tests/manifest.rs` checks.
+
+A change to `tenant/` needs a new version, in `tenant/Cargo.toml` and in the requirement of the root `Cargo.toml`. A release leaves out a version that crates.io has, so `scripts/semver` fails when the files differ from it, and `tests/architecture.rs` fails when the two versions differ.
+
+A value that a crate submits with `tenancy!` or `tenant_table!` is in each binary that links it. So each case of `tenancy()` and `tenant_tables()` is a test binary of its own in `tenant/tests/`. Its library has the lints of `src/lib.rs`, no `//` comments, and no doc lines on items that aren't `pub`. Clippy reads the nearest `clippy.toml`, so `tenant/clippy.toml` holds its bans, and those of the root don't hold there. Its words are a tenant, central, outside, a tenancy package, a scope, and a tenant table.
 
 ## Docs
 

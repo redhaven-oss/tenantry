@@ -392,6 +392,27 @@ impl TenantRows {
             takes,
         }
     }
+
+    pub(crate) fn with_the_tables_of_packages(named: Vec<Self>) -> Vec<Self> {
+        let mut packages: Vec<(&str, &str)> = redhaven_tenant::tenant_tables()
+            .map(|table| (table.table(), table.column()))
+            .filter(|(table, _)| !named.iter().any(|row| row.table == *table))
+            .collect();
+        packages.sort_unstable();
+        packages.dedup();
+        let deleted_after_the_tables_of_the_application =
+            packages.into_iter().rev().map(|(table, column)| Self {
+                table: table.to_owned(),
+                column: column.to_owned(),
+                join_keys: Vec::new(),
+                connection: None,
+                takes: None,
+            });
+
+        deleted_after_the_tables_of_the_application
+            .chain(named)
+            .collect()
+    }
 }
 
 impl TenantRows {
@@ -497,6 +518,14 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 /// commits outside the transaction. A tenant table that the connection doesn't have holds no rows
 /// there, and the delete skips it. With a [database for each
 /// tenant](crate::TenantryServiceProvider::tenant_database), such a table goes with the drop.
+///
+/// A package can name its own tenant tables, with `tenant_table!` of the crate `redhaven-tenant`.
+/// Their rows go too, on the application's connection, after the rows of the provider's tables. So
+/// a table of the provider can refer to them. They go in the order of their names. A table that the
+/// provider names keeps the provider's column. The guard doesn't check the tables of packages.
+///
+/// The rows of a package's table go on the application's connection only. Rows that a package
+/// wrote on another connection stay, and the application deletes them itself.
 ///
 /// In the `testing` environment, the database stays, because tests share it. The directory
 /// doesn't stay, so a test that deletes a tenant needs a `storage::fake` of each disk.

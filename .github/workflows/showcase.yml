@@ -10,6 +10,7 @@ on:
       - "examples/showcase/**"
       - "src/**"
       - "crates/**"
+      - "tenant/**"
       - "database/**"
       - "build.rs"
       - "Cargo.toml"

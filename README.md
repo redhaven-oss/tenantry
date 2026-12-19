@@ -27,6 +27,8 @@ Tenantry 0.12 needs `laravel-rust` 0.4. With another version in your application
 
 Tenantry brings its own crates with it, such as `redhaven-tenantry-guard` and `redhaven-tenantry-macros`. Don't add them to your `Cargo.toml`.
 
+It brings [`redhaven-tenant`](tenant) too, which this repository also holds. That crate is public, while Tenantry's own crates are internal. It is the agreement between a tenancy package, such as Tenantry, and the packages that hold tenant data, so that neither depends on the other. A package with tenant data adds it, and your application doesn't need to. It has three rules. A build has one copy of it, and its `links` key makes Cargo refuse a second. It is 1.x forever, and a release only adds to its public API. It depends on `tokio` and `inventory` alone. It keeps a version of its own.
+
 Register the provider in `src/app.rs`, and call the methods for the parts that you want:
 
 ```rust
@@ -181,6 +183,8 @@ Choose the ID only when you must, such as for the key of a team that your applic
 With a tenant database, `create` also creates the database and migrates it. `delete` also drops the database.
 
 `delete` also deletes the tenant's rows from each [tenant table](#one-database), in the transaction that removes the tenant's row. So a new tenant with the same ID reads none of them, and a `delete` that fails keeps each row for the second `delete`. The tables go in the reverse order of the provider's calls, so name a table before the tables that refer to it. A foreign key to `tenants.id` works, with `cascade_on_delete` or without it. On an integer tenant column, an ID such as `07` or `acme` holds no row, so the rows of the tenant `7` stay. A tenant model gives the column's type. For a `tenant_table`, `delete` reads the type from the database. A tenant table that the connection doesn't have holds no rows there, so `delete` skips it. With a database for each tenant, such a table is in the tenant's database, and its rows go with the drop.
+
+A package that keeps rows of tenants in your application's database can name its own tenant tables, through the crate [`redhaven-tenant`](https://crates.io/crates/redhaven-tenant) and its `tenant_table!`. You don't name them. `delete` deletes the tenant's rows of each such table too, in the same transaction, on the application's connection. They go after the rows of your own tenant tables, so your tables can refer to them, and in the order of their names. A table that your provider names too keeps your column. The guard doesn't check the tables of packages: each package keeps its own rows apart. `delete` deletes the rows of a package's tables on the application's connection only. Rows that a package wrote on another connection stay, and your application deletes them itself. The package reads the current tenant from `redhaven-tenant`. Tenantry sets it there wherever work runs as a tenant or in `central`, and `redhaven_tenantry::spawn` carries it.
 
 `delete` also deletes the tenant's directory, `tenants/<id>`, from each disk. [`path`](#cache-redis-files-and-urls) puts a tenant's files there.
 

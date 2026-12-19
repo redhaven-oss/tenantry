@@ -1,9 +1,39 @@
 #!/usr/bin/env bash
 # Compares the public API of each crate of the workspace with its last version on crates.io. A
-# break needs a new minor version in `Cargo.toml` while the crates are 0.x. A crate that crates.io
-# doesn't have yet has no version to compare with.
+# break needs a new minor version in `Cargo.toml` while the crates are 0.x. `redhaven-tenant` is
+# 1.x forever, so each break of it fails. A crate that crates.io doesn't have yet has no version to
+# compare with.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+# Fails when crates.io has the version of `$1` in its `Cargo.toml`, with other files. A release
+# publishes no version that crates.io has, so the change would reach no user. Needs no token.
+unchanged_at_its_version() {
+  local crate=$1 version info
+  version=$(cargo metadata --no-deps --format-version 1 |
+    jq -r --arg crate "$crate" '.packages[] | select(.name == $crate) | .version')
+  if ! info=$(cargo info "$crate@$version" --registry crates-io 2>&1); then
+    if grep -q "could not find \`$crate@$version\`" <<<"$info"; then
+      return 0
+    fi
+    printf '%s\n' "$info" >&2
+    exit 1
+  fi
+  files=$(mktemp -d)
+  trap 'rm -rf "$files"' EXIT
+  mkdir "$files/released" "$files/here"
+  curl -sSfL "https://static.crates.io/crates/$crate/$crate-$version.crate" | tar -xz -C "$files/released"
+  cargo package -p "$crate" --no-verify --allow-dirty --quiet
+  tar -xzf "$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)/package/$crate-$version.crate" \
+    -C "$files/here"
+  # Cargo writes these three as it packages, from more than the crate's own files.
+  if ! diff -r -x .cargo_vcs_info.json -x Cargo.lock -x Cargo.toml "$files/released" "$files/here" >&2; then
+    echo "The files of $crate differ from $crate $version on crates.io, and a release publishes" >&2
+    echo "no version that crates.io has. So raise the version of redhaven-tenant in" >&2
+    echo "tenant/Cargo.toml, and in its requirement in the root Cargo.toml." >&2
+    exit 1
+  fi
+}
 
 for crate in $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].name' | sort); do
   if ! info=$(cargo info "$crate" --registry crates-io 2>&1); then
@@ -18,6 +48,19 @@ for crate in $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].
   if [ "$crate" = redhaven-tenantry ]; then
     # An application's own `laravel-rust` selects the database driver. The crate needs one to build.
     features+=(--features database-sqlite)
+  fi
+  if [ "$crate" = redhaven-tenant ]; then
+    unchanged_at_its_version "$crate"
+    # Checked as a minor release whatever its version says, so a 2.0 doesn't let a break pass.
+    if ! cargo semver-checks -p "$crate" "${features[@]}" --release-type minor; then
+      echo "The public API of $crate breaks its last release. A break needs a 2.0, and $crate has" >&2
+      echo "no 2.0: a second major version would be a second copy in a build. Each copy holds its" >&2
+      echo "own scope, so the tenancy package would write one, and a package with tenant data would" >&2
+      echo "read \"outside\" from the other. Put back what the break changed, and add a new item" >&2
+      echo "beside it instead." >&2
+      exit 1
+    fi
+    continue
   fi
   cargo semver-checks -p "$crate" "${features[@]}"
 done
