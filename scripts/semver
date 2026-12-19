@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Compares the public API of each crate of the workspace with its last version on crates.io. A
-# break needs a new minor version in `Cargo.toml` while the crates are 0.x. A crate that crates.io
-# doesn't have yet has no version to compare with.
+# break needs a new minor version in `Cargo.toml` while the crates are 0.x. `redhaven-tenant` is
+# 1.x forever, so each break of it fails. A crate that crates.io doesn't have yet has no version to
+# compare with.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -18,6 +19,18 @@ for crate in $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].
   if [ "$crate" = redhaven-tenantry ]; then
     # An application's own `laravel-rust` selects the database driver. The crate needs one to build.
     features+=(--features database-sqlite)
+  fi
+  if [ "$crate" = redhaven-tenant ]; then
+    # Checked as a minor release whatever its version says, so a 2.0 doesn't let a break pass.
+    if ! cargo semver-checks -p "$crate" "${features[@]}" --release-type minor; then
+      echo "The public API of $crate breaks its last release. A break needs a 2.0, and $crate has" >&2
+      echo "no 2.0: a second major version would be a second copy in a build. Each copy holds its" >&2
+      echo "own scope, so the tenancy package would write one, and a package with tenant data would" >&2
+      echo "read \"outside\" from the other. Put back what the break changed, and add a new item" >&2
+      echo "beside it instead." >&2
+      exit 1
+    fi
+    continue
   fi
   cargo semver-checks -p "$crate" "${features[@]}"
 done

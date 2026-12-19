@@ -1,0 +1,16 @@
+# redhaven-tenant
+
+Which tenant the running work is for: in a tenant, in central, or outside both.
+
+This crate is the agreement between a tenancy package and the packages that hold tenant data. The two never depend on each other. Each depends on this crate alone.
+
+- A tenancy package, such as [`redhaven-tenantry`](https://crates.io/crates/redhaven-tenantry), says which tenant the work is for. It submits a `Tenancy` with `tenancy!`, and runs each piece of work in a scope with `enter`.
+- A package that holds rows of tenants reads `current()` before it reads or writes them. It submits each table that holds them with `tenant_table!`, so the tenancy package can delete a tenant's rows.
+
+An application calls none of them. It uses the functions of its tenancy package.
+
+## One copy in a build
+
+A program has one copy of this crate. Two copies would each hold their own scope: the tenancy package would write one, and the other package would read "outside" from the other, with no error. So the crate is 1.x forever, and has no 2.0. Its `links` key makes Cargo refuse a second copy. A 1.x release only adds to the public API.
+
+The crate lives in the repository of [Tenantry](https://github.com/redhaven-oss/tenantry), and keeps a version of its own.

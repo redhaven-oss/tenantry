@@ -1,6 +1,15 @@
 [workspace]
-members = ["crates/database-url", "crates/guard", "crates/host", "crates/macros"]
-default-members = [".", "crates/database-url", "crates/guard", "crates/host", "crates/macros"]
+# The crates of `crates/` are internal. `tenant` is `redhaven-tenant`: public, with a version of its
+# own.
+members = ["crates/database-url", "crates/guard", "crates/host", "crates/macros", "tenant"]
+default-members = [
+  ".",
+  "crates/database-url",
+  "crates/guard",
+  "crates/host",
+  "crates/macros",
+  "tenant",
+]
 # The showcase app is a package of its own, with its own lock file and build folder. No check of
 # the crate builds it.
 exclude = ["examples/showcase"]
@@ -55,7 +64,7 @@ redhaven-tenantry-guard = { version = "0.12.1", path = "crates/guard" }
 redhaven-tenantry-host = { version = "0.12.1", path = "crates/host" }
 redhaven-tenantry-macros = { version = "0.12.1", path = "crates/macros" }
 # Which tenant the running work is for, shared with the packages that hold tenant data.
-redhaven-tenant = "1"
+redhaven-tenant = { version = "1.0.0", path = "tenant" }
 form_urlencoded = "1"
 inventory = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -65,7 +74,7 @@ tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
 
 # An application's own `laravel-rust` selects the database driver. The framework doesn't compile
 # without one, so a build of this crate alone selects one here. `.github/workflows/release.yml`
-# publishes the five crates on a tag such as `v0.2.0`.
+# publishes the crates of the workspace on a tag such as `v0.2.0`.
 [features]
 database-mysql = ["laravel-rust/database-mysql"]
 database-postgres = ["laravel-rust/database-postgres"]
@@ -91,11 +100,6 @@ syn = { version = "2", features = ["full", "visit"] }
 tokio = { version = "1", features = ["macros", "time"] }
 tokio-postgres = "0.7"
 url = "2"
-
-# TEMPORARY, until `redhaven-tenant` 1.0.0 is on crates.io. Remove this table, and nothing else,
-# before a release: `cargo publish` refuses a dependency that crates.io doesn't have.
-[patch.crates-io]
-redhaven-tenant = { path = "../tenant" }
 
 # Each target: the library, the tests, and `build.rs`. The rules for the library alone are at the
 # top of `src/lib.rs`. `clippy.toml` holds the banned functions and types.

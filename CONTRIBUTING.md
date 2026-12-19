@@ -63,4 +63,4 @@ An agent works with your account. So its pull requests are yours, and you answer
 
 ## Releases
 
-An admin of the repository releases. The tag, such as `v0.2.0`, names a commit of `main` and the version in `Cargo.toml`. Then `.github/workflows/release.yml` publishes the five crates to crates.io. Only an admin can push a `v*` tag.
+An admin of the repository releases. The tag, such as `v0.2.0`, names a commit of `main` and the version in `Cargo.toml`. Then `.github/workflows/release.yml` publishes the crates to crates.io, with `scripts/publish`. `redhaven-tenant` in `tenant/` keeps a version of its own: a release publishes it only when crates.io doesn't have that version yet, and before the crates that depend on it. Only an admin can push a `v*` tag.

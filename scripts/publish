@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Publishes the crates of the workspace to crates.io, each before the crates that depend on it.
+# `redhaven-tenant` has a version of its own, so a release publishes it only when crates.io doesn't
+# have that version yet. `.github/workflows/release.yml` runs it on a tag. The arguments go to
+# `cargo publish`: `scripts/publish --dry-run` uploads nothing.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+crate=redhaven-tenant
+version=$(cargo metadata --no-deps --format-version 1 |
+  jq -r --arg crate "$crate" '.packages[] | select(.name == $crate) | .version')
+exclude=()
+if info=$(cargo info "$crate@$version" --registry crates-io 2>&1); then
+  echo "crates.io has $crate $version, so this release doesn't publish it again."
+  exclude=(--exclude "$crate")
+elif grep -q "could not find \`$crate@$version\`" <<<"$info"; then
+  echo "crates.io doesn't have $crate $version yet, so this release publishes it first."
+else
+  printf '%s\n' "$info" >&2
+  exit 1
+fi
+
+cargo publish --workspace "${exclude[@]}" --features redhaven-tenantry/database-sqlite "$@"
