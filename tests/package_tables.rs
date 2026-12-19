@@ -114,24 +114,24 @@ async fn the_database_refuses_a_package_row_that_a_row_of_the_application_refers
     Ok(())
 }
 
-/// The table of each `delete` statement, in the order that they reach the database.
+/// The table of each `delete` statement, in the order that they reach the database. On MySQL and
+/// MariaDB, a delete that names an index is `delete tenant_rows from <table> as tenant_rows ...`.
 fn deleted_tables(statements: &[String]) -> Vec<String> {
     statements
         .iter()
+        .map(|sql| sql.to_ascii_lowercase())
+        .filter(|sql| sql.starts_with("delete "))
         .filter_map(|sql| {
-            sql.to_ascii_lowercase()
-                .strip_prefix("delete from ")
-                .map(str::to_owned)
-        })
-        .filter_map(|rest| {
-            let table = rest.split_whitespace().next()?;
+            let mut words = sql.split_whitespace();
+            words.find(|word| *word == "from")?;
+            let table = words.next()?;
             Some(table.trim_matches(['"', '`']).to_owned())
         })
         .collect()
 }
 
 #[laravel::test(app = with_package_tables)]
-async fn delete_removes_the_rows_of_the_application_first_then_each_package_table_once_by_name_before_and_after_the_lock(
+async fn delete_removes_the_rows_of_the_application_first_then_each_package_table_once_by_name(
     _app: Application,
 ) -> laravel::Result<()> {
     two_tenants().await?;
@@ -139,16 +139,17 @@ async fn delete_removes_the_rows_of_the_application_first_then_each_package_tabl
 
     tenants::delete(tenant_id("acme")).await?;
 
-    let tables = [
-        "shared_rows",
-        "package_notes",
-        "package_events",
-        "package_rows",
-    ];
-    let before_the_lock = ["domains", "tenant_impersonations"];
     assert_eq!(
         deleted_tables(&statements.lock().unwrap()),
-        [&tables[..], &before_the_lock, &tables, &["tenants"]].concat()
+        [
+            "shared_rows",
+            "package_notes",
+            "package_events",
+            "package_rows",
+            "domains",
+            "tenant_impersonations",
+            "tenants",
+        ]
     );
     Ok(())
 }

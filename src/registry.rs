@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use laravel::config::app::Environment;
-use laravel::db::{self, Condition, Connection, Driver, col, values};
+use laravel::db::{self, Condition, Connection, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::event::Event;
 use laravel::queue::{Next, middleware};
 use laravel::{storage, str};
@@ -431,13 +431,12 @@ async fn delete_rows(
     central: &Connection,
     application: &str,
     id: &TenantId,
-) -> laravel::Result<Vec<db::Builder>> {
+) -> laravel::Result<()> {
     let config = laravel::config();
     let tables = config
         .get::<Tenancy>()
         .map_or(&[][..], |tenancy| &tenancy.rows);
     let named_last_refers_to_the_ones_before = tables.iter().rev();
-    let mut deleted = Vec::new();
     for table in named_last_refers_to_the_ones_before {
         let connection = match table.connection {
             Some(name) if name != application => db::connection(name)?,
@@ -453,16 +452,15 @@ async fn delete_rows(
             Some(takes) => takes(id),
             None => joined || id.is_a::<i64>() || !integer_column(&connection, table).await?,
         };
-        if takes {
-            let rows = connection
-                .table(table.table.as_str())
-                .filter(table.rows_of(id));
-            rows.delete().await?;
-            deleted.push(rows);
+        if takes && joined {
+            let rows = connection.table(table.table.as_str());
+            rows.filter(table.rows_of(id)).delete().await?;
+        } else if takes {
+            delete_by_the_tenant_column(&connection, &table.table, &table.column, id).await?;
         }
     }
 
-    Ok(deleted)
+    Ok(())
 }
 
 async fn integer_column(connection: &Connection, table: &TenantRows) -> laravel::Result<bool> {
@@ -474,64 +472,142 @@ async fn integer_column(connection: &Connection, table: &TenantRows) -> laravel:
         .any(|column| column.name == table.column && as_sqlite_reads_a_type(&column.type_name)))
 }
 
-const MYSQL_AT_READ_COMMITTED_UNLESS_THE_BINARY_LOG_TAKES_STATEMENTS: &str = "SET SESSION \
-    transaction_isolation = IF(@@SESSION.sql_log_bin AND @@GLOBAL.log_bin AND \
-    @@SESSION.binlog_format = 'STATEMENT', @@SESSION.transaction_isolation, 'READ-COMMITTED')";
+async fn delete_by_the_tenant_column(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    id: &TenantId,
+) -> laravel::Result<()> {
+    let Some(index) = index_from(connection, table, column).await? else {
+        let rows = connection
+            .table(table)
+            .filter(tenant::rows_of(id, col(column)));
+        return rows.delete().await.map(drop);
+    };
+    let in_the_index_alone = format!(
+        "delete tenant_rows from {} as tenant_rows force index ({}) where tenant_rows.{} = {}",
+        quoted(table),
+        quoted(&index),
+        quoted(column),
+        id.sql_literal(),
+    );
 
-const MARIADB_AT_READ_COMMITTED_UNLESS_THE_BINARY_LOG_TAKES_STATEMENTS: &str = "BEGIN NOT \
-    ATOMIC IF NOT (@@SESSION.sql_log_bin AND @@GLOBAL.log_bin AND @@SESSION.binlog_format = \
-    'STATEMENT') THEN SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED; END IF; END";
+    database::statement(connection, in_the_index_alone).await
+}
+
+async fn index_from(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+) -> laravel::Result<Option<String>> {
+    let mysql = matches!(connection.driver(), Driver::MySql | Driver::MariaDb);
+    if !mysql || !plain(table) || !plain(column) {
+        return Ok(None);
+    }
+    let indexes = connection.schema().indexes(table).await?;
+
+    Ok(indexes
+        .into_iter()
+        .find(|index| {
+            let first = index.columns.first();
+            !index.name.contains('.')
+                && plain(&index.name)
+                && first.is_some_and(|first| first.eq_ignore_ascii_case(column))
+        })
+        .map(|index| index.name))
+}
+
+fn plain(name: &str) -> bool {
+    let part = |part: &str| {
+        part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+
+    name.split('.').count() <= 2 && name.split('.').all(part)
+}
+
+fn quoted(plain: &str) -> String {
+    let parts: Vec<String> = plain.split('.').map(|part| format!("`{part}`")).collect();
+
+    parts.join(".")
+}
+
+const AT_READ_COMMITTED_UNLESS_THE_BINARY_LOG_TAKES_STATEMENTS: &str = "SET \
+    @tenantry_isolation = IF(@@SESSION.sql_log_bin AND @@GLOBAL.log_bin AND \
+    @@SESSION.binlog_format = 'STATEMENT', 'DO 0', 'SET SESSION TRANSACTION ISOLATION LEVEL READ \
+    COMMITTED'); PREPARE tenantry_isolation FROM @tenantry_isolation; EXECUTE tenantry_isolation; \
+    DEALLOCATE PREPARE tenantry_isolation; SET @tenantry_isolation = NULL";
 
 fn of_its_own_at_read_committed(application: &Connection) -> laravel::Result<Option<Connection>> {
-    let read_committed = match application.driver() {
-        Driver::MySql => MYSQL_AT_READ_COMMITTED_UNLESS_THE_BINARY_LOG_TAKES_STATEMENTS,
-        Driver::MariaDb => MARIADB_AT_READ_COMMITTED_UNLESS_THE_BINARY_LOG_TAKES_STATEMENTS,
-        Driver::Postgres | Driver::Sqlite => return Ok(None),
-    };
-    let a_test_keeps_the_connection_in_its_transaction =
-        laravel::config().app.env == Environment::Testing;
-    if application.in_transaction() || a_test_keeps_the_connection_in_its_transaction {
+    if !matches!(application.driver(), Driver::MySql | Driver::MariaDb) {
         return Ok(None);
     }
     let mut config = application.configuration().clone();
     config.read = None;
     config.max_connections = 1;
+    let read_committed =
+        config.initialize(AT_READ_COMMITTED_UNLESS_THE_BINARY_LOG_TAKES_STATEMENTS);
 
-    db::manager()
-        .connect(config.initialize(read_committed))
-        .map(Some)
+    db::manager().connect(read_committed).map(Some)
+}
+
+const ATTEMPTS: u32 = 3;
+
+fn a_second_run_can_cure(error: &laravel::Error) -> bool {
+    let server = error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error);
+    let undone_by_other_work = [
+        ErrorKind::Deadlock,
+        ErrorKind::SerializationFailure,
+        ErrorKind::ForeignKeyViolation,
+    ];
+    let record_has_changed_since_last_read = 1020;
+
+    server.is_some_and(|server| {
+        undone_by_other_work.contains(&server.kind)
+            || server.mysql_errno == Some(record_has_changed_since_last_read)
+    })
 }
 
 async fn remove(id: &TenantId) -> laravel::Result<bool> {
     let application = db::default_connection()?;
-    let own = of_its_own_at_read_committed(&application)?;
+    let a_test_keeps_the_connection_in_its_transaction =
+        laravel::config().app.env == Environment::Testing;
+    let joins_a_transaction =
+        application.in_transaction() || a_test_keeps_the_connection_in_its_transaction;
+    let (own, attempts) = if joins_a_transaction {
+        (None, 1)
+    } else {
+        (of_its_own_at_read_committed(&application)?, ATTEMPTS)
+    };
     let connection = own.clone().unwrap_or_else(|| application.clone());
-    let removed = connection
-        .transaction(async |_| {
-            let row = || {
-                connection
-                    .table("tenants")
-                    .filter(col("id").eq(id.as_str()))
-            };
-            let deleted = delete_rows(&connection, application.name(), id).await?;
-            for table in ["domains", "tenant_impersonations"] {
-                connection
-                    .table(table)
-                    .filter(col("tenant_id").eq(id.as_str()))
-                    .delete()
+    let mut attempt = 1;
+    let removed = loop {
+        let removed = connection
+            .transaction(async |_| {
+                let row = || {
+                    connection
+                        .table("tenants")
+                        .filter(col("id").eq(id.as_str()))
+                };
+                let generation = row()
+                    .lock_for_update()
+                    .value::<String>("generation")
                     .await?;
-            }
-            let generation = row()
-                .lock_for_update()
-                .value::<String>("generation")
-                .await?;
-            for written_before_the_lock in &deleted {
-                written_before_the_lock.delete().await?;
-            }
-            let removed = row().delete().await?;
-            Ok((removed > 0).then_some(generation))
-        })
-        .await;
+                delete_rows(&connection, application.name(), id).await?;
+                for table in ["domains", "tenant_impersonations"] {
+                    delete_by_the_tenant_column(&connection, table, "tenant_id", id).await?;
+                }
+                let removed = row().delete().await?;
+                Ok((removed > 0).then_some(generation))
+            })
+            .await;
+        match removed {
+            Err(error) if attempt < attempts && a_second_run_can_cure(&error) => attempt += 1,
+            removed => break removed,
+        }
+    };
     let removed = match own {
         None => removed?,
         Some(own) => {
@@ -567,28 +643,58 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 /// [`TenantDeleted`]. It works on the tenant's database in [`central`](crate::central), so the
 /// [`run`] of another tenant can delete it.
 ///
+/// The transaction locks the tenant's row first. Then it deletes the tenant's rows of each tenant
+/// table, once, then its domains, then its row. Work of the tenant that writes a row with a
+/// foreign key to `tenants.id` waits for the lock, and fails after the delete. A row with a
+/// foreign key to another row of the tenant waits and fails too, or makes the delete run again,
+/// and the next run deletes it. Work of the tenant that writes a row without such a key doesn't
+/// wait. When it writes the row after the delete of its table, the row stays. So give each tenant
+/// table a foreign key to `tenants.id`, or to a table that has one.
+///
 /// On MySQL and MariaDB, the transaction runs at READ COMMITTED, on a connection of its own to the
-/// application's database. So it locks only the rows that it deletes, and other tenants' writes to
-/// the same tables don't wait for it. At REPEATABLE READ, the default of both, a delete also locks
-/// the gaps beside the rows that it reads, and each row of a table that it scans. The connection
-/// has the settings of the application's connection, without its replica. It closes when the
-/// transaction ends. A read after the delete, in the same request or command, goes to the writer,
-/// as after any write. PostgreSQL runs the transaction at READ COMMITTED, its default. SQLite runs
-/// one write at a time.
+/// application's database. At REPEATABLE READ, the default of both, a delete also locks the gap
+/// beside each entry of an index that it reads, so an insert of another tenant beside the
+/// tenant's rows would wait. The connection has the settings of the application's connection,
+/// without its replica. The delete closes it when the transaction ends. A read after the delete,
+/// in the same request or command, goes to the writer, as after any write. On PostgreSQL and
+/// SQLite, the transaction runs on the application's connection, at the isolation level that the
+/// application gave it.
 ///
-/// The delete runs on the application's connection, at that connection's isolation level, inside
-/// a transaction of that connection, and in the `testing` environment. Inside the transaction, it
-/// runs as a savepoint of it. In a test, the connection is in the test's transaction. With the
-/// binary log on and `binlog_format` at `STATEMENT`, the server refuses a write at READ COMMITTED.
-/// So there the connection of its own stays at REPEATABLE READ. In these cases, other tenants'
-/// writes to the same tables can wait for the end of the delete.
+/// On MySQL and MariaDB, the delete reads each tenant table through an index whose first column
+/// is the table's tenant column, and names that index in its statement. So it reads and locks
+/// only the tenant's rows. Without such an index, the server picks its own plan. For a large
+/// tenant, that plan is a scan of the whole table, and the delete waits for each row of it that
+/// other work holds a lock on. So give each tenant table an index that starts with its tenant
+/// column. A table with join keys gets the server's plan too.
 ///
-/// After it locks the tenant's row, the delete deletes the rows of the tenant tables again. Work
-/// of the tenant that started before the delete can write a row before the lock, and the second
-/// delete removes it. After the lock, a row with a foreign key to `tenants.id` waits for the
-/// delete, and then fails. Work of the tenant that writes one of its rows waits for the end of the
-/// delete too. A statement of the delete that scans a whole table waits for each row of it that
-/// other work holds a lock on.
+/// The delete joins a transaction of the application's connection that is open in its own task:
+/// inside `db::transaction`, or inside the `scope` of a transaction from `begin`. Then it runs as
+/// a savepoint of that transaction, at its isolation level. It doesn't join a transaction from
+/// `begin` outside its `scope`, or a transaction of another task: it runs apart from it, as other
+/// work does, and waits for its locks. In a task that a transaction's task spawned, the framework
+/// refuses each statement, so the delete fails before it changes anything. In the `testing`
+/// environment, the delete runs on the application's connection, which the test holds in its
+/// transaction. With the binary log on and `binlog_format` at `STATEMENT`, MySQL and MariaDB
+/// refuse a write at READ COMMITTED. So there the connection of its own keeps the level of the
+/// session, REPEATABLE READ by default. In each of these cases, an insert of another tenant beside
+/// the tenant's rows can wait for the end of the delete.
+///
+/// When its own transaction ends with a deadlock, a serialization failure, MariaDB's error 1020,
+/// or a foreign key error, the delete runs it again from the start, three times at most. Work of
+/// the tenant that writes during the delete causes each of these, and a later run deletes what it
+/// wrote. A failed run changes nothing. In a transaction that it joins, and in the `testing`
+/// environment, the delete runs once, and the error goes to the transaction's owner.
+///
+/// Other work can still wait for the delete. A statement that reads the tenant's rows with a lock,
+/// such as one that the server runs as a scan of a tenant table, waits for the end of the delete.
+/// The delete of a large tenant can change the server's statistics of a table. Then the server can
+/// run another statement of the application, which used an index before, as a scan. An insert of
+/// a value that a unique key holds in a row of the tenant, such as its domain, waits for the end
+/// of the delete, and succeeds when the delete commits.
+///
+/// A delete whose future is dropped commits nothing. The framework closes its connection. The
+/// server keeps the session and its locks until the statement that runs ends, or until its wait
+/// for a lock times out, and then rolls the transaction back.
 ///
 /// Work that started as the tenant before the delete still runs, such as a job. With a [database
 /// for each tenant](crate::TenantryServiceProvider::tenant_database), once the row is gone, each
@@ -625,11 +731,12 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 /// # Errors
 ///
 /// Returns an error when the tenant doesn't exist, when the database can't be dropped, when a disk
-/// can't delete the directory, or when the server refuses the connection of its own, such as at
-/// its connection limit. The tenant stays then, down, and a second `delete` does the rest. An
-/// [`up`] of the tenant then returns [`Error::Unmigrated`]. It also returns the error of a
-/// listener that fails, and the tenant is gone then. A tenant migration that calls it gets
-/// [`Error::MigratesInMigration`], and the tenant stays up.
+/// can't delete the directory, when the server refuses the connection of its own, such as at its
+/// connection limit, or when the last run of the transaction fails. The tenant stays then, down,
+/// and a second `delete` does the rest. An [`up`] of the tenant then returns
+/// [`Error::Unmigrated`]. It also returns the error of a listener that fails, and the tenant is
+/// gone then. A tenant migration that calls it gets [`Error::MigratesInMigration`], and the tenant
+/// stays up.
 pub async fn delete(id: impl Into<TenantId>) -> laravel::Result<()> {
     let unlocked = database::Unlocked::here()?;
     let id = id.into();

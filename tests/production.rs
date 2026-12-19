@@ -1240,6 +1240,7 @@ async fn tenants_beside_t(rows: usize) -> laravel::Result<()> {
             .await?;
         let statistics = match application.driver() {
             Driver::Postgres => "ANALYZE tickets, replies",
+            Driver::Sqlite => "ANALYZE",
             _ => "ANALYZE TABLE tickets, replies",
         };
         application.query(statistics).statement().await?;
@@ -1326,8 +1327,10 @@ async fn open_other_work() -> laravel::Result<Connection> {
 }
 
 /// While a delete of `t` holds the locks of its rows of the tenant tables, the tenants beside `t`
-/// insert a ticket each. No insert waits. On MySQL and MariaDB, a delete at REPEATABLE READ
-/// locks the gaps at both ends of the rows that it reads, and each row of a table that it scans.
+/// insert a ticket each. No insert waits. For 300 rows, the server would read the tables with a
+/// scan, so the delete names the index of `tenant_id`. Where the binary log takes statements, the
+/// delete runs at REPEATABLE READ and locks the gap before each entry of `t` in that index. A new
+/// ticket of `s` goes into the gap before the first entry of `t`, so it waits, and gives up.
 async fn inserts_beside_a_delete(
     deployment: &Deployment,
     rows: usize,
@@ -1339,6 +1342,7 @@ async fn inserts_beside_a_delete(
             return Ok(());
         };
         tenants_beside_t(rows).await?;
+        let statements = the_binary_log_takes_statements().await?;
         let driver = db::default_connection()?.driver();
         if matches!(driver, Driver::MySql | Driver::MariaDb) {
             for table in ["replies", "tickets"] {
@@ -1349,7 +1353,9 @@ async fn inserts_beside_a_delete(
         let beside = ["s", "u", "zz"];
         let mut works = Vec::new();
         for _ in beside {
-            works.push(open_other_work().await?);
+            let work = open_other_work().await?;
+            give_up_after_a_second(&work).await?;
+            works.push(work);
         }
         let at_the_domains = at_the_delete_of("domains");
         let holder = other_work()?;
@@ -1372,6 +1378,14 @@ async fn inserts_beside_a_delete(
         }
 
         for (tenant, took) in beside.iter().zip(inserted?) {
+            let in_the_gap_before_t = statements && *tenant == "s";
+            if in_the_gap_before_t {
+                assert!(
+                    took.as_ref().is_err_and(waited_for_a_lock),
+                    "at REPEATABLE READ, the insert of a ticket of `s` waits: {took:?}"
+                );
+                continue;
+            }
             let took = took.map_err(|error| format!("{error}"));
             assert!(
                 took.as_ref()
@@ -1385,7 +1399,8 @@ async fn inserts_beside_a_delete(
             let of = |id| Ticket::query().filter(Ticket::tenant_id.eq(id)).count();
             Ok::<_, laravel::Error>([of("t").await?, of("s").await?, of("zz").await?])
         });
-        assert_eq!(left.await?, [0, 3, 3]);
+        let of_s = if statements { 2 } else { 3 };
+        assert_eq!(left.await?, [0, of_s, 3]);
         Ok(())
     };
 
@@ -1470,13 +1485,14 @@ async fn work_of_another_tenant_beside_the_delete_of_a_large_tenant_commits() ->
     work_of_another_tenant_beside_a_delete(&deployment, 300).await
 }
 
-/// Work of `t` that started before the delete inserts a ticket of `t`, after the delete has deleted
-/// the tickets, and before it locks the row of `t`. The delete deletes that ticket too. Else the
-/// foreign key of `tickets` to `tenants.id` refuses the delete of the row, and `t` stays, down.
-/// At REPEATABLE READ, on MySQL and MariaDB, the insert waits for the delete instead, and fails.
-/// It waits 1 second at most, so it fails before the delete stops its own wait for the domain.
+/// Work of `t` that started before the delete inserts a ticket of `t` while the delete runs. The
+/// delete locked the row of `t` first, and the foreign key of `tickets` to `tenants.id` reads that
+/// row. So the insert waits for the delete. Here the delete waits for a domain that other work
+/// holds, and the insert gives up first, after 1 second. Without the lock first, the insert
+/// would write a ticket of `t` after the delete of the tickets, and the foreign key would refuse
+/// the delete of the row of `t`.
 #[laravel::test]
-async fn a_delete_removes_a_ticket_that_work_of_the_tenant_inserts_during_the_delete()
+async fn work_of_the_tenant_that_inserts_a_ticket_during_the_delete_waits_for_it()
 -> laravel::Result<()> {
     let deployment = Deployment::new("straggler");
     let test = async |_| {
@@ -1485,25 +1501,26 @@ async fn a_delete_removes_a_ticket_that_work_of_the_tenant_inserts_during_the_de
         };
         tenants_beside_t(3).await?;
         let late = open_other_work().await?;
-        if matches!(late.driver(), Driver::MySql | Driver::MariaDb) {
-            let shorter = "SET SESSION innodb_lock_wait_timeout = 1";
-            late.query(shorter).statement().await?;
-        }
+        give_up_after_a_second(&late).await?;
         let at_the_domains = at_the_delete_of("domains");
         let holder = other_work()?;
         let held = hold_the_domain_of_t(&holder).await?;
 
         let work_of_t = async {
             reached(&at_the_domains).await?;
-            let inserted_or_refused = insert_a_ticket(&late, "t").await;
+            let inserted = insert_a_ticket(&late, "t").await;
             held.commit().await?;
-            Ok::<_, laravel::Error>(inserted_or_refused.is_ok())
+            Ok::<_, laravel::Error>(inserted)
         };
-        let (deleted, worked) = tokio::join!(tenants::delete(tenant_id("t")), work_of_t);
+        let (deleted, inserted) = tokio::join!(tenants::delete(tenant_id("t")), work_of_t);
         holder.close().await;
         late.close().await;
 
-        worked?;
+        let inserted = inserted?;
+        assert!(
+            inserted.as_ref().is_err_and(waited_for_a_lock),
+            "the insert of a ticket of `t` during the delete: {inserted:?}"
+        );
         deleted?;
         let of_t = central(|| Ticket::query().filter(Ticket::tenant_id.eq("t")).count());
         assert_eq!(of_t.await?, 0);
@@ -1513,6 +1530,440 @@ async fn a_delete_removes_a_ticket_that_work_of_the_tenant_inserts_during_the_de
 
     let app = deployment.with_tickets_that_run(deployment.short_waits());
     deployment.run(app, test).await
+}
+
+/// Makes each wait of `work` for a lock end after 1 second, before the delete's own waits end.
+async fn give_up_after_a_second(work: &Connection) -> laravel::Result<()> {
+    let shorter = match work.driver() {
+        Driver::Postgres => "SET lock_timeout = '1s'",
+        _ => "SET SESSION innodb_lock_wait_timeout = 1",
+    };
+
+    work.query(shorter).statement().await.map(drop)
+}
+
+/// Whether `error` is the end of a wait for a lock: error 1205 on MySQL and MariaDB, and
+/// `lock_timeout` on PostgreSQL.
+fn waited_for_a_lock(error: &laravel::Error) -> bool {
+    let message = error.to_string().to_lowercase();
+
+    message.contains("lock wait timeout") || message.contains("lock timeout")
+}
+
+/// Whether the binary log of the server takes statements, as the delete reads it. Then the
+/// delete runs at REPEATABLE READ.
+async fn the_binary_log_takes_statements() -> laravel::Result<bool> {
+    let application = db::default_connection()?;
+    if !matches!(application.driver(), Driver::MySql | Driver::MariaDb) {
+        return Ok(false);
+    }
+    let takes = "SELECT CAST(@@SESSION.sql_log_bin AND @@GLOBAL.log_bin AND \
+                 @@SESSION.binlog_format = 'STATEMENT' AS SIGNED)";
+
+    Ok(central(|| application.query(takes).scalar::<i64>()).await? == Some(1))
+}
+
+/// Counts the runs of the delete's transaction: each run reads the tenant's generation first.
+fn runs_of_the_delete() -> Arc<AtomicUsize> {
+    let runs = Arc::new(AtomicUsize::new(0));
+    db::listen({
+        let runs = Arc::clone(&runs);
+        move |query| {
+            let sql = query.sql.to_lowercase();
+            if sql.starts_with("select") && sql.contains("generation") && sql.contains("tenants") {
+                runs.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+
+    runs
+}
+
+/// Work of `t` that started before the delete holds a ticket of `t`, and writes a reply to it
+/// after the delete has deleted the replies. The delete of the tickets waits for the ticket, and
+/// then the reply's foreign key refuses it, with error 1451 or 23503. The delete runs its
+/// transaction again, and the second run deletes the reply too. At REPEATABLE READ, the reply
+/// waits for the delete's lock on its place in the index of `tenant_id` instead, and the server
+/// ends one of the two with a deadlock.
+#[laravel::test]
+async fn a_delete_runs_again_when_work_of_the_tenant_writes_a_reply_during_it()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("again_reply");
+    let test = async |_| {
+        let Some(_) = &deployment.server else {
+            return Ok(());
+        };
+        tenants_beside_t(3).await?;
+        let statements = the_binary_log_takes_statements().await?;
+        let at_the_tickets = at_the_delete_of("tickets");
+        let work = other_work()?;
+        let mut held = work.begin().await?;
+        let lock = "SELECT id FROM tickets WHERE tenant_id = 't' ORDER BY id LIMIT 1 FOR UPDATE";
+        let ticket = central(|| held.query(lock).scalar::<i64>()).await?.unwrap();
+        let runs = runs_of_the_delete();
+
+        let work_of_t = async {
+            reached(&at_the_tickets).await?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let reply = db::query!(
+                &mut held,
+                "INSERT INTO replies (tenant_id, ticket_id, body) VALUES ('t', {ticket}, 'late')"
+            );
+            central(|| reply.statement()).await?;
+            held.commit().await
+        };
+        let (deleted, worked) = tokio::join!(tenants::delete(tenant_id("t")), work_of_t);
+        work.close().await;
+
+        deleted?;
+        if statements {
+            assert!(
+                worked.is_err() || runs.load(Ordering::SeqCst) == 2,
+                "{worked:?}"
+            );
+        } else {
+            worked?;
+            assert_eq!(runs.load(Ordering::SeqCst), 2);
+        }
+        let of_t =
+            |table| central(move || db::table(table).filter(col("tenant_id").eq("t")).count());
+        assert_eq!([of_t("tickets").await?, of_t("replies").await?], [0, 0]);
+        assert!(tenants::find(tenant_id("t")).await?.is_none());
+        Ok(())
+    };
+
+    let app = deployment.with_tickets_that_run(deployment.short_waits());
+    deployment.run(app, test).await
+}
+
+/// Work of `t` that started before the delete updates the tickets of the other tenants and a
+/// ticket of `t`. Then, while the delete waits for that ticket, the work inserts a ticket of `t`,
+/// whose foreign key waits for the delete's lock on the row of `t`. Each waits for the other. The
+/// server ends the delete, which changed fewer rows, with a deadlock. The delete runs its
+/// transaction again after the work commits, and deletes the new ticket too.
+#[laravel::test]
+async fn a_delete_runs_again_when_work_of_the_tenant_deadlocks_with_it() -> laravel::Result<()> {
+    let deployment = Deployment::new("again_deadlock");
+    let test = async |_| {
+        let Some(_) = &deployment.server else {
+            return Ok(());
+        };
+        tenants_beside_t(3).await?;
+        let at_the_tickets = at_the_delete_of("tickets");
+        let work = other_work()?;
+        let mut held = work.begin().await?;
+        let others = "UPDATE tickets SET subject = 'busy' WHERE tenant_id IN ('s', 'u', 'v', 'zz')";
+        central(|| held.query(others).statement()).await?;
+        let lock = "SELECT id FROM tickets WHERE tenant_id = 't' ORDER BY id LIMIT 1 FOR UPDATE";
+        central(|| held.query(lock).scalar::<i64>()).await?;
+        let runs = runs_of_the_delete();
+
+        let work_of_t = async {
+            reached(&at_the_tickets).await?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let ticket = "INSERT INTO tickets (tenant_id, subject) VALUES ('t', 'late')";
+            central(|| held.query(ticket).statement()).await?;
+            held.commit().await
+        };
+        let (deleted, worked) = tokio::join!(tenants::delete(tenant_id("t")), work_of_t);
+        work.close().await;
+
+        worked?;
+        deleted?;
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        let of_t = central(|| Ticket::query().filter(Ticket::tenant_id.eq("t")).count());
+        assert_eq!(of_t.await?, 0);
+        let busy = central(|| {
+            db::table("tickets")
+                .filter(col("subject").eq("busy"))
+                .count()
+        });
+        assert_eq!(busy.await?, 8);
+        Ok(())
+    };
+
+    let app = deployment.with_tickets_that_run(deployment.short_waits());
+    deployment.run(app, test).await
+}
+
+/// A reply of `s` to a ticket of `t` refuses the delete of the tickets of `t` in each run of the
+/// delete's transaction. The delete runs it three times, and then returns the foreign key's
+/// error. The tenant stays, down, with each of its rows, and a second delete does the rest once
+/// the reply is gone.
+#[laravel::test]
+async fn a_delete_that_fails_in_each_run_keeps_the_tenant_for_a_second_delete()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("each_run_fails");
+    let test = async |_| {
+        tenants_beside_t(3).await?;
+        let refusing = "INSERT INTO replies (tenant_id, ticket_id, body) SELECT 's', MIN(id), \
+                        'refusing' FROM tickets WHERE tenant_id = 't'";
+        let application = db::default_connection()?;
+        central(|| application.query(refusing).statement()).await?;
+        let runs = runs_of_the_delete();
+
+        let refused = tenants::delete(tenant_id("t")).await;
+
+        let error = refused.expect_err("the delete deleted a ticket that a reply refers to");
+        assert!(db::is_foreign_key_violation(&error), "{error:#}");
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        assert!(
+            tenants::find(tenant_id("t"))
+                .await?
+                .expect("the tenant stays")
+                .down
+        );
+        let of_t = central(|| Ticket::query().filter(Ticket::tenant_id.eq("t")).count());
+        assert_eq!(of_t.await?, 3);
+        central(|| {
+            db::table("replies")
+                .filter(col("body").eq("refusing"))
+                .delete()
+        })
+        .await?;
+        tenants::delete(tenant_id("t")).await?;
+        assert!(tenants::find(tenant_id("t")).await?.is_none());
+        Ok(())
+    };
+
+    deployment.run(deployment.with_tickets(), test).await
+}
+
+/// Inside a transaction of the application's connection, the delete runs once: the error goes to
+/// the transaction's owner, which decides what comes next.
+#[laravel::test]
+async fn a_delete_in_a_transaction_runs_once() -> laravel::Result<()> {
+    let deployment = Deployment::new("once_inside");
+    let test = async |_| {
+        tenants_beside_t(3).await?;
+        let refusing = "INSERT INTO replies (tenant_id, ticket_id, body) SELECT 's', MIN(id), \
+                        'refusing' FROM tickets WHERE tenant_id = 't'";
+        let application = db::default_connection()?;
+        central(|| application.query(refusing).statement()).await?;
+        let runs = runs_of_the_delete();
+
+        let refused = central(|| db::transaction(async |_| tenants::delete(tenant_id("t")).await));
+
+        let error = refused
+            .await
+            .expect_err("the delete deleted a ticket that a reply refers to");
+        assert!(db::is_foreign_key_violation(&error), "{error:#}");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        Ok(())
+    };
+
+    deployment.run(deployment.with_tickets(), test).await
+}
+
+/// Gives `zz` 300 more tickets, each with a reply, so that the server reads `tickets` with a
+/// scan for a statement of `zz` that its index doesn't serve alone.
+async fn more_tickets_of_zz() -> laravel::Result<()> {
+    central(|| async {
+        let tickets =
+            (0..300).map(|n| values! { tenant_id: "zz", subject: format!("zz more {n}") });
+        db::table("tickets")
+            .insert(tickets.collect::<Vec<_>>())
+            .await?;
+        let application = db::default_connection()?;
+        let a_reply_to_each = "INSERT INTO replies (tenant_id, ticket_id, body) SELECT tenant_id, \
+                               id, subject FROM tickets WHERE subject LIKE 'zz more %'";
+        application.query(a_reply_to_each).statement().await?;
+        let statistics = match application.driver() {
+            Driver::Postgres => "ANALYZE tickets, replies",
+            Driver::Sqlite => "ANALYZE",
+            _ => "ANALYZE TABLE tickets, replies",
+        };
+        application.query(statistics).statement().await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Work of `zz` locks its last ticket, at REPEATABLE READ. The delete of `t`, with 300 rows, then
+/// deletes the tickets of `t` and waits for a domain that other work holds. Then the work of `zz`
+/// deletes rows of its own with a statement that the server runs as a scan, which waits for the
+/// locked tickets of `t`. Each commits. On MySQL and MariaDB, the delete reads each table through
+/// the index of its tenant column, so it doesn't wait for the locked ticket of `zz`. Through a
+/// scan, it would, and the server would end the work of `zz` with a deadlock.
+#[laravel::test]
+async fn a_scan_of_another_tenant_beside_the_delete_of_a_large_tenant_commits()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("scan_beside");
+    let test = async |_| {
+        let Some(_) = &deployment.server else {
+            return Ok(());
+        };
+        tenants_beside_t(300).await?;
+        more_tickets_of_zz().await?;
+        let its_own = "DELETE FROM tickets WHERE tenant_id = 'zz' AND subject = 'none'";
+        let mysql = matches!(
+            db::default_connection()?.driver(),
+            Driver::MySql | Driver::MariaDb
+        );
+        if mysql {
+            let explain = format!("EXPLAIN FORMAT=JSON {its_own}");
+            let plan = central(|| async {
+                let application = db::default_connection()?;
+                application
+                    .query(AssertSqlSafe(explain))
+                    .scalar::<String>()
+                    .await
+            });
+            assert!(
+                plan.await?.unwrap_or_default().contains("\"ALL\""),
+                "no scan"
+            );
+        }
+        let work = other_work()?;
+        let mut zz = work.begin().await?;
+        let last = central(|| {
+            let of_zz = db::table("tickets").filter(col("tenant_id").eq("zz"));
+            of_zz.max::<i64>("id")
+        });
+        let last = last.await?.unwrap();
+        let lock = db::query!(
+            &mut zz,
+            "UPDATE tickets SET subject = 'locked' WHERE id = {last}"
+        );
+        central(|| lock.statement()).await?;
+        let at_the_domains = at_the_delete_of("domains");
+        let holder = other_work()?;
+        let held = hold_the_domain_of_t(&holder).await?;
+
+        let work_of_zz = async {
+            reached(&at_the_domains).await?;
+            let after_a_while = async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                held.commit().await
+            };
+            let (scanned, committed) =
+                tokio::join!(central(|| zz.query(its_own).statement()), after_a_while);
+            committed?;
+            scanned?;
+            zz.commit().await
+        };
+        let (deleted, worked) = tokio::join!(tenants::delete(tenant_id("t")), work_of_zz);
+        holder.close().await;
+        work.close().await;
+
+        let worked = worked.map_err(|error| format!("{error}"));
+        let deleted = deleted.map_err(|error| format!("{error}"));
+        assert!(
+            worked.is_ok() && deleted.is_ok(),
+            "the work of `zz`: {worked:?}, and the delete of `t`: {deleted:?}"
+        );
+        Ok(())
+    };
+
+    let app = deployment.with_tickets_that_run(deployment.short_waits());
+    deployment.run(app, test).await
+}
+
+/// The delete of `t`, with 300 rows, waits for a domain that other work holds, with the locks of
+/// its rows. The delete of `zz`, with 302 rows, waits for none of them: it reads each table
+/// through the index of its tenant column. Through a scan, it would wait for the rows of `t`.
+#[laravel::test]
+async fn the_delete_of_a_large_tenant_waits_for_no_delete_of_another() -> laravel::Result<()> {
+    let deployment = Deployment::new("two_deletes");
+    let test = async |_| {
+        let Some(_) = &deployment.server else {
+            return Ok(());
+        };
+        tenants_beside_t(300).await?;
+        more_tickets_of_zz().await?;
+        let at_the_domains = at_the_delete_of("domains");
+        let holder = other_work()?;
+        let held = hold_the_domain_of_t(&holder).await?;
+
+        let delete_of_zz = async {
+            reached(&at_the_domains).await?;
+            let started = Instant::now();
+            let deleted = tenants::delete(tenant_id("zz")).await;
+            let took = started.elapsed();
+            held.commit().await?;
+            Ok::<_, laravel::Error>((deleted, took))
+        };
+        let (deleted_t, deleted_zz) = tokio::join!(tenants::delete(tenant_id("t")), delete_of_zz);
+        holder.close().await;
+
+        let (deleted_zz, took) = deleted_zz?;
+        let deleted_zz = deleted_zz.map_err(|error| format!("{error}"));
+        assert!(
+            deleted_zz.is_ok() && took < Duration::from_millis(1000),
+            "the delete of `zz` beside the delete of `t` took {took:?}: {deleted_zz:?}"
+        );
+        deleted_t?;
+        for id in ["t", "zz"] {
+            assert!(tenants::find(tenant_id(id)).await?.is_none());
+        }
+        Ok(())
+    };
+
+    let app = deployment.with_tickets_that_run(deployment.short_waits());
+    deployment.run(app, test).await
+}
+
+/// A transaction from `begin`, outside its `scope`, writes a ticket of `acme` and keeps it. The
+/// delete doesn't join that transaction: it runs apart from it, as other work does. So it waits for
+/// the transaction's locks, and gives up. The tenant stays, down, and a second delete does the
+/// rest after the transaction ends.
+#[laravel::test]
+async fn a_delete_beside_a_begun_transaction_runs_apart_from_it() -> laravel::Result<()> {
+    let deployment = Deployment::new("begun_apart");
+    let test = async |_| {
+        let Some(_) = &deployment.server else {
+            return Ok(());
+        };
+        let acme = tenant_id("acme");
+        tenants::create().id(&acme).await?;
+        let mut begun = db::default_connection()?.begin().await?;
+        let ticket = "INSERT INTO tickets (tenant_id, subject) VALUES ('acme', 'kept')";
+        central(|| begun.query(ticket).statement()).await?;
+
+        let apart = tenants::delete(&acme).await;
+
+        let error = apart.expect_err("the delete joined the transaction of `begin`");
+        assert!(waited_for_a_lock(&error), "{error:#}");
+        assert!(tenants::find(&acme).await?.is_some(), "the tenant stays");
+        begun.rollback().await?;
+        tenants::delete(&acme).await?;
+        assert!(tenants::find(&acme).await?.is_none());
+        Ok(())
+    };
+
+    let app = deployment.with_tickets_that_run(deployment.short_waits());
+    deployment.run(app, test).await
+}
+
+/// A MariaDB server takes a `mysql://` URL, and a MySQL server a `mariadb://` URL. The delete's
+/// connection of its own reads its isolation level on the server, so it works with each.
+#[laravel::test]
+async fn a_delete_works_with_a_url_that_names_the_other_server() -> laravel::Result<()> {
+    let Ok(url) = std::env::var("TENANTRY_TEST_DATABASE") else {
+        return Ok(());
+    };
+    let other = if let Some(rest) = url.strip_prefix("mysql:") {
+        format!("mariadb:{rest}")
+    } else if let Some(rest) = url.strip_prefix("mariadb:") {
+        format!("mysql:{rest}")
+    } else {
+        return Ok(());
+    };
+    let deployment = Deployment {
+        name: "other_server",
+        server: Some(other),
+    };
+    let test = async |_| {
+        let acme = tenant_id("acme");
+        tenants::create().id(&acme).domain("acme.test").await?;
+
+        tenants::delete(&acme).await?;
+
+        assert!(tenants::find(&acme).await?.is_none());
+        Ok(())
+    };
+
+    deployment.run(deployment.without_databases(), test).await
 }
 
 /// A delete inside a transaction of the application's connection runs in that transaction. So it
@@ -1586,55 +2037,93 @@ async fn a_delete_in_a_task_that_a_transaction_spawned_changes_nothing() -> lara
 /// On MySQL and MariaDB, each statement of the delete's transaction runs on a connection of its
 /// own, the statement of a tenant model that names the application's connection too. On
 /// PostgreSQL and SQLite, each statement runs on the application's connection, and the delete
-/// opens no other. After the lock on the tenant's row, a second delete of the rows of each
-/// tenant table runs.
+/// opens no other. The transaction locks the tenant's row first, then deletes the rows of each
+/// table once. Each statement joins the transaction, so each runs on its one session. On MySQL
+/// and MariaDB, the server's general log shows that session, and each delete of a table with an
+/// index that starts with the tenant column names that index.
 #[laravel::test]
 async fn each_statement_of_a_delete_runs_on_one_connection() -> laravel::Result<()> {
     let deployment = Deployment::new("one_connection");
     let test = async |_| {
-        let acme = tenant_id("acme");
-        tenants::create().id(&acme).await?;
-        run(&acme, common::write_ticket).await?;
+        let id = tenant_id("one_session");
+        tenants::create().id(&id).await?;
+        run(&id, common::write_ticket).await?;
+        let driver = db::default_connection()?.driver();
+        let mysql = matches!(driver, Driver::MySql | Driver::MariaDb);
+        let server = deployment.server().filter(|_| mysql);
+        let mut since = None;
+        if let Some(server) = &server {
+            since = server
+                .query("SELECT CAST(NOW(6) AS CHAR)")
+                .scalar::<String>()
+                .await?;
+            let log = "SET GLOBAL log_output = 'TABLE', GLOBAL general_log = 'ON'";
+            server.query(log).statement().await?;
+        }
         let sent = Arc::new(Mutex::new(Vec::new()));
         db::listen({
             let sent = Arc::clone(&sent);
             move |query| {
-                let statement = (query.connection.clone(), query.sql.to_lowercase());
+                let statement = (
+                    query.connection.clone(),
+                    query.sql.to_lowercase(),
+                    query.joined_transaction,
+                );
                 sent.lock().unwrap().push(statement);
             }
         });
 
-        tenants::delete(&acme).await?;
+        tenants::delete(&id).await?;
 
         let sent = sent.lock().unwrap().clone();
-        let own = match db::default_connection()?.driver() {
-            Driver::MySql | Driver::MariaDb => "on-demand",
-            Driver::Postgres | Driver::Sqlite => "app",
-        };
-        let deletes: Vec<_> = sent
+        let own = if mysql { "on-demand" } else { "app" };
+        let of_the_transaction: Vec<_> = sent
             .iter()
-            .filter(|(_, sql)| sql.starts_with("delete"))
-            .map(|(connection, sql)| {
-                let table = sql.split_whitespace().nth(2).unwrap_or_default();
-                (connection.as_str(), table.trim_matches(['`', '"']))
+            .filter(|(_, sql, _)| sql.starts_with("delete") || sql.contains("generation"))
+            .collect();
+        let tables: Vec<_> = of_the_transaction
+            .iter()
+            .map(|(connection, sql, _)| {
+                let words: Vec<_> = sql.split_whitespace().collect();
+                let from = words.iter().position(|word| *word == "from").unwrap();
+                (
+                    connection.as_str(),
+                    words[from + 1].trim_matches(['`', '"']),
+                )
             })
             .collect();
-        let first_pass_then_second_pass = [
+        let lock_then_one_pass = [
+            "tenants",
             "replies",
             "tickets",
             "domains",
             "tenant_impersonations",
-            "replies",
-            "tickets",
             "tenants",
         ];
-        assert_eq!(
-            deletes,
-            first_pass_then_second_pass.map(|table| (own, table))
-        );
+        assert_eq!(tables, lock_then_one_pass.map(|table| (own, table)));
+        for (_, sql, joined) in &of_the_transaction {
+            assert!(joined, "outside the transaction: {sql}");
+            let by_the_index = sql.contains("force index (");
+            let indexed = !sql.contains("generation") && !sql.contains(" `tenants` ");
+            assert_eq!(by_the_index, mysql && indexed, "{sql}");
+        }
         if own == "app" {
-            let others: Vec<_> = sent.iter().filter(|(name, _)| name != "app").collect();
+            let others: Vec<_> = sent.iter().filter(|(name, ..)| name != "app").collect();
             assert!(others.is_empty(), "{others:#?}");
+        }
+        if let Some(server) = server {
+            server
+                .query("SET GLOBAL general_log = 'OFF'")
+                .statement()
+                .await?;
+            let sessions = db::query!(
+                &server,
+                "SELECT COUNT(DISTINCT thread_id) FROM mysql.general_log WHERE event_time >= \
+                 {since} AND CAST(argument AS CHAR) LIKE '%one\\_session%' AND CAST(argument AS \
+                 CHAR) LIKE '%delete%'"
+            );
+            assert_eq!(sessions.scalar::<i64>().await?, Some(1));
+            server.close().await;
         }
         Ok(())
     };
