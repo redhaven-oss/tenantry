@@ -1,6 +1,4 @@
-# Tenantry
-
-<img width="1734" height="907" alt="Tenantry Laravel Architecture Banner" src="https://github.com/user-attachments/assets/0774c62a-6ae4-4f38-bcdf-9c3eb0e59f2a" />
+<img width="1734" height="907" alt="Tenantry Banner" src="https://github.com/user-attachments/assets/10eba7b8-c992-48f4-a950-7a97eb23fc16" />
 
 Multi-tenancy for [Laravel for Rust](https://github.com/laravel/rust-framework).
 
