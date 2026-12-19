@@ -1111,6 +1111,25 @@ impl Deployment {
             .create()
     }
 
+    /// `with_tickets`, with the tables of notes of `tests/migrations/tickets` as tenant tables too,
+    /// each with an index of one shape. Only MySQL and MariaDB have them.
+    fn with_index_shapes(&self) -> Application {
+        let provider = NOTES_WITH_AN_INDEX_OF_EACH_SHAPE.iter().fold(
+            TenantryServiceProvider::new()
+                .identify(by::domain())
+                .tenant_model::<Ticket>()
+                .tenant_table("replies"),
+            |provider, (table, _)| provider.tenant_table(*table),
+        );
+
+        self.configure()
+            .with_migrations(common::ticket_migrations())
+            .with_providers(|providers| {
+                providers.add(provider);
+            })
+            .create()
+    }
+
     /// What makes a statement that waits for a lock fail after 2 seconds, on each server. A test
     /// that waits for no lock then fails fast when a statement waits.
     fn short_waits(&self) -> Vec<&'static str> {
@@ -1270,8 +1289,8 @@ async fn plan_of_the_delete_of_t(table: &str) -> laravel::Result<String> {
     Ok(access.unwrap_or_default().to_owned())
 }
 
-/// Notifies when a delete from `table` is about to run. A tenant's delete deletes its domains
-/// after its rows of the tenant tables, and before it locks the tenant's row.
+/// Notifies when a delete from `table` is about to run. A tenant's delete locks the tenant's row,
+/// then deletes its rows of the tenant tables, then its domains.
 fn at_the_delete_of(table: &'static str) -> Arc<Notify> {
     let reached = Arc::new(Notify::new());
     db::manager().before_executing({
@@ -1753,6 +1772,91 @@ async fn a_delete_in_a_transaction_runs_once() -> laravel::Result<()> {
     };
 
     deployment.run(deployment.with_tickets(), test).await
+}
+
+/// Each table of notes of `tests/migrations/tickets`, and the index that the delete of a tenant
+/// names for it: one whose first part is the whole tenant column, and that the server reads, a
+/// B-tree or a hash. `PRIMARY` comes first, then the order of the names.
+const NOTES_WITH_AN_INDEX_OF_EACH_SHAPE: [(&str, Option<&str>); 8] = [
+    ("notes_by_subject", None),
+    ("notes_hidden", None),
+    ("notes_hidden_beside", Some("tenant")),
+    ("notes_full_text", Some("tenant")),
+    ("notes_prefix", Some("tenant")),
+    ("notes_expression", Some("tenant")),
+    ("notes_primary", Some("PRIMARY")),
+    ("notes_hashed", Some("tenant")),
+];
+
+/// On MySQL and MariaDB, the delete names an index of a tenant table only when the server reads
+/// the tenant's rows through it alone. An index whose first part is another column, or an
+/// expression, reads other rows. The server refuses a hint of an invisible or ignored index with
+/// error 1176. It reads a full-text index with a scan, and a prefix index reads the rows of each
+/// tenant whose ID starts the same, such as `acmes` beside `acme`. The test asserts the index
+/// that each delete names, and that the server reads that index for the same statement of the
+/// tenant `acmes`, which still has a row beside a row of `beta`.
+#[laravel::test]
+async fn a_delete_names_only_an_index_that_reads_the_tenant_rows_alone() -> laravel::Result<()> {
+    let deployment = Deployment::new("index_shapes");
+    let test = async |_| {
+        let application = db::default_connection()?;
+        if !matches!(application.driver(), Driver::MySql | Driver::MariaDb) {
+            return Ok(());
+        }
+        let acme = tenant_id("acme");
+        tenants::create().id(&acme).await?;
+        tenants::create().id(tenant_id("acmes")).await?;
+        for (table, _) in NOTES_WITH_AN_INDEX_OF_EACH_SHAPE {
+            let notes = format!(
+                "INSERT INTO {table} (tenant_id, subject) VALUES ('acme', 'one'), ('acme', \
+                 'two'), ('acmes', 'three'), ('beta', 'four')"
+            );
+            central(|| application.query(AssertSqlSafe(notes)).statement()).await?;
+        }
+        let deletes = Arc::new(Mutex::new(Vec::new()));
+        db::listen({
+            let deletes = Arc::clone(&deletes);
+            move |query| {
+                if query.sql.to_lowercase().starts_with("delete") {
+                    deletes.lock().unwrap().push(query.sql.clone());
+                }
+            }
+        });
+
+        tenants::delete(&acme).await?;
+
+        let deletes = deletes.lock().unwrap().clone();
+        for (table, index) in NOTES_WITH_AN_INDEX_OF_EACH_SHAPE {
+            let of_the_table = format!("`{table}`");
+            let sql = deletes
+                .iter()
+                .find(|sql| sql.contains(&of_the_table))
+                .unwrap_or_else(|| panic!("no delete of `{table}`: {deletes:#?}"));
+            let named = sql
+                .split("force index (`")
+                .nth(1)
+                .and_then(|rest| rest.split('`').next());
+            assert_eq!(named, index, "{sql}");
+            if index.is_some() {
+                let of_the_tenant_beside = sql.replace("= 'acme'", "= 'acmes'");
+                let plan = format!("EXPLAIN FORMAT=JSON {of_the_tenant_beside}");
+                let plan = central(|| application.query(AssertSqlSafe(plan)).scalar::<String>());
+                let plan = plan.await?.unwrap_or_default();
+                let reads = format!("\"key\": \"{}\"", index.unwrap_or_default());
+                assert!(plan.contains(&reads), "{table}: {plan}");
+                assert!(
+                    !plan.contains("\"access_type\": \"ALL\""),
+                    "{table}: {plan}"
+                );
+            }
+            let left = format!("SELECT COUNT(*) FROM {table} WHERE tenant_id LIKE 'acme%'");
+            let left = central(|| application.query(AssertSqlSafe(left)).scalar::<i64>());
+            assert_eq!(left.await?, Some(1), "{table}");
+        }
+        Ok(())
+    };
+
+    deployment.run(deployment.with_index_shapes(), test).await
 }
 
 /// Gives `zz` 300 more tickets, each with a reply, so that the server reads `tickets` with a

@@ -478,11 +478,14 @@ async fn delete_by_the_tenant_column(
     column: &str,
     id: &TenantId,
 ) -> laravel::Result<()> {
-    let Some(index) = index_from(connection, table, column).await? else {
+    let rows_of_the_tenant = || {
         let rows = connection
             .table(table)
             .filter(tenant::rows_of(id, col(column)));
-        return rows.delete().await.map(drop);
+        async move { rows.delete().await.map(drop) }
+    };
+    let Some(index) = index_from(connection, table, column).await? else {
+        return rows_of_the_tenant().await;
     };
     let in_the_index_alone = format!(
         "delete tenant_rows from {} as tenant_rows force index ({}) where tenant_rows.{} = {}",
@@ -492,8 +495,24 @@ async fn delete_by_the_tenant_column(
         id.sql_literal(),
     );
 
-    database::statement(connection, in_the_index_alone).await
+    match database::statement(connection, in_the_index_alone).await {
+        Err(error) if the_index_is_gone(&error) => rows_of_the_tenant().await,
+        deleted => deleted,
+    }
 }
+
+fn the_index_is_gone(error: &laravel::Error) -> bool {
+    let key_does_not_exist = 1176;
+    let server = error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error);
+
+    server.is_some_and(|server| server.mysql_errno == Some(key_does_not_exist))
+}
+
+const INDEXES_BY_THEIR_FIRST_COLUMN: &str = "select * from information_schema.statistics where \
+    table_schema = coalesce(?, database()) and table_name = ? and seq_in_index = 1 order by \
+    index_name";
 
 async fn index_from(
     connection: &Connection,
@@ -504,17 +523,51 @@ async fn index_from(
     if !mysql || !plain(table) || !plain(column) {
         return Ok(None);
     }
-    let indexes = connection.schema().indexes(table).await?;
+    let (schema, name) = match table.split_once('.') {
+        Some((schema, name)) => (Some(schema.to_owned()), name),
+        None => (None, table),
+    };
+    let indexes = connection
+        .query(INDEXES_BY_THEIR_FIRST_COLUMN)
+        .bind(schema)
+        .bind(name.to_owned())
+        .select()
+        .await?;
+    let mut usable = Vec::new();
+    for index in &indexes {
+        usable.extend(reads_the_values_of(index, column)?);
+    }
+    let primary = usable.iter().position(|name| name == "PRIMARY");
 
-    Ok(indexes
-        .into_iter()
-        .find(|index| {
-            let first = index.columns.first();
-            !index.name.contains('.')
-                && plain(&index.name)
-                && first.is_some_and(|first| first.eq_ignore_ascii_case(column))
-        })
-        .map(|index| index.name))
+    Ok(match primary {
+        Some(primary) => Some(usable.swap_remove(primary)),
+        None => usable.into_iter().next(),
+    })
+}
+
+fn reads_the_values_of(index: &db::Row, column: &str) -> laravel::Result<Option<String>> {
+    let names = index.column_names();
+    let field = |name: &str| names.iter().position(|it| it.eq_ignore_ascii_case(name));
+    let text = |name: &str| match field(name) {
+        Some(at) => index.try_get::<Option<String>>(at),
+        None => Ok(None),
+    };
+    let prefix = match field("sub_part") {
+        Some(at) => index.try_get::<Option<i64>>(at)?,
+        None => None,
+    };
+    let name = text("index_name")?.unwrap_or_default();
+    let first = text("column_name")?;
+    let kind = text("index_type")?;
+    let usable = !name.contains('.')
+        && plain(&name)
+        && first.is_some_and(|first| first.eq_ignore_ascii_case(column))
+        && kind.is_some_and(|kind| kind == "BTREE" || kind == "HASH")
+        && prefix.is_none()
+        && text("is_visible")?.is_none_or(|visible| visible == "YES")
+        && text("ignored")?.is_none_or(|ignored| ignored == "NO");
+
+    Ok(usable.then_some(name))
 }
 
 fn plain(name: &str) -> bool {
@@ -645,11 +698,18 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 ///
 /// The transaction locks the tenant's row first. Then it deletes the tenant's rows of each tenant
 /// table, once, then its domains, then its row. Work of the tenant that writes a row with a
-/// foreign key to `tenants.id` waits for the lock, and fails after the delete. A row with a
-/// foreign key to another row of the tenant waits and fails too, or makes the delete run again,
-/// and the next run deletes it. Work of the tenant that writes a row without such a key doesn't
-/// wait. When it writes the row after the delete of its table, the row stays. So give each tenant
-/// table a foreign key to `tenants.id`, or to a table that has one.
+/// foreign key to `tenants.id` waits for the lock, and fails after the delete. When that work
+/// already holds a row that the delete needs, the two deadlock, and the server ends either one:
+/// the work fails, or the delete runs again and deletes the work's row. A row with a foreign key
+/// to another row of the tenant waits and fails too, or makes the delete run again, and the next
+/// run deletes it. Work of the tenant that writes a row without such a key doesn't wait. On MySQL
+/// and MariaDB, the delete of a table waits for a row of the tenant that other work wrote and
+/// hasn't committed, and deletes it. So such a row stays when the work writes it after the delete
+/// of its table. On PostgreSQL, the delete of a table doesn't see a row that commits after the
+/// statement starts, so such a row stays when it commits after the delete of its table starts. At
+/// REPEATABLE READ, PostgreSQL reads each table as it was at the lock, so a row that commits after
+/// the lock stays too. So give each tenant table a foreign key to `tenants.id`, or to a table that
+/// has one.
 ///
 /// On MySQL and MariaDB, the transaction runs at READ COMMITTED, on a connection of its own to the
 /// application's database. At REPEATABLE READ, the default of both, a delete also locks the gap
@@ -660,12 +720,15 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 /// SQLite, the transaction runs on the application's connection, at the isolation level that the
 /// application gave it.
 ///
-/// On MySQL and MariaDB, the delete reads each tenant table through an index whose first column
-/// is the table's tenant column, and names that index in its statement. So it reads and locks
-/// only the tenant's rows. Without such an index, the server picks its own plan. For a large
-/// tenant, that plan is a scan of the whole table, and the delete waits for each row of it that
-/// other work holds a lock on. So give each tenant table an index that starts with its tenant
-/// column. A table with join keys gets the server's plan too.
+/// On MySQL and MariaDB, the delete reads each tenant table through an index whose first part is
+/// the whole tenant column: a B-tree or hash index, and not an invisible or ignored one. It names
+/// that index in its statement: `PRIMARY` when it is one, else the first by name. So it reads and
+/// locks only the tenant's rows. When the statement finds no index of that name, error 1176,
+/// because work dropped or hid it after the delete read the catalogue, the delete deletes the rows
+/// without the index, in the same transaction. Without such an index, the server picks its own
+/// plan. For a large tenant, that plan can be a scan of the whole table, and the delete waits for
+/// each row of it that other work holds a lock on. So give each tenant table an index that starts
+/// with its tenant column. A [join table](crate::TenantTable::join) gets the server's plan too.
 ///
 /// The delete joins a transaction of the application's connection that is open in its own task:
 /// inside `db::transaction`, or inside the `scope` of a transaction from `begin`. Then it runs as
@@ -680,17 +743,27 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 /// the tenant's rows can wait for the end of the delete.
 ///
 /// When its own transaction ends with a deadlock, a serialization failure, MariaDB's error 1020,
-/// or a foreign key error, the delete runs it again from the start, three times at most. Work of
-/// the tenant that writes during the delete causes each of these, and a later run deletes what it
-/// wrote. A failed run changes nothing. In a transaction that it joins, and in the `testing`
-/// environment, the delete runs once, and the error goes to the transaction's owner.
+/// or a foreign key error, the delete runs it again from the start. It runs the transaction at
+/// most three times in all, and then returns the last error. Work of the tenant that writes during
+/// the delete causes each of these, and a later run deletes what it wrote. A row that stays causes
+/// a foreign key error too, such as a row of another tenant, or of a table that isn't a tenant
+/// table, that refers to a row of the tenant. The server's error doesn't say whose row refers, so
+/// the delete runs three times: it deletes the tenant's rows three times, each run rolls back, and
+/// then the delete returns the server's error. A failed run changes no row of the application's
+/// connection, except in a table without transactions, such as one of MySQL's `MEMORY` or `MyISAM`
+/// engine. A tenant table on another connection loses its rows in each run, in a statement that
+/// commits apart. In a transaction that it joins, the delete runs once, and the error goes to the
+/// transaction's owner. In the `testing` environment, the delete runs once, and returns the error.
 ///
 /// Other work can still wait for the delete. A statement that reads the tenant's rows with a lock,
 /// such as one that the server runs as a scan of a tenant table, waits for the end of the delete.
-/// The delete of a large tenant can change the server's statistics of a table. Then the server can
-/// run another statement of the application, which used an index before, as a scan. An insert of
-/// a value that a unique key holds in a row of the tenant, such as its domain, waits for the end
-/// of the delete, and succeeds when the delete commits.
+/// On MySQL and MariaDB, the server lowers its estimate of a table's rows by one for each row that
+/// the delete marks, at once, before the delete commits. So when the tenant holds most of a table's
+/// rows, the server can run another statement of that table, which used an index before, as a scan,
+/// and that scan waits for the end of the delete. An index hint in that statement, such as `FORCE
+/// INDEX`, keeps its index. `STATS_AUTO_RECALC` and `innodb_stats_include_delete_marked` don't
+/// change the estimate. An insert of a value that a unique key holds in a row of the tenant, such
+/// as its domain, waits for the end of the delete, and succeeds when the delete commits.
 ///
 /// A delete whose future is dropped commits nothing. The framework closes its connection. The
 /// server keeps the session and its locks until the statement that runs ends, or until its wait

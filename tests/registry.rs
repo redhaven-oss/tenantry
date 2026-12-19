@@ -20,7 +20,8 @@ use redhaven_tenantry::{
     tenants,
 };
 use serde_json::json;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 async fn notes() -> laravel::Result<u64> {
     Note::query().count().await
@@ -686,6 +687,96 @@ async fn delete_removes_the_rows_of_the_tenant_alone(_app: Application) -> larav
 
     tenants::delete(7).await?;
     assert_eq!(every_row().await?, [0, 0, 0, 0]);
+    Ok(())
+}
+
+/// In the `testing` environment, the delete runs on the test's connection, in the test's
+/// transaction, so it runs once. A reply of `acme` refers to a ticket of `globex`, so the delete of
+/// `globex` fails, and no second run could pass.
+#[laravel::test(app = with_tenant_tables)]
+async fn a_delete_in_the_testing_environment_runs_once(_app: Application) -> laravel::Result<()> {
+    storage::fake("local")?;
+    storage::fake("public")?;
+    for id in ["acme", "globex"].map(tenant_id) {
+        tenants::create().id(&id).await?;
+        run(&id, write_rows).await?;
+    }
+    let refusing = "INSERT INTO replies (tenant_id, ticket_id, body) SELECT 'acme', MIN(id), \
+                    'refusing' FROM tickets WHERE tenant_id = 'globex'";
+    let application = db::default_connection()?;
+    central(|| application.query(refusing).statement()).await?;
+    let runs = Arc::new(AtomicUsize::new(0));
+    db::listen({
+        let runs = Arc::clone(&runs);
+        move |query| {
+            let sql = query.sql.to_lowercase();
+            if sql.starts_with("select") && sql.contains("generation") && sql.contains("tenants") {
+                runs.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+
+    let error = tenants::delete(tenant_id("globex"))
+        .await
+        .expect_err("the delete deleted a ticket that a reply refers to");
+
+    assert!(db::is_foreign_key_violation(&error), "{error:#}");
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+/// On MySQL and MariaDB, the delete names the index that the catalogue gives it. When the
+/// statement then meets no such index, error 1176, the delete deletes the rows without it, in the
+/// same transaction. Here a temporary table `replies`, of the test's session, hides the table
+/// from the statement and not from the catalogue, as an index that work drops between the read
+/// and the statement.
+#[laravel::test(app = with_tenant_tables)]
+async fn a_delete_whose_index_is_gone_deletes_the_rows_without_it(
+    _app: Application,
+) -> laravel::Result<()> {
+    let application = db::default_connection()?;
+    if !matches!(
+        application.driver(),
+        db::Driver::MySql | db::Driver::MariaDb
+    ) {
+        return Ok(());
+    }
+    storage::fake("local")?;
+    storage::fake("public")?;
+    tenants::create().id(tenant_id("acme")).await?;
+    let without_an_index = "CREATE TEMPORARY TABLE replies (id BIGINT PRIMARY KEY, tenant_id \
+                            VARCHAR(255) NOT NULL, ticket_id BIGINT NOT NULL, body VARCHAR(255) \
+                            NOT NULL)";
+    let rows = "INSERT INTO replies VALUES (1, 'acme', 0, 'gone'), (2, 'globex', 0, 'kept')";
+    central(|| async {
+        application.query(without_an_index).statement().await?;
+        application.query(rows).statement().await
+    })
+    .await?;
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    db::manager().before_executing({
+        let sent = Arc::clone(&sent);
+        move |query| {
+            if query.sql.to_lowercase().starts_with("delete") && query.sql.contains("replies") {
+                sent.lock().unwrap().push(query.sql.to_lowercase());
+            }
+            Ok(())
+        }
+    });
+
+    tenants::delete(tenant_id("acme")).await?;
+
+    let sent = sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    assert!(
+        sent[0].contains("force index (`replies_tenant_id_index`)"),
+        "{sent:#?}"
+    );
+    assert!(!sent[1].contains("force index"), "{sent:#?}");
+    let left = central(|| db::table("replies").pluck::<String>("tenant_id"));
+    assert_eq!(left.await?, ["globex"]);
+    let dropped = "DROP TEMPORARY TABLE replies";
+    central(|| application.query(dropped).statement()).await?;
     Ok(())
 }
 

@@ -74,7 +74,8 @@ const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
     (
         "registry::delete_by_the_tenant_column",
         "One delete of the tenant's rows of one table, in the `Remove` step. It reads the table's \
-         indexes first, and changes nothing else.",
+         indexes first. When the server finds no index of the name that it gives, it deletes the \
+         same rows without it. It changes nothing else.",
     ),
     (
         "registry::integer_column",
@@ -325,7 +326,8 @@ enum Step {
     /// foreign key to the tenant's row waits for the lock. Work of the tenant that writes a row
     /// that a foreign key of a tenant table refers to can make a statement of the transaction
     /// fail, or a deadlock can end it. Then the transaction runs again from the start, three
-    /// times at most. A failed run changes nothing. So the step is one step.
+    /// times in all at most. A failed run changes no row of the model's tables, which have
+    /// transactions. So the step is one step.
     Remove,
     /// `database::when_migrated`: inside the lock, an up reads the migrations that ran. A
     /// database without each of them refuses the up.
