@@ -10,6 +10,7 @@ mod common;
 use common::{
     Deployment, Note, Ticket, statements, tenant_id, tenant_migrations, ticket_migrations,
 };
+use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, Driver, col, values};
 use laravel::model::create;
 use laravel::testing::prelude::*;
@@ -1536,7 +1537,7 @@ async fn a_delete_during_a_transaction_that_holds_the_write_lock_past_the_busy_t
         .with_migrations(ticket_migrations())
         .with_migrations(gate_migrations())
         .with_config(move |config, _| {
-            let short = laravel::config::database::ConnectionConfig::new(short.clone());
+            let short = ConnectionConfig::new(short.clone());
             config.database.add_connection("app", short);
         })
         .with_providers(|providers| {
@@ -1651,4 +1652,170 @@ async fn an_application_that_names_a_marked_table_doesnt_lose_the_mark(
         THE_MARKED_TABLES_RIGHT_AFTER_THE_GATE
     );
     Ok(())
+}
+
+/// An application whose tenants have databases of their own, on the databases of `deployment`.
+fn deployed_with_databases(deployment: &Deployment) -> Application {
+    let provider = TenantryServiceProvider::new().tenant_database(tenant_migrations());
+    deployment
+        .configure()
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .create()
+}
+
+/// The URL of the database of tenant `id`.
+fn database_of(deployment: &Deployment, id: &str) -> String {
+    deployment.url(&format!("{}{id}", deployment.prefix()))
+}
+
+/// How many sessions the server has on the database of tenant `id`. A SQLite file has none to
+/// count.
+async fn sessions(deployment: &Deployment, id: &str) -> laravel::Result<Option<i64>> {
+    let Some(url) = &deployment.server else {
+        return Ok(None);
+    };
+    let server = db::manager().connect(ConnectionConfig::new(url.clone()))?;
+    let database = format!("{}{id}", deployment.prefix());
+    let sessions = if server.driver() == Driver::Postgres {
+        db::query!(
+            &server,
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = {database}"
+        )
+    } else {
+        db::query!(
+            &server,
+            "SELECT count(*) FROM information_schema.processlist WHERE db = {database}"
+        )
+    };
+    let sessions = sessions.scalar::<i64>().await;
+    server.close().await;
+
+    sessions
+}
+
+/// A session of another process on the database of a tenant outlives the delete of the tenant.
+/// When a create of the same ID makes the database again, that session reaches the new one. Work
+/// that entered the old tenant holds in its transaction there, gets `Gone`, and rolls back, so
+/// nothing of the old tenant commits into the new one. Work that entered the new tenant gets
+/// `Yes` on the same session.
+#[laravel::test]
+async fn a_session_of_a_deleted_tenants_database_cant_commit_into_the_new_one()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("stale");
+    let test = async |_| {
+        let acme = tenant_id("acme");
+        tenants::create().id(&acme).await?;
+        let mut other_process = ConnectionConfig::new(database_of(&deployment, "acme"));
+        other_process.max_connections = 1;
+        db::manager().add_connection("other_process", other_process);
+        let on_the_session = async || {
+            let write = async {
+                let session = db::manager().connection("other_process")?;
+                let mut transaction = session.begin().await?;
+                let held = transaction
+                    .scope(async |_| {
+                        let note = values! { body: "stale" };
+                        db::table("notes").insert(note).await?;
+                        Ok(hold().await)
+                    })
+                    .await;
+                transaction.rollback().await?;
+                held
+            };
+            db::using_connection("other_process", write).await
+        };
+        let (entered, recreated) = (Notify::new(), Notify::new());
+        let old_work = run(&acme, || async {
+            let session = db::manager().connection("other_process")?;
+            session
+                .query("SELECT COUNT(*) FROM notes")
+                .scalar::<i64>()
+                .await?;
+            entered.notify_one();
+            after(&recreated).await?;
+            on_the_session().await
+        });
+        let delete_and_create = async {
+            after(&entered).await?;
+            tenants::delete(&acme).await?;
+            tenants::create().id(&acme).await?;
+            recreated.notify_one();
+            Ok::<(), laravel::Error>(())
+        };
+
+        let (old, recreate) = tokio::join!(old_work, delete_and_create);
+        recreate?;
+
+        assert_eq!(old?, Ok(Reach::Gone));
+        assert_eq!(run(&acme, on_the_session).await?, Ok(Reach::Yes));
+        let notes = run(&acme, || Note::query().count());
+        assert_eq!(notes.await?, 0);
+        db::manager().connection("other_process")?.close().await;
+        Ok(())
+    };
+
+    deployment
+        .run(deployed_with_databases(&deployment), test)
+        .await
+}
+
+/// `delete` closes the connections of this process to the tenant's database before it returns.
+/// On MySQL and MariaDB a drop leaves each open session, so an open connection of the pool would
+/// reach the database that a create of the same ID makes again.
+#[laravel::test]
+async fn a_delete_closes_the_connections_of_this_process_to_the_tenants_database()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("closed");
+    let test = async |_| {
+        let acme = tenant_id("acme");
+        tenants::create().id(&acme).await?;
+        run(&acme, || create!(Note { body: "one" })).await?;
+        let Some(open) = sessions(&deployment, "acme").await? else {
+            return Ok(());
+        };
+        assert!(open > 0, "the test opened no connection");
+
+        tenants::delete(&acme).await?;
+
+        assert_eq!(sessions(&deployment, "acme").await?, Some(0));
+        Ok(())
+    };
+
+    deployment
+        .run(deployed_with_databases(&deployment), test)
+        .await
+}
+
+/// A process that has not yet reached a tenant's database has no connection to it. `run` opens
+/// one.
+#[laravel::test]
+async fn run_opens_the_connection_to_the_database_of_the_tenant() -> laravel::Result<()> {
+    let deployment = Deployment::new("opened");
+    let test = async |_| {
+        let acme = tenant_id("acme");
+        tenants::create().id(&acme).await?;
+        run(&acme, || create!(Note { body: "one" })).await?;
+        let connection = db::manager().connection("tenant_acme")?;
+        db::manager().remove_connection("tenant_acme");
+        connection.close().await;
+        let notes = Arc::new(Mutex::new(None));
+        let work: Work = Box::pin({
+            let notes = Arc::clone(&notes);
+            async move {
+                *notes.lock().unwrap() = Some(Note::query().count().await.unwrap());
+            }
+        });
+
+        let reached = redhaven_tenant::run(in_tenant("acme"), work).await;
+
+        assert_eq!(reached.unwrap(), Reach::Yes);
+        assert_eq!(*notes.lock().unwrap(), Some(1));
+        Ok(())
+    };
+
+    deployment
+        .run(deployed_with_databases(&deployment), test)
+        .await
 }
