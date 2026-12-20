@@ -131,6 +131,28 @@ tokio::task_local! {
     static RECORDS: ();
 }
 
+const LONGEST_NAMES: [(&str, usize); 3] = [("connection", 64), ("table", 255), ("column", 64)];
+
+pub(crate) fn check_the_names(release: &[Entry]) -> laravel::Result<()> {
+    for entry in release {
+        let names = [&entry.connection, &entry.table, &entry.column];
+        for ((what, limit), name) in LONGEST_NAMES.into_iter().zip(names) {
+            let length = name.chars().count();
+            if length > limit {
+                return Err(Error::LongName {
+                    what,
+                    name: name.clone(),
+                    length,
+                    limit,
+                }
+                .into());
+            }
+        }
+    }
+
+    Ok(())
+}
+
 pub(crate) async fn record_at_boot(release: Vec<Entry>) {
     let mut distinct: Vec<Entry> = Vec::new();
     for entry in release {
@@ -242,16 +264,28 @@ async fn warn_of_the_tables_of_other_releases(listed: &[(i64, Entry)], release: 
         .iter()
         .filter(|(_, entry)| !entry.is_named_by(release))
     {
-        let Some(Ok(connection)) = connection_of(entry, &application) else {
-            continue;
-        };
-        let Ok(Some(_)) = type_of_the_column(&connection, entry).await else {
-            continue;
-        };
         let name = match entry.connection.as_str() {
             "" => application.name(),
             named => named,
         };
+        let column = match connection_of(entry, &application) {
+            Some(Ok(connection)) => type_of_the_column(&connection, entry).await,
+            Some(Err(error)) => Err(error),
+            None => continue,
+        };
+        match column {
+            Ok(Some(_)) => {}
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(
+                    "the table `{}` on the connection `{name}` is a tenant table of another \
+                     release, and this process couldn't read its columns: {error:#}. A delete of a \
+                     tenant reads them again, and fails while they can't be read.",
+                    entry.table,
+                );
+                continue;
+            }
+        }
         tracing::warn!(
             "the table `{}` on the connection `{name}` is a tenant table of another release, and \
              this release doesn't name it; this process deletes a tenant's rows there while it \

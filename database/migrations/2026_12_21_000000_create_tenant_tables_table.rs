@@ -7,6 +7,9 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     } else {
         "tenant_tables"
     };
+    if each_statement_commits {
+        tx.schema().drop_if_exists(created).await?;
+    }
     tx.schema()
         .create(created, |table| {
             table.id();

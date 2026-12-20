@@ -446,8 +446,12 @@ impl ServiceProvider for TenantryServiceProvider {
         }
         let config = laravel::config();
         let keeps_tenants = config.get::<Tenancy>().is_some_and(Tenancy::keeps_tenants);
-        if keeps_tenants && config.app.env != Environment::Testing {
-            tables::record_at_boot(registry::entries()).await;
+        if keeps_tenants {
+            let entries = registry::entries();
+            tables::check_the_names(&entries)?;
+            if config.app.env != Environment::Testing {
+                tables::record_at_boot(entries).await;
+            }
         }
 
         Ok(())
@@ -686,6 +690,23 @@ pub enum Error {
     Unrecorded {
         /// The error of the last record.
         cause: String,
+    },
+    /// A tenant table of the release has a name longer than its column in `tenant_tables` holds:
+    /// 64 characters for the name of a connection or a column, 255 for a table. The process would
+    /// fail to record it at each boot, so it refuses to boot.
+    #[error(
+        "the {what} `{name}` of a tenant table has {length} characters, and `tenant_tables` holds at \
+         most {limit}; give the {what} a name of at most {limit} characters"
+    )]
+    LongName {
+        /// What the name names: `connection`, `table`, or `column`.
+        what: &'static str,
+        /// The name.
+        name: String,
+        /// The name's length, in characters.
+        length: usize,
+        /// The longest name that `tenant_tables` holds.
+        limit: usize,
     },
     /// MySQL or MariaDB has `innodb_rollback_on_timeout` ON. `redhaven_tenant::hold` reads the
     /// gate with `NOWAIT`, and a lock that other work holds then rolls back the whole transaction

@@ -46,6 +46,14 @@ pub struct Report {
     pub tenant_id: String,
 }
 
+/// A tenant model on a connection whose name is 65 characters long, one more than the list holds.
+#[redhaven_tenantry::tenant_model]
+#[model(connection = "a_connection_with_a_name_of_sixty_five_characters_one_too_many_xy")]
+pub struct Far {
+    pub id: i64,
+    pub tenant_id: String,
+}
+
 /// A release that keeps tenants and names no tenant table. Each test adds its tables.
 fn release() -> TenantryServiceProvider {
     TenantryServiceProvider::new().identify(by::domain())
@@ -923,6 +931,128 @@ async fn an_entry_on_another_connection_is_stored_with_its_name() -> laravel::Re
         .await?;
 
     assert_eq!(list(&hand).await?, ["reporting:reports.tenant_id"]);
+    Ok(())
+}
+
+/// The list holds a connection's or a column's name of 64 characters, and a table's of 255. A
+/// release with a longer name refuses to boot, also in `testing`, with an error that names the
+/// limit: else each record would fail on the name, at each boot.
+#[laravel::test]
+async fn a_name_longer_than_the_list_holds_refuses_the_boot() -> laravel::Result<()> {
+    let deployment = Deployment::new("tables_long_names");
+    let hand = migrated(&deployment).await?;
+    let column = |length| "c".repeat(length);
+    let table = |length| "t".repeat(length);
+    let fits = release()
+        .tenant_table(TenantTable::new("notes").column(column(64)))
+        .tenant_table(TenantTable::new(table(255)));
+    process(&deployment, fits).boot().await?;
+    assert_eq!(list(&hand).await?.len(), 2);
+
+    let long_column = release().tenant_table(TenantTable::new("notes").column(column(65)));
+    let long_table = release().tenant_table(TenantTable::new(table(256)));
+    let far = release().tenant_model::<Far>();
+    for (provider, what, length, limit) in [
+        (long_column, "column", 65, 64),
+        (long_table, "table", 256, 255),
+        (far, "connection", 65, 64),
+    ] {
+        let process = deployment
+            .configure()
+            .with_env("APP_ENV", "testing")
+            .with_providers(|providers| {
+                providers.add(provider);
+            })
+            .create();
+        let error = process.boot().await.expect_err("the name is too long");
+        let Some(Error::LongName {
+            what: named,
+            length: has,
+            limit: holds,
+            ..
+        }) = error.downcast_ref::<Error>()
+        else {
+            panic!("{error:#}");
+        };
+        assert_eq!((*named, *has, *holds), (what, length, limit), "{error:#}");
+    }
+    Ok(())
+}
+
+/// A boot that can't read the columns of a table of another release writes a warn line with the
+/// error. A delete reads them again, and fails while it can't.
+#[laravel::test]
+async fn a_boot_that_cant_read_the_columns_of_an_entry_warns_with_the_error() -> laravel::Result<()>
+{
+    let deployment = Deployment::new("tables_unread_columns");
+    let hand = migrated(&deployment).await?;
+    create_table(&hand, "unread").await?;
+    enter(&hand, "", "unread", "tenant_id", false).await?;
+    let refused = Before::hooking(|sql| {
+        if reads_columns(sql) {
+            return Err(failed("the columns are out of reach"));
+        }
+        Ok(())
+    });
+    let process = process_with(&deployment, release().tenant_table("notes"), refused, None);
+
+    process.boot().await?;
+
+    let warned = warned_of("unread");
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(
+        warned[0].contains("couldn't read its columns: the columns are out of reach"),
+        "{warned:?}"
+    );
+    Ok(())
+}
+
+/// On MySQL and MariaDB, a migration of the list that stopped after it made the table under its
+/// other name, and before the rename, runs again from the start.
+#[laravel::test]
+async fn the_migration_of_the_list_runs_again_after_it_stopped_before_the_rename()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("tables_stopped_migration");
+    let hand = by_hand(&deployment);
+    hand.scope(async || {
+        deployment.reset().await?;
+        let connection = db::default_connection()?;
+        let left = "CREATE TABLE tenant_tables_without_a_name (id integer)";
+        connection.query(left).statement().await.map(drop)
+    })
+    .await?;
+    let migrator = process(&deployment, release());
+
+    migrator
+        .scope(async || {
+            migrator
+                .command("migrate --force")
+                .await
+                .assert_successful();
+        })
+        .await;
+
+    enter(&hand, "", "notes", "tenant_id", false).await?;
+    let twice = enter(&hand, "", "notes", "tenant_id", false).await;
+    assert!(twice.is_err(), "the list has its key");
+    Ok(())
+}
+
+/// An entry whose table differs only in case from a table of the release is an entry of its own.
+/// On an engine that finds the table by either name, the delete deletes the rows twice, and
+/// succeeds.
+#[laravel::test]
+async fn an_entry_whose_name_differs_by_case_leaves_the_delete_whole() -> laravel::Result<()> {
+    let deployment = Deployment::new("tables_case");
+    let hand = migrated(&deployment).await?;
+    let notes = process(&deployment, release().tenant_table("notes"));
+    create(&notes, &["acme"]).await?;
+    write(&hand, "acme", &["notes"]).await?;
+    enter(&hand, "", "Notes", "tenant_id", false).await?;
+
+    delete(&notes, "acme").await?;
+
+    assert_eq!(rows(&hand, "notes", "acme").await?, 0);
     Ok(())
 }
 

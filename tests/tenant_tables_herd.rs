@@ -17,9 +17,12 @@ const PROCESSES: usize = 90;
 /// The connections that the herd needs at once on MySQL and MariaDB.
 const ROOM: i64 = 250;
 
-/// Raises the server's `max_connections` to `ROOM` on MySQL and MariaDB. On MariaDB 10.11, which
-/// has no TLS, each connect of a process opens a second connection for a moment. At the default
-/// 151, some of the 90 processes then fail to connect at boot, and try again a second later.
+/// Gives the server room for the 90 processes of the herd to connect at once. Each process opens
+/// one connection to record. On PostgreSQL, the server's 100 hold them: the herd test runs alone.
+/// On MySQL and MariaDB, the test raises `max_connections` to `ROOM` when it is lower. A connect
+/// can open a second connection for a moment there, as MariaDB without TLS does, and the default
+/// 151 is then too few. A process that can't connect at boot tries again a second later, and the
+/// test counts that as a failed record.
 async fn room_for_the_herd() -> laravel::Result<()> {
     let connection = laravel::db::default_connection()?;
     if !matches!(connection.driver(), Driver::MySql | Driver::MariaDb) {
