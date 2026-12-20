@@ -1401,7 +1401,9 @@ async fn a_joined_delete_at_repeatable_read_returns_delete_needs_read_committed_
 /// Writers inside transactions of the application keep their share of the gate until they
 /// commit, and new ones start all the time. On PostgreSQL, a waiting `FOR UPDATE` lets new shares
 /// in ahead of it. The delete's advisory lock makes each new hold give `Later` while the delete
-/// waits, so the delete waits only for the writers already in flight.
+/// waits, as MySQL and MariaDB do for a share behind a waiting lock. So the delete commits after each
+/// writer that held before its first lock, and before each writer that holds after that. A writer
+/// that enters `acme` after the delete gets no generation, and stops.
 #[laravel::test]
 async fn a_delete_waits_at_most_for_the_longest_joined_writer_in_flight() -> laravel::Result<()> {
     let deployment = Deployment::new("starving");
@@ -1410,46 +1412,87 @@ async fn a_delete_waits_at_most_for_the_longest_joined_writer_in_flight() -> lar
             return Ok(());
         }
         acme_and_globex().await?;
-        let open = Duration::from_millis(200);
+        let locked = Arc::new(Mutex::new(None));
+        db::manager().before_executing({
+            let locked = Arc::clone(&locked);
+            move |query| {
+                if locks_the_gate(&query.sql.to_ascii_lowercase()) {
+                    locked.lock().unwrap().get_or_insert_with(Instant::now);
+                }
+                Ok(())
+            }
+        });
+        let held = Mutex::new(Vec::new());
         let until = Instant::now() + Duration::from_secs(8);
         let writer = async |starts: u64| {
             tokio::time::sleep(Duration::from_millis(50 * starts)).await;
-            let mut held = 0;
             while Instant::now() < until {
                 let write = run(tenant_id("acme"), || async {
+                    if key("x") == "tenant:acme:x" {
+                        return Ok(Reach::Gone);
+                    }
                     let mut transaction = db::begin().await?;
+                    let started = Instant::now();
                     let reach = transaction
                         .scope(async |_| hold().await.map_err(failed))
                         .await;
                     if reach.as_ref().is_ok_and(|reach| *reach == Reach::Yes) {
-                        tokio::time::sleep(open).await;
+                        tokio::time::sleep(Duration::from_millis(200)).await;
                         transaction.commit().await?;
+                        held.lock().unwrap().push((started, Instant::now()));
                     } else {
                         transaction.rollback().await?;
                     }
                     reach
                 });
                 match write.await? {
-                    Reach::Yes => held += 1,
-                    _ => return Ok::<u32, laravel::Error>(held),
+                    Reach::Gone => break,
+                    Reach::Later => tokio::time::sleep(Duration::from_millis(10)).await,
+                    _ => {}
                 }
             }
-            Ok(held)
+            Ok::<(), laravel::Error>(())
         };
         let delete = async {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let started = Instant::now();
             tenants::delete(tenant_id("acme")).await?;
-            Ok::<_, laravel::Error>(started.elapsed())
+            Ok::<_, laravel::Error>(Instant::now())
         };
 
-        let (one, two, three, four, waited) =
+        let (one, two, three, four, deleted) =
             tokio::join!(writer(0), writer(1), writer(2), writer(3), delete);
 
-        let held = one? + two? + three? + four?;
-        assert!(held > 8, "{held} holds");
-        let waited = waited?;
-        assert!(waited < open + Duration::from_millis(1500), "{waited:?}");
+        one?;
+        two?;
+        three?;
+        four?;
+        let deleted = deleted?;
+        let locked = locked.lock().unwrap().expect("the delete locked the gate");
+        let held = held.lock().unwrap().clone();
+        let in_flight = held.iter().filter(|(started, _)| *started < locked);
+        let in_flight: Vec<_> = in_flight
+            .filter(|(_, committed)| *committed > locked)
+            .collect();
+        assert!(
+            !in_flight.is_empty(),
+            "no writer was in flight when the delete came"
+        );
+        for (_, committed) in &in_flight {
+            assert!(
+                *committed < deleted,
+                "the delete committed before a writer in flight"
+            );
+        }
+        let a_while_after = locked + Duration::from_millis(50);
+        let after: Vec<_> = held
+            .iter()
+            .filter(|(started, _)| *started > a_while_after && *started < deleted)
+            .collect();
+        assert!(
+            after.is_empty(),
+            "{} writers held after the delete came",
+            after.len()
+        );
         assert_eq!(rows_of_acme_and_globex().await?, [0, 6]);
         Ok(())
     };
