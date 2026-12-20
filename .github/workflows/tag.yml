@@ -1,0 +1,39 @@
+name: Tag
+
+# Pushes the tag `v` + the version in `Cargo.toml` when main has a version that has no tag yet. That
+# tag starts `release.yml`. The ruleset "Release tags" stops each tag of a workflow token, and a tag
+# of the workflow token starts no other workflow. So the secret `RELEASE_TAG_TOKEN` of the
+# environment `tag` holds a fine-grained token of an admin, with Contents: write on this repository.
+# Only main can use that environment.
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.toml]
+
+permissions:
+  contents: read
+
+concurrency: tag
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    environment: tag
+    steps:
+      - uses: actions/checkout@v5
+      - name: The version in Cargo.toml
+        id: version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "redhaven-tenantry") | .version')
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      - name: Push the tag, unless it exists
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TAG_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" > /dev/null; then
+            echo "The tag $TAG exists. Nothing to tag."
+            exit 0
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
