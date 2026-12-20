@@ -633,18 +633,24 @@ pub enum Error {
         /// The level of the transaction, such as `REPEATABLE READ`.
         level: String,
     },
-    /// A tenant has a row in `tenants` and no gate in `tenant_gates`. The migration that creates
-    /// the table gives each tenant its gate, so only a change by hand leaves such a tenant.
-    /// `redhaven_tenant::hold` reports it and gives `Later`, and [`tenants::delete`] returns it.
-    #[error("the tenant `{id}` has no row in `tenant_gates`; run `laravel migrate`")]
+    /// A tenant has a row in `tenants` and no gate in `tenant_gates`. [`tenants::create`] writes
+    /// both, and the migration that creates the table gives each tenant its gate. So only code
+    /// that inserts a `tenants` row by hand, such as a seeder or a fixture, leaves such a tenant.
+    /// `redhaven_tenant::hold` reports it and gives `Later`, and [`tenants::delete`] returns it
+    /// before it changes anything.
+    #[error(
+        "the tenant `{id}` has no row in `tenant_gates`; code that inserts a `tenants` row by hand, such as a \
+         seeder or a fixture, inserts its gate too: a row of `tenant_gates` with the same `id` and \
+         `generation`, as `tenants::create` writes"
+    )]
     NoGate {
         /// The ID of the tenant without a gate.
         id: TenantId,
     },
     /// MySQL or MariaDB has `innodb_rollback_on_timeout` ON. `redhaven_tenant::hold` reads the
     /// gate with `NOWAIT`, and a lock that other work holds then rolls back the whole transaction
-    /// of the hold, the writes of the application's own before it too. So the hold refuses each
-    /// transaction on such a server.
+    /// of the hold, the writes of the application's own before it too. So with one database for
+    /// all tenants, the hold refuses each transaction on such a server.
     #[error(
         "the server has `innodb_rollback_on_timeout` ON; Tenantry's hold needs it OFF, its default, \
          because a lock error would roll back the whole transaction"

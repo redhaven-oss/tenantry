@@ -771,7 +771,11 @@ async fn hold_gives_later_and_reports_a_committed_tenant_without_a_gate(
         .collect();
     assert_eq!(
         of_ungated,
-        ["the tenant `ungated` has no row in `tenant_gates`; run `laravel migrate`"]
+        [
+            "the tenant `ungated` has no row in `tenant_gates`; code that inserts a `tenants` row by \
+             hand, such as a seeder or a fixture, inserts its gate too: a row of `tenant_gates` with \
+             the same `id` and `generation`, as `tenants::create` writes"
+        ]
     );
     Ok(())
 }
