@@ -51,6 +51,10 @@ pub enum TenantCondition {
 }
 
 pub(crate) fn check_connection(query: &QueryInfo) -> laravel::Result<()> {
+    if let Some(tenant) = tenant::lost_its_database(&query.connection) {
+        let location = query.location;
+        return Err(Error::LostTenantDatabase { tenant, location }.into());
+    }
     let Some((tenant, other)) = tenant::in_another_tenant(&query.connection) else {
         return Ok(());
     };
