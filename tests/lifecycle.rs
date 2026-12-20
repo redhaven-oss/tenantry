@@ -72,6 +72,12 @@ const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
          doesn't run. The model has no such error.",
     ),
     (
+        "registry::delete_by_the_tenant_column",
+        "One delete of the tenant's rows of one table, in the `Remove` step. It reads the table's \
+         indexes first. When the server finds no index of the name that it gives, it deletes the \
+         same rows without it. It changes nothing else.",
+    ),
+    (
         "registry::integer_column",
         "Reads the type of a tenant column in the `Remove` step, and changes nothing.",
     ),
@@ -176,7 +182,12 @@ const AWAITS: &[(&str, &[&str])] = &[
     ),
     (
         "registry::delete_rows",
-        &["has_table", "integer_column", "delete"],
+        &[
+            "has_table",
+            "integer_column",
+            "delete",
+            "delete_by_the_tenant_column",
+        ],
     ),
     ("registry::down", &["known", "set_down"]),
     ("registry::free", &["exists", "value"]),
@@ -186,11 +197,12 @@ const AWAITS: &[(&str, &[&str])] = &[
     (
         "registry::remove",
         &[
-            "transaction(Ok)",
-            "delete_rows",
-            "delete",
+            "transaction",
             "value",
+            "delete_rows",
+            "delete_by_the_tenant_column",
             "delete",
+            "close",
         ],
     ),
     ("registry::run", &["run_as"]),
@@ -307,9 +319,15 @@ enum Step {
     /// connection doesn't have holds no rows there, and the step skips it: with a database for
     /// each tenant, such a table is in the tenant's database, and goes with the `Drop` step. A
     /// tenant table on another connection loses its rows in a statement of its own, so the model
-    /// has the tenant tables of the application's connection. Before it deletes the row, the
-    /// transaction locks the row and reads its generation, and with a database for each tenant,
-    /// `database::deleted` keeps it in the process.
+    /// has the tenant tables of the application's connection. First, the transaction locks the
+    /// row and reads its generation, and with a database for each tenant, `database::deleted`
+    /// keeps it in the process. On MySQL and MariaDB, the transaction runs at READ COMMITTED, on a
+    /// connection of its own that closes after it. Work of the tenant that writes a row with a
+    /// foreign key to the tenant's row waits for the lock. Work of the tenant that writes a row
+    /// that a foreign key of a tenant table refers to can make a statement of the transaction
+    /// fail, or a deadlock can end it. Then the transaction runs again from the start, three
+    /// times in all at most. A failed run changes no row of the model's tables, which have
+    /// transactions. So the step is one step.
     Remove,
     /// `database::when_migrated`: inside the lock, an up reads the migrations that ran. A
     /// database without each of them refuses the up.

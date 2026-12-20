@@ -538,9 +538,10 @@ fn server(connection: &Connection) -> laravel::Result<Option<(Connection, Databa
 
 #[expect(
     clippy::disallowed_types,
-    reason = "the one place that sends SQL text; its callers quote each name in it"
+    reason = "the one place that sends SQL text; its callers quote each name in it, and write a \
+              value only with `TenantId::sql_literal`"
 )]
-async fn statement(connection: &Connection, sql: String) -> laravel::Result<()> {
+pub(crate) async fn statement(connection: &Connection, sql: String) -> laravel::Result<()> {
     use laravel::db::AssertSqlSafe;
 
     connection

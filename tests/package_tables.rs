@@ -114,17 +114,17 @@ async fn the_database_refuses_a_package_row_that_a_row_of_the_application_refers
     Ok(())
 }
 
-/// The table of each `delete` statement, in the order that they reach the database.
+/// The table of each `delete` statement, in the order that they reach the database. On MySQL and
+/// MariaDB, a delete that names an index is `delete tenant_rows from <table> as tenant_rows ...`.
 fn deleted_tables(statements: &[String]) -> Vec<String> {
     statements
         .iter()
+        .map(|sql| sql.to_ascii_lowercase())
+        .filter(|sql| sql.starts_with("delete "))
         .filter_map(|sql| {
-            sql.to_ascii_lowercase()
-                .strip_prefix("delete from ")
-                .map(str::to_owned)
-        })
-        .filter_map(|rest| {
-            let table = rest.split_whitespace().next()?;
+            let mut words = sql.split_whitespace();
+            words.find(|word| *word == "from")?;
+            let table = words.next()?;
             Some(table.trim_matches(['"', '`']).to_owned())
         })
         .collect()

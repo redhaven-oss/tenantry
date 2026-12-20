@@ -224,7 +224,11 @@ impl TenantId {
     fn literal(&self) -> db::Raw {
         use laravel::db::AssertSqlSafe;
 
-        db::raw!(AssertSqlSafe(format!("'{}'", self.0)))
+        db::raw!(AssertSqlSafe(self.sql_literal()))
+    }
+
+    pub(crate) fn sql_literal(&self) -> String {
+        format!("'{}'", self.0)
     }
 }
 
