@@ -103,6 +103,8 @@ async fn a_run_of_a_tenant_without_a_generation_that_started_before_its_delete_w
     storage::fake("public")?;
     let earlier = values! { id: "acme", data: &serde_json::json!({}) };
     central(|| db::table("tenants").insert(earlier)).await?;
+    let gate_of_the_migration = values! { id: "acme" };
+    central(|| db::table("tenant_gates").insert(gate_of_the_migration)).await?;
     migrate(tenant_id("acme")).await?;
     let (started, has_started) = tokio::sync::oneshot::channel();
     let (go, goes) = tokio::sync::oneshot::channel::<()>();

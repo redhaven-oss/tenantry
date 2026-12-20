@@ -13,7 +13,11 @@ use common::{
 use laravel::db::{self, Driver, col, values};
 use laravel::model::create;
 use laravel::testing::prelude::*;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::Notify;
 
 use redhaven_tenant::{Current, Id, Reach, TenantTable, Work};
 use redhaven_tenantry::{Error, TenantryServiceProvider, by, central, key, run, tenants};
@@ -229,19 +233,379 @@ async fn an_entry_of_an_id_without_a_gate_row_finds_no_tenant(
 /// An application in one database, in the `production` environment, so that each statement
 /// commits.
 fn deployed(deployment: &Deployment) -> Application {
+    deployed_at(deployment, Level::Default)
+}
+
+/// `deployed`, whose transactions run at `level`, and whose waits for a lock end after 5 seconds.
+/// `items` is a tenant table too.
+fn deployed_at(deployment: &Deployment, level: Level) -> Application {
     let provider = TenantryServiceProvider::new()
         .identify(by::domain())
         .tenant_model::<Ticket>()
-        .tenant_table("replies");
+        .tenant_table("replies")
+        .tenant_table("items");
+    let statements = level.statements(engine(deployment));
     deployment
         .configure()
         .with_migrations(ticket_migrations())
         .with_migrations(gate_migrations())
+        .with_config(move |config, _| {
+            let app = config.database.connections.get_mut("app").unwrap();
+            for statement in &statements {
+                *app = app.clone().initialize(*statement);
+            }
+        })
         .with_providers(|providers| {
             providers.add(provider);
         })
         .create()
 }
+
+/// The server of `TENANTRY_TEST_DATABASE`: `postgres`, `mysql`, or `mariadb`. `None` is SQLite.
+fn engine(deployment: &Deployment) -> Option<&'static str> {
+    let scheme = deployment.server.as_deref()?.split(':').next()?;
+    ["postgres", "mysql", "mariadb"]
+        .into_iter()
+        .find(|engine| *engine == scheme)
+}
+
+/// The level of each transaction of a test's application. `Snapshot` is REPEATABLE READ with
+/// MariaDB's `innodb_snapshot_isolation` on, its default since 11.6. SQLite has one level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Level {
+    Default,
+    ReadCommitted,
+    RepeatableRead,
+    Snapshot,
+}
+
+impl Level {
+    fn each(deployment: &Deployment) -> Vec<Self> {
+        match engine(deployment) {
+            Some("mariadb") => vec![Self::ReadCommitted, Self::RepeatableRead, Self::Snapshot],
+            Some(_) => vec![Self::ReadCommitted, Self::RepeatableRead],
+            None => vec![Self::Default],
+        }
+    }
+
+    fn statements(self, engine: Option<&str>) -> Vec<&'static str> {
+        let postgres = match self {
+            Self::Default => return Vec::new(),
+            Self::ReadCommitted => {
+                "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED"
+            }
+            _ => "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        };
+        let innodb = match self {
+            Self::ReadCommitted => "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+            _ => "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        };
+        let snapshots = match self {
+            Self::Snapshot => "SET SESSION innodb_snapshot_isolation = ON",
+            _ => "SET SESSION innodb_snapshot_isolation = OFF",
+        };
+        match engine {
+            Some("postgres") => vec![postgres, "SET lock_timeout = '5s'"],
+            Some("mysql") => vec![innodb, "SET SESSION innodb_lock_wait_timeout = 5"],
+            Some(_) => vec![
+                innodb,
+                "SET SESSION innodb_lock_wait_timeout = 5",
+                snapshots,
+            ],
+            None => Vec::new(),
+        }
+    }
+}
+
+/// Runs `test` at each level of the server, each on databases of its own: those of
+/// `deployments`, in the order of `Level`.
+async fn at_each_level(
+    deployments: [Deployment; 4],
+    test: impl AsyncFn(&Deployment, Level) -> laravel::Result<()>,
+) -> laravel::Result<()> {
+    let levels = [
+        Level::Default,
+        Level::ReadCommitted,
+        Level::RepeatableRead,
+        Level::Snapshot,
+    ];
+    let each = Level::each(&deployments[0]);
+    for (level, deployment) in levels.into_iter().zip(&deployments) {
+        if !each.contains(&level) {
+            continue;
+        }
+        let app = deployed_at(deployment, level);
+        let test = async |_| test(deployment, level).await;
+        deployment.run(app, test).await?;
+    }
+
+    Ok(())
+}
+
+/// What the writer of a test writes in its transaction, before it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Writes {
+    Nothing,
+    Item,
+    Reply,
+    TicketAndItem,
+}
+
+async fn write(writes: Writes) -> laravel::Result<()> {
+    let item = || {
+        let id: String = redhaven_tenantry::id()?;
+        let item = values! { tenant_id: id, body: "late" };
+        Ok::<_, laravel::Error>(db::table("items").insert(item))
+    };
+    match writes {
+        Writes::Nothing => {}
+        Writes::Item => item()?.await.map(drop)?,
+        Writes::Reply => {
+            let ticket = "SELECT MIN(id) FROM tickets WHERE tenant_id = 'acme'";
+            let ticket = db::default_connection()?.query(ticket).scalar::<i64>();
+            let reply = values! { tenant_id: "acme", ticket_id: ticket.await?, body: "late" };
+            db::table("replies").insert(reply).await?;
+        }
+        Writes::TicketAndItem => {
+            create!(Ticket { subject: "late" }).await?;
+            item()?.await?;
+        }
+    }
+    Ok(())
+}
+
+/// What a writer of `acme` got: its hold, and how long the hold took.
+type Written = laravel::Result<(Reach, Duration)>;
+
+/// A writer of `acme`, as background work of a package writes: a transaction that writes, holds
+/// last, tells `held`, waits for `commit`, and commits on `Yes`. Else it rolls back.
+async fn writer(writes: Writes, held: Option<&Notify>, commit: Option<&Notify>) -> Written {
+    let in_acme = run(tenant_id("acme"), || async {
+        let mut transaction = db::begin().await?;
+        let written = transaction
+            .scope(async |_| {
+                write(writes).await?;
+                let started = Instant::now();
+                let reach = hold().await.map_err(failed)?;
+                Ok((reach, started.elapsed()))
+            })
+            .await;
+        if let Some(held) = held {
+            held.notify_one();
+        }
+        let Ok((reach, waited)) = written else {
+            transaction.rollback().await?;
+            return written;
+        };
+        if let Some(commit) = commit {
+            after(commit).await?;
+        }
+        if reach == Reach::Yes {
+            transaction.commit().await?;
+        } else {
+            transaction.rollback().await?;
+        }
+        Ok((reach, waited))
+    });
+
+    in_acme.await
+}
+
+/// A writer of `acme` inside a transaction of the application: it writes a ticket, waits for
+/// `ready`, then writes an item in a savepoint and holds last there. The savepoint rolls back unless
+/// the hold gives `Yes`. The application's transaction tells `held`, and commits after `commit`.
+async fn joined_writer(
+    ready: impl Future<Output = laravel::Result<()>>,
+    held: Option<&Notify>,
+    commit: Option<&Notify>,
+) -> Written {
+    let in_acme = run(tenant_id("acme"), || async {
+        let mut application = db::begin().await?;
+        let written = application
+            .scope(async |application| {
+                create!(Ticket { subject: "joined" }).await?;
+                ready.await?;
+                let mut savepoint = application.begin().await?;
+                let held = savepoint
+                    .scope(async |_| {
+                        write(Writes::Item).await?;
+                        let started = Instant::now();
+                        let reach = hold().await.map_err(failed)?;
+                        Ok((reach, started.elapsed()))
+                    })
+                    .await?;
+                if held.0 == Reach::Yes {
+                    savepoint.commit().await?;
+                } else {
+                    savepoint.rollback().await?;
+                }
+                Ok(held)
+            })
+            .await;
+        if let Some(held) = held {
+            held.notify_one();
+        }
+        if let Some(commit) = commit {
+            after(commit).await?;
+        }
+        let held = match written {
+            Ok(held) => held,
+            Err(error) => {
+                application.rollback().await?;
+                return Err(error);
+            }
+        };
+        application.commit().await?;
+        Ok(held)
+    });
+
+    in_acme.await
+}
+
+fn failed(error: String) -> laravel::Error {
+    laravel::Error::new(500, std::io::Error::other(error))
+}
+
+/// `acme` with a ticket, a reply, an item, and an order, and `globex` with the same, beside it.
+async fn acme_and_globex() -> laravel::Result<()> {
+    for id in ["acme", "globex"] {
+        tenants::create().id(tenant_id(id)).await?;
+        run(tenant_id(id), || async {
+            common::write_ticket().await?;
+            let item = values! { tenant_id: id, body: id };
+            db::table("items").insert(item).await?;
+            Ok(())
+        })
+        .await?;
+        let order = values! { tenant_id: id, total: 1 };
+        central(|| db::table("orders").insert(order)).await?;
+    }
+    Ok(())
+}
+
+/// The rows of `acme` that stay, in each table that holds them, and the rows of `globex`.
+async fn rows_of_acme_and_globex() -> laravel::Result<[u64; 2]> {
+    let mut rows = [0, 0];
+    for (at, id) in ["acme", "globex"].into_iter().enumerate() {
+        for (table, column) in [
+            ("tickets", "tenant_id"),
+            ("replies", "tenant_id"),
+            ("items", "tenant_id"),
+            ("orders", "tenant_id"),
+            ("domains", "tenant_id"),
+            ("tenant_gates", "id"),
+            ("tenants", "id"),
+        ] {
+            let of_the_tenant = central(|| db::table(table).filter(col(column).eq(id)).count());
+            rows[at] += of_the_tenant.await?;
+        }
+    }
+    Ok(rows)
+}
+
+/// A connection of its own to the application's database, as the work of another process has.
+fn other_work() -> laravel::Result<db::Connection> {
+    let mut config = db::default_connection()?.configuration().clone();
+    config.max_connections = 1;
+
+    db::manager().connect(config)
+}
+
+/// Other work that holds the item of `acme` until it commits. A delete of `acme` waits there, at
+/// the first table that it deletes after it locks the gate and the row of `acme`.
+async fn hold_the_item_of_acme(work: &db::Connection) -> laravel::Result<db::Transaction<'static>> {
+    let mut held = work.begin().await?;
+    let item = "SELECT id FROM items WHERE tenant_id = 'acme' FOR UPDATE";
+    central(|| held.query(item).select()).await?;
+    Ok(held)
+}
+
+/// Tells when a statement that `at` picks reaches the database.
+fn at(at: fn(&str) -> bool) -> Arc<Notify> {
+    let reached = Arc::new(Notify::new());
+    db::manager().before_executing({
+        let reached = Arc::clone(&reached);
+        move |query| {
+            if at(&query.sql.to_ascii_lowercase()) {
+                reached.notify_one();
+            }
+            Ok(())
+        }
+    });
+    reached
+}
+
+/// Waits for `notify`, and fails after 20 seconds, so that a test that fails ends.
+async fn after(notify: &Notify) -> laravel::Result<()> {
+    tokio::time::timeout(Duration::from_secs(20), notify.notified())
+        .await
+        .map_err(|_| failed("the other work never got there".to_owned()))
+}
+
+/// Waits until the statement reached the database, and a while longer, so that it waits for its
+/// lock there.
+async fn waits_at(reached: &Notify) -> laravel::Result<()> {
+    tokio::time::timeout(Duration::from_secs(10), reached.notified())
+        .await
+        .map_err(|_| failed("the statement never ran".to_owned()))?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    Ok(())
+}
+
+fn deletes_the_items(sql: &str) -> bool {
+    sql.starts_with("delete") && sql.contains("items")
+}
+
+fn deletes_the_orders(sql: &str) -> bool {
+    sql.starts_with("delete") && sql.contains("orders")
+}
+
+/// The first lock of a delete: on PostgreSQL its advisory lock, and elsewhere its lock of the
+/// gate.
+fn locks_the_gate(sql: &str) -> bool {
+    let gate =
+        sql.starts_with("select") && sql.contains("tenant_gates") && sql.contains("for update");
+    gate || sql.contains("pg_advisory_xact_lock(")
+}
+
+/// A statement of a delete that waits for a writer that holds: its lock of the gate, or on MySQL
+/// and MariaDB the update that takes the tenant down, which waits for the share lock of a foreign
+/// key on the tenant's row.
+fn waits_for_the_writer(sql: &str) -> bool {
+    let down = sql.starts_with("update") && sql.contains("tenants") && sql.contains("down");
+    down || locks_the_gate(sql)
+}
+
+/// The statement of a delete that waits for the share lock of a ticket's foreign key on the
+/// tenant's row: on PostgreSQL the lock of the row, after the gate, and on MySQL and MariaDB the
+/// update that takes the tenant down, before the gate.
+fn waits_for_the_tickets_key(sql: &str) -> bool {
+    let row = sql.starts_with("select") && sql.contains("tenants") && sql.contains("for update");
+    let down = sql.starts_with("update") && sql.contains("tenants") && sql.contains("down");
+    down || row && !sql.contains("tenant_gates")
+}
+
+/// Counts the runs of each delete's transaction: each run locks the tenant's gate first.
+fn runs_of_the_delete() -> Arc<AtomicUsize> {
+    let runs = Arc::new(AtomicUsize::new(0));
+    db::manager().before_executing({
+        let runs = Arc::clone(&runs);
+        move |query| {
+            let builder_quotes_it = ["`tenant_gates`", "\"tenant_gates\""];
+            let gate = builder_quotes_it
+                .iter()
+                .any(|gate| query.sql.contains(gate));
+            let lock = query.sql.starts_with("select") && !query.sql.contains("limit");
+            if gate && lock && query.sql.contains("generation") {
+                runs.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    });
+    runs
+}
+
+const AT_ONCE: Duration = Duration::from_secs(1);
 
 /// An application of the release before has tenants and no `tenant_gates`. Its `migrate` creates
 /// the table and gives each tenant its gate, with the generation of its row, or none.
@@ -573,5 +937,718 @@ async fn list_gives_an_error_without_the_tenants_table(_app: Application) -> lar
     let error = listed(None, 5).await.unwrap_err();
 
     assert!(error.contains("no `tenants` table"), "{error}");
+    Ok(())
+}
+
+/// A delete in flight holds the gate. A hold then gives `Later` at once, and a hold of work that
+/// entered the tenant before its delete gives `Gone` after it, as does one of work that entered
+/// the tenant that a create replaced.
+#[laravel::test]
+async fn hold_gives_yes_later_and_gone_at_each_level() -> laravel::Result<()> {
+    at_each_level(
+        [
+            Deployment::new("hold_levels_df"),
+            Deployment::new("hold_levels_rc"),
+            Deployment::new("hold_levels_rr"),
+            Deployment::new("hold_levels_si"),
+        ],
+        async |deployment, level| {
+            acme_and_globex().await?;
+            let (reach, _) = writer(Writes::TicketAndItem, None, None).await?;
+            assert_eq!(reach, Reach::Yes, "{level:?}");
+
+            let acme = tenant_id("acme");
+            let entered_before = run(&acme, || async {
+                if deployment.server.is_some() {
+                    let work = other_work()?;
+                    let item = hold_the_item_of_acme(&work).await?;
+                    let deleting = at(deletes_the_items);
+                    let during = async {
+                        waits_at(&deleting).await?;
+                        let written = writer(Writes::Nothing, None, None).await;
+                        item.commit().await?;
+                        written
+                    };
+                    let (deleted, written) = tokio::join!(tenants::delete(&acme), during);
+                    work.close().await;
+                    deleted?;
+                    let (reach, waited) = written?;
+                    assert_eq!(reach, Reach::Later, "{level:?}");
+                    assert!(waited < AT_ONCE, "{waited:?} at {level:?}");
+                } else {
+                    tenants::delete(&acme).await?;
+                }
+                let (gone, _) = writer(Writes::Item, None, None).await?;
+                tenants::create().id(&acme).await?;
+                let (replaced, _) = writer(Writes::Item, None, None).await?;
+                Ok((gone, replaced))
+            });
+
+            assert_eq!(
+                entered_before.await?,
+                (Reach::Gone, Reach::Gone),
+                "{level:?}"
+            );
+            assert_eq!(writer(Writes::Item, None, None).await?.0, Reach::Yes);
+            let items = central(|| {
+                db::table("items")
+                    .filter(col("tenant_id").eq("acme"))
+                    .count()
+            });
+            assert_eq!(items.await?, 1, "{level:?}");
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// The hold takes no lock that other work holds, or that a delete waits for. An open update of
+/// the tenant's row doesn't make it wait, nor does a delete that waits for another writer's hold.
+#[laravel::test]
+async fn hold_never_waits_for_a_row_lock() -> laravel::Result<()> {
+    at_each_level(
+        [
+            Deployment::new("hold_waits_df"),
+            Deployment::new("hold_waits_rc"),
+            Deployment::new("hold_waits_rr"),
+            Deployment::new("hold_waits_si"),
+        ],
+        async |deployment, level| {
+            if deployment.server.is_none() {
+                return Ok(());
+            }
+            acme_and_globex().await?;
+            let work = other_work()?;
+            let mut update = work.begin().await?;
+            let busy = "UPDATE tenants SET down = down WHERE id = 'acme'";
+            central(|| update.query(busy).statement()).await?;
+            let (reach, waited) = writer(Writes::Item, None, None).await?;
+            update.rollback().await?;
+            assert_eq!(reach, Reach::Yes, "{level:?}");
+            assert!(waited < AT_ONCE, "{waited:?} at {level:?}");
+
+            let (held, commit) = (Notify::new(), Notify::new());
+            let locking = at(locks_the_gate);
+            let delete = async {
+                after(&held).await?;
+                tenants::delete(tenant_id("acme")).await
+            };
+            let while_the_delete_waits = async {
+                let written = match waits_at(&locking).await {
+                    Ok(()) => writer(Writes::Nothing, None, None).await,
+                    Err(error) => Err(error),
+                };
+                commit.notify_one();
+                written
+            };
+            let first = writer(Writes::Item, Some(&held), Some(&commit));
+            let (first, deleted, second) = tokio::join!(first, delete, while_the_delete_waits);
+            work.close().await;
+
+            assert_eq!(first?.0, Reach::Yes, "{level:?}");
+            deleted?;
+            let (reach, waited) = second?;
+            assert_eq!(reach, Reach::Later, "{level:?}");
+            assert!(waited < AT_ONCE, "{waited:?} at {level:?}");
+            assert_eq!(rows_of_acme_and_globex().await?, [0, 6], "{level:?}");
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// A tenant's row without a gate, which only a change by hand leaves, gives `Later`. When other
+/// work holds that row, the hold doesn't wait for it, and reports nothing.
+#[laravel::test]
+async fn hold_doesnt_wait_for_a_locked_row_of_a_tenant_without_a_gate() -> laravel::Result<()> {
+    at_each_level(
+        [
+            Deployment::new("hold_ungated_df"),
+            Deployment::new("hold_ungated_rc"),
+            Deployment::new("hold_ungated_rr"),
+            Deployment::new("hold_ungated_si"),
+        ],
+        async |deployment, level| {
+            if deployment.server.is_none() {
+                return Ok(());
+            }
+            let by_hand = values! { id: "acme", data: &json!({}) };
+            central(|| db::table("tenants").insert(by_hand)).await?;
+            let work = other_work()?;
+            let mut update = work.begin().await?;
+            let busy = "UPDATE tenants SET down = down WHERE id = 'acme'";
+            central(|| update.query(busy).statement()).await?;
+
+            let (reach, waited) = writer(Writes::Item, None, None).await?;
+            update.rollback().await?;
+            work.close().await;
+
+            assert_eq!(reach, Reach::Later, "{level:?}");
+            assert!(waited < AT_ONCE, "{waited:?} at {level:?}");
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// A writer holds last against a delete in each order. It commits before the delete locks the
+/// gate, and the delete removes its rows. It holds while the delete holds the gate, gets `Later`,
+/// and rolls back. Or the delete comes after the hold, waits for the writer's commit, and then
+/// removes its rows. No row of `acme` stays, and the delete runs once, without a deadlock.
+#[laravel::test]
+async fn a_writer_that_holds_last_against_a_delete_in_each_order_leaves_no_row()
+-> laravel::Result<()> {
+    at_each_level(
+        [
+            Deployment::new("writer_orders_df"),
+            Deployment::new("writer_orders_rc"),
+            Deployment::new("writer_orders_rr"),
+            Deployment::new("writer_orders_si"),
+        ],
+        async |deployment, level| {
+            let acme = tenant_id("acme");
+            acme_and_globex().await?;
+            let runs = runs_of_the_delete();
+            let (reach, _) = writer(Writes::TicketAndItem, None, None).await?;
+            assert_eq!(reach, Reach::Yes);
+            tenants::delete(&acme).await?;
+            assert_eq!(
+                rows_of_acme_and_globex().await?,
+                [0, 6],
+                "before, at {level:?}"
+            );
+
+            if deployment.server.is_some() {
+                acme_and_acme_only().await?;
+                let work = other_work()?;
+                let item = hold_the_item_of_acme(&work).await?;
+                let deleting = at(deletes_the_items);
+                let during = async {
+                    waits_at(&deleting).await?;
+                    let written = writer(Writes::Reply, None, None).await;
+                    item.commit().await?;
+                    written
+                };
+                let (deleted, written) = tokio::join!(tenants::delete(&acme), during);
+                work.close().await;
+                deleted?;
+                assert_eq!(written?.0, Reach::Later, "{level:?}");
+                assert_eq!(
+                    rows_of_acme_and_globex().await?,
+                    [0, 6],
+                    "during, at {level:?}"
+                );
+            }
+
+            acme_and_acme_only().await?;
+            let (held, commit) = (Notify::new(), Notify::new());
+            let locking = at(waits_for_the_writer);
+            let delete = async {
+                after(&held).await?;
+                tenants::delete(&acme).await
+            };
+            let finished = AtomicBool::new(false);
+            let delete = async {
+                let deleted = delete.await;
+                finished.store(true, Ordering::SeqCst);
+                deleted
+            };
+            let then_commit = async {
+                let waited = if deployment.server.is_some() {
+                    waits_at(&locking).await
+                } else {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    Ok(())
+                };
+                let waited_for_the_writer = !finished.load(Ordering::SeqCst);
+                commit.notify_one();
+                waited?;
+                assert!(waited_for_the_writer, "the delete didn't wait");
+                Ok::<(), laravel::Error>(())
+            };
+            let writes = writer(Writes::TicketAndItem, Some(&held), Some(&commit));
+            let (written, deleted, released) = tokio::join!(writes, delete, then_commit);
+            released?;
+            assert_eq!(written?.0, Reach::Yes, "{level:?}");
+            deleted?;
+            assert_eq!(
+                rows_of_acme_and_globex().await?,
+                [0, 6],
+                "after, at {level:?}"
+            );
+            let runs = runs.load(Ordering::SeqCst);
+            if deployment.server.is_some() {
+                assert_eq!(runs, 3, "each delete runs once, at {level:?}");
+            } else {
+                assert!(runs >= 2, "{runs} runs");
+            }
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// `acme` again, with the rows of `acme_and_globex`.
+async fn acme_and_acme_only() -> laravel::Result<()> {
+    tenants::create().id(tenant_id("acme")).await?;
+    run(tenant_id("acme"), || async {
+        common::write_ticket().await?;
+        let item = values! { tenant_id: "acme", body: "acme" };
+        db::table("items").insert(item).await?;
+        Ok(())
+    })
+    .await?;
+    let order = values! { tenant_id: "acme", total: 1 };
+    central(|| db::table("orders").insert(order))
+        .await
+        .map(drop)
+}
+
+/// A writer locks the tenant's order first, as a package does with a table that it marks as
+/// locked first. The delete deletes the orders right after it locks the gate, so it waits for the
+/// writer there, and holds nothing else of the tenant. The writer's ticket, whose foreign key
+/// reads the tenant's row, doesn't wait for the delete, and its hold gives `Later`. Were the
+/// orders deleted after the row's lock, the two would deadlock.
+#[laravel::test]
+async fn a_writer_that_locks_a_marked_row_first_against_a_delete_never_deadlocks()
+-> laravel::Result<()> {
+    at_each_level(
+        [
+            Deployment::new("marked_first_df"),
+            Deployment::new("marked_first_rc"),
+            Deployment::new("marked_first_rr"),
+            Deployment::new("marked_first_si"),
+        ],
+        async |deployment, level| {
+            if deployment.server.is_none() {
+                return Ok(());
+            }
+            acme_and_globex().await?;
+            let runs = runs_of_the_delete();
+            let (locked, deleting) = (Notify::new(), at(deletes_the_orders));
+            let writes = run(tenant_id("acme"), || async {
+                let mut transaction = db::begin().await?;
+                let written = transaction
+                    .scope(async |_| {
+                        let order = "SELECT id FROM orders WHERE tenant_id = 'acme' FOR UPDATE";
+                        db::default_connection()?.query(order).select().await?;
+                        locked.notify_one();
+                        waits_at(&deleting).await?;
+                        create!(Ticket { subject: "late" }).await?;
+                        let started = Instant::now();
+                        let reach = hold().await.map_err(failed)?;
+                        Ok((reach, started.elapsed()))
+                    })
+                    .await;
+                transaction.rollback().await?;
+                written
+            });
+            let delete = async {
+                after(&locked).await?;
+                tenants::delete(tenant_id("acme")).await
+            };
+
+            let (written, deleted) = tokio::join!(writes, delete);
+
+            let (reach, waited) = written?;
+            assert_eq!(reach, Reach::Later, "{level:?}");
+            assert!(waited < AT_ONCE, "{waited:?} at {level:?}");
+            deleted?;
+            assert_eq!(runs.load(Ordering::SeqCst), 1, "{level:?}");
+            assert_eq!(rows_of_acme_and_globex().await?, [0, 6], "{level:?}");
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// A writer inside a transaction of the application holds in a savepoint. A delete comes while
+/// the transaction holds the tenant's row through a ticket's foreign key. On PostgreSQL it locks
+/// the gate and waits for the row, so the writer's hold gives `Later`, and its savepoint rolls
+/// back. On MySQL and MariaDB it waits for the row before the gate, so the hold gives `Yes`. Either
+/// way, the delete removes what the application commits. A delete that comes after a hold that gave
+/// `Yes` waits for the application's commit, and removes the item too.
+#[laravel::test]
+async fn a_joined_writer_against_a_delete_leaves_no_row() -> laravel::Result<()> {
+    at_each_level(
+        [
+            Deployment::new("joined_writer_df"),
+            Deployment::new("joined_writer_rc"),
+            Deployment::new("joined_writer_rr"),
+            Deployment::new("joined_writer_si"),
+        ],
+        async |deployment, level| {
+            acme_and_globex().await?;
+            let runs = runs_of_the_delete();
+            if deployment.server.is_some() {
+                let (wrote, locking) = (Notify::new(), at(waits_for_the_tickets_key));
+                let ready = async {
+                    wrote.notify_one();
+                    waits_at(&locking).await
+                };
+                let delete = async {
+                    after(&wrote).await?;
+                    tenants::delete(tenant_id("acme")).await
+                };
+                let (written, deleted) = tokio::join!(joined_writer(ready, None, None), delete);
+                let (reach, waited) = written?;
+                let first_waits_at_the_gate = engine(deployment) == Some("postgres");
+                let expected = if first_waits_at_the_gate {
+                    Reach::Later
+                } else {
+                    Reach::Yes
+                };
+                assert_eq!(reach, expected, "{level:?}");
+                assert!(waited < AT_ONCE, "{waited:?} at {level:?}");
+                deleted?;
+                assert_eq!(
+                    rows_of_acme_and_globex().await?,
+                    [0, 6],
+                    "during, at {level:?}"
+                );
+                acme_and_acme_only().await?;
+            }
+
+            let (held, commit, locking) = (Notify::new(), Notify::new(), at(waits_for_the_writer));
+            let delete = async {
+                after(&held).await?;
+                tenants::delete(tenant_id("acme")).await
+            };
+            let then_commit = async {
+                let waited = if deployment.server.is_some() {
+                    waits_at(&locking).await
+                } else {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    Ok(())
+                };
+                commit.notify_one();
+                waited
+            };
+            let writes = joined_writer(async { Ok(()) }, Some(&held), Some(&commit));
+            let (written, deleted, released) = tokio::join!(writes, delete, then_commit);
+            released?;
+            assert_eq!(written?.0, Reach::Yes, "{level:?}");
+            deleted?;
+            assert_eq!(
+                rows_of_acme_and_globex().await?,
+                [0, 6],
+                "after, at {level:?}"
+            );
+            let runs = runs.load(Ordering::SeqCst);
+            if deployment.server.is_some() {
+                assert_eq!(runs, 2, "each delete runs once, at {level:?}");
+            } else {
+                assert!(runs >= 1, "{runs} runs");
+            }
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// On PostgreSQL, a delete inside a transaction at REPEATABLE READ refuses before it changes
+/// anything: the tenant stays up, with each of its rows, even when the transaction commits. At
+/// READ COMMITTED it deletes the tenant. MySQL, MariaDB, and SQLite delete at any level, because
+/// each statement of the delete reads the latest rows.
+#[laravel::test]
+async fn a_joined_delete_at_repeatable_read_returns_delete_needs_read_committed_on_postgres()
+-> laravel::Result<()> {
+    at_each_level(
+        [
+            Deployment::new("joined_delete_df"),
+            Deployment::new("joined_delete_rc"),
+            Deployment::new("joined_delete_rr"),
+            Deployment::new("joined_delete_si"),
+        ],
+        async |deployment, level| {
+            acme_and_globex().await?;
+            let postgres = engine(deployment) == Some("postgres");
+
+            let deleted =
+                central(|| db::transaction(async |_| Ok(tenants::delete(tenant_id("acme")).await)));
+            let deleted = deleted.await?;
+
+            let refused = postgres && level != Level::ReadCommitted;
+            if !refused {
+                deleted?;
+                assert_eq!(rows_of_acme_and_globex().await?, [0, 6], "{level:?}");
+                return Ok(());
+            }
+            let error = deleted.unwrap_err();
+            match error.downcast_ref() {
+                Some(Error::DeleteNeedsReadCommitted { id, level }) => {
+                    assert_eq!((id.as_str(), level.as_str()), ("acme", "REPEATABLE READ"));
+                }
+                _ => panic!("{error:#}"),
+            }
+            let acme = tenants::find(tenant_id("acme")).await?.expect("acme stays");
+            assert!(!acme.down);
+            assert_eq!(rows_of_acme_and_globex().await?, [6, 6]);
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// Writers inside transactions of the application keep their share of the gate until they
+/// commit, and new ones start all the time. On PostgreSQL, a waiting `FOR UPDATE` lets new shares
+/// in ahead of it. The delete's advisory lock makes each new hold give `Later` while the delete
+/// waits, so the delete waits only for the writers already in flight.
+#[laravel::test]
+async fn a_delete_waits_at_most_for_the_longest_joined_writer_in_flight() -> laravel::Result<()> {
+    let deployment = Deployment::new("starving");
+    let test = async |_| {
+        if deployment.server.is_none() {
+            return Ok(());
+        }
+        acme_and_globex().await?;
+        let open = Duration::from_millis(200);
+        let until = Instant::now() + Duration::from_secs(8);
+        let writer = async |starts: u64| {
+            tokio::time::sleep(Duration::from_millis(50 * starts)).await;
+            let mut held = 0;
+            while Instant::now() < until {
+                let write = run(tenant_id("acme"), || async {
+                    let mut transaction = db::begin().await?;
+                    let reach = transaction
+                        .scope(async |_| hold().await.map_err(failed))
+                        .await;
+                    if reach.as_ref().is_ok_and(|reach| *reach == Reach::Yes) {
+                        tokio::time::sleep(open).await;
+                        transaction.commit().await?;
+                    } else {
+                        transaction.rollback().await?;
+                    }
+                    reach
+                });
+                match write.await? {
+                    Reach::Yes => held += 1,
+                    _ => return Ok::<u32, laravel::Error>(held),
+                }
+            }
+            Ok(held)
+        };
+        let delete = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let started = Instant::now();
+            tenants::delete(tenant_id("acme")).await?;
+            Ok::<_, laravel::Error>(started.elapsed())
+        };
+
+        let (one, two, three, four, waited) =
+            tokio::join!(writer(0), writer(1), writer(2), writer(3), delete);
+
+        let held = one? + two? + three? + four?;
+        assert!(held > 8, "{held} holds");
+        let waited = waited?;
+        assert!(waited < open + Duration::from_millis(1500), "{waited:?}");
+        assert_eq!(rows_of_acme_and_globex().await?, [0, 6]);
+        Ok(())
+    };
+
+    deployment.run(deployed(&deployment), test).await
+}
+
+/// A transaction whose snapshot is older than the delete of its tenant holds after the delete.
+/// PostgreSQL at REPEATABLE READ fails the hold with a serialization failure, 40001, and MariaDB
+/// with snapshot isolation fails it with error 1020. The hold gives the server's error. At READ
+/// COMMITTED, and on MySQL, it reads the latest rows, and gives `Gone`.
+#[laravel::test]
+async fn hold_gives_the_servers_error_for_a_snapshot_older_than_the_delete() -> laravel::Result<()>
+{
+    at_each_level(
+        [
+            Deployment::new("old_snapshot_df"),
+            Deployment::new("old_snapshot_rc"),
+            Deployment::new("old_snapshot_rr"),
+            Deployment::new("old_snapshot_si"),
+        ],
+        async |deployment, level| {
+            if deployment.server.is_none() {
+                return Ok(());
+            }
+            acme_and_globex().await?;
+            let (read, deleted) = (Notify::new(), Notify::new());
+            let writes = run(tenant_id("acme"), || async {
+                let mut transaction = db::begin().await?;
+                let held = transaction
+                    .scope(async |_| {
+                        let snapshot = "SELECT COUNT(*) FROM tenant_gates";
+                        db::default_connection()?
+                            .query(snapshot)
+                            .scalar::<i64>()
+                            .await?;
+                        read.notify_one();
+                        after(&deleted).await?;
+                        Ok(hold().await)
+                    })
+                    .await;
+                transaction.rollback().await?;
+                held
+            });
+            let delete = async {
+                after(&read).await?;
+                let done = tenants::delete(tenant_id("acme")).await;
+                deleted.notify_one();
+                done
+            };
+
+            let (held, done) = tokio::join!(writes, delete);
+            done?;
+
+            let held = held?;
+            match (engine(deployment), level) {
+                (Some("postgres"), Level::RepeatableRead) => {
+                    let error = held.unwrap_err();
+                    assert!(error.contains("could not serialize"), "{error}");
+                }
+                (Some("mariadb"), Level::Snapshot) => {
+                    let error = held.unwrap_err();
+                    assert!(error.contains("Record has changed"), "{error}");
+                }
+                _ => assert_eq!(held, Ok(Reach::Gone), "{level:?}"),
+            }
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// SQLite takes one write at a time, and a delete waits for a transaction that writes as long as
+/// `busy_timeout`. Past it, the delete fails with `SQLITE_BUSY`, and runs again.
+#[laravel::test]
+async fn a_delete_during_a_transaction_that_holds_the_write_lock_past_the_busy_timeout_runs_again()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("busy");
+    if deployment.server.is_some() {
+        return Ok(());
+    }
+    let central = deployment.url(&deployment.central());
+    let short = central.replace("busy_timeout=60000", "busy_timeout=1000");
+    assert_ne!(short, central);
+    let provider = TenantryServiceProvider::new()
+        .identify(by::domain())
+        .tenant_model::<Ticket>()
+        .tenant_table("replies")
+        .tenant_table("items");
+    let app = deployment
+        .configure()
+        .with_migrations(ticket_migrations())
+        .with_migrations(gate_migrations())
+        .with_config(move |config, _| {
+            let short = laravel::config::database::ConnectionConfig::new(short.clone());
+            config.database.add_connection("app", short);
+        })
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .create();
+    let test = async |_| {
+        acme_and_globex().await?;
+        let (held, commit) = (Notify::new(), Notify::new());
+        let delete_then_commit = async {
+            after(&held).await?;
+            let then_commit = async {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                commit.notify_one();
+            };
+            tokio::join!(tenants::delete(tenant_id("acme")), then_commit).0
+        };
+        let writes = writer(Writes::TicketAndItem, Some(&held), Some(&commit));
+
+        let (written, deleted) = tokio::join!(writes, delete_then_commit);
+
+        assert_eq!(written?.0, Reach::Yes);
+        deleted?;
+        assert_eq!(rows_of_acme_and_globex().await?, [0, 6]);
+        Ok(())
+    };
+
+    deployment.run(app, test).await
+}
+
+/// `in_one_database`, whose provider names `orders` too, as an application does that names a table
+/// of a package.
+fn naming_the_orders() -> Application {
+    let provider = TenantryServiceProvider::new()
+        .identify(by::domain())
+        .tenant_model::<Ticket>()
+        .tenant_table("replies")
+        .tenant_table("orders");
+    common::configure()
+        .with_migrations(ticket_migrations())
+        .with_migrations(gate_migrations())
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .refresh_database()
+        .create()
+}
+
+/// Each statement of a delete of `acme` that locks or deletes a row: `gate`, `row`, or the
+/// table that it deletes from.
+async fn steps_of_a_delete() -> laravel::Result<Vec<String>> {
+    tenants::create().id(tenant_id("acme")).await?;
+    let order = values! { tenant_id: "acme", total: 1 };
+    central(|| db::table("orders").insert(order)).await?;
+    let statements = statements();
+
+    tenants::delete(tenant_id("acme")).await?;
+
+    let statements = statements.lock().unwrap().clone();
+    let steps = statements.iter().filter_map(|sql| {
+        let sql = sql.to_ascii_lowercase();
+        let mut words = sql.split_whitespace();
+        words.find(|word| *word == "from")?;
+        let table = words.next()?.trim_matches(['"', '`']).to_owned();
+        if sql.starts_with("delete") {
+            return Some(table);
+        }
+        let gate = table == "tenant_gates" && sql.contains("generation");
+        let row = table == "tenants" && !sql.contains("join");
+        match (sql.starts_with("select"), gate, row) {
+            (true, true, _) => Some("gate".to_owned()),
+            (true, _, true) => Some("row".to_owned()),
+            _ => None,
+        }
+    });
+    Ok(steps.collect())
+}
+
+const THE_MARKED_TABLES_RIGHT_AFTER_THE_GATE: [&str; 9] = [
+    "gate",
+    "orders",
+    "row",
+    "replies",
+    "tickets",
+    "domains",
+    "tenant_impersonations",
+    "tenant_gates",
+    "tenants",
+];
+
+/// The delete locks the gate, deletes the rows of each table marked as locked first, and only
+/// then locks the tenant's row and deletes the rest.
+#[laravel::test(app = in_one_database)]
+async fn a_delete_deletes_the_marked_tables_right_after_it_locks_the_gate(
+    _app: Application,
+) -> laravel::Result<()> {
+    assert_eq!(
+        steps_of_a_delete().await?,
+        THE_MARKED_TABLES_RIGHT_AFTER_THE_GATE
+    );
+    Ok(())
+}
+
+/// A package's table that the application names too keeps its mark, read by its name, and its
+/// place in the delete.
+#[laravel::test(app = naming_the_orders)]
+async fn an_application_that_names_a_marked_table_doesnt_lose_the_mark(
+    _app: Application,
+) -> laravel::Result<()> {
+    assert_eq!(
+        steps_of_a_delete().await?,
+        THE_MARKED_TABLES_RIGHT_AFTER_THE_GATE
+    );
     Ok(())
 }

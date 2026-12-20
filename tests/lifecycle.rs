@@ -61,6 +61,16 @@ const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
         "One migration and its row in the `RunMigrations` step, inside the locks of the database.",
     ),
     (
+        "registry::at_read_committed_on_postgres",
+        "On PostgreSQL, reads the level of the transaction that the delete joins, before the delete \
+         changes anything, and changes nothing.",
+    ),
+    (
+        "registry::again_while_sqlite_is_busy",
+        "Runs `registry::set_down` of the `Down` step again while SQLite is busy. A busy run \
+         writes nothing, so the step is one step.",
+    ),
+    (
         "registry::delete_files",
         "Deletes the tenant's files, which the model doesn't keep.",
     ),
@@ -174,9 +184,10 @@ const AWAITS: &[(&str, &[&str])] = &[
         "registry::delete",
         &[
             "known",
+            "central(at_read_committed_on_postgres)",
             "delete_files",
             "central(remove)",
-            "central(destroy(set_down))",
+            "central(destroy(again_while_sqlite_is_busy(set_down)))",
             "dispatch",
         ],
     ),
@@ -198,6 +209,11 @@ const AWAITS: &[(&str, &[&str])] = &[
         "registry::remove",
         &[
             "transaction",
+            "statement",
+            "statement",
+            "get",
+            "exists",
+            "delete_rows",
             "value",
             "delete_rows",
             "delete_by_the_tenant_column",
@@ -318,13 +334,16 @@ enum Step {
     /// with them.
     Drop,
     /// `registry::remove`: removes the tenant's rows of each tenant table that its connection has,
-    /// with `registry::delete_rows`, then the gate and the row, in one transaction. A tenant table that its
-    /// connection doesn't have holds no rows there, and the step skips it: with a database for
-    /// each tenant, such a table is in the tenant's database, and goes with the `Drop` step. A
+    /// with `registry::delete_rows`, then the gate and the row, in one transaction. A tenant table
+    /// that its connection doesn't have holds no rows there, and the step skips it: with a database
+    /// for each tenant, such a table is in the tenant's database, and goes with the `Drop` step. A
     /// tenant table on another connection loses its rows in a statement of its own, so the model
-    /// has the tenant tables of the application's connection. First, the transaction locks the
-    /// row and reads its generation, and with a database for each tenant, `database::deleted`
-    /// keeps it in the process. On MySQL and MariaDB, the transaction runs at READ COMMITTED, on a
+    /// has the tenant tables of the application's connection. First, the transaction sets READ
+    /// COMMITTED and takes the tenant's advisory lock on PostgreSQL, then locks the gate and reads
+    /// its generation, and with a database for each tenant, `database::deleted` keeps it in the
+    /// process. A tenant without a gate fails the step, and an ID without a tenant removes
+    /// nothing. Then it deletes the rows of the tables marked as locked first, locks the row, and
+    /// deletes the rows of the other tables. On MySQL and MariaDB, the transaction runs at READ COMMITTED, on a
     /// connection of its own that closes after it. Work of the tenant that writes a row with a
     /// foreign key to the tenant's row waits for the lock. Work of the tenant that writes a row
     /// that a foreign key of a tenant table refers to can make a statement of the transaction

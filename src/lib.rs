@@ -617,6 +617,22 @@ pub enum Error {
          tenant's rows, just before its commit, on the connection that wrote them"
     )]
     HoldOutsideATransaction,
+    /// On PostgreSQL, [`tenants::delete`] ran inside a transaction at another level than READ
+    /// COMMITTED. At REPEATABLE READ, its deletes would read the tenant's rows as they were before
+    /// its wait for the gate, and miss what work of the tenant committed during that wait. It
+    /// refuses before it changes anything.
+    #[error(
+        "the delete of the tenant `{id}` runs inside a transaction at {level}; on PostgreSQL it runs at READ \
+         COMMITTED, so that each of its deletes sees what work of the tenant committed while it waited. Call \
+         `delete` outside the transaction, or begin the transaction at READ COMMITTED."
+    )]
+    #[status(409)]
+    DeleteNeedsReadCommitted {
+        /// The ID of the tenant.
+        id: TenantId,
+        /// The level of the transaction, such as `REPEATABLE READ`.
+        level: String,
+    },
     /// A tenant has a row in `tenants` and no gate in `tenant_gates`. The migration that creates
     /// the table gives each tenant its gate, so only a change by hand leaves such a tenant.
     /// `redhaven_tenant::hold` reports it and gives `Later`, and [`tenants::delete`] returns it.

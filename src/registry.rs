@@ -380,6 +380,7 @@ pub(crate) struct TenantRows {
     join_keys: Vec<String>,
     connection: Option<&'static str>,
     takes: Option<fn(&TenantId) -> bool>,
+    locked_first: bool,
 }
 
 impl TenantRows {
@@ -394,10 +395,15 @@ impl TenantRows {
             join_keys: table.join_keys().to_vec(),
             connection,
             takes,
+            locked_first: false,
         }
     }
 
     pub(crate) fn with_the_tables_of_packages(named: Vec<Self>) -> Vec<Self> {
+        let marked: Vec<&str> = redhaven_tenant::tenant_tables()
+            .filter(|table| table.is_locked_first())
+            .map(redhaven_tenant::TenantTable::table)
+            .collect();
         let mut packages: Vec<(&str, &str)> = redhaven_tenant::tenant_tables()
             .map(|table| (table.table(), table.column()))
             .filter(|(table, _)| !named.iter().any(|row| row.table == *table))
@@ -411,11 +417,16 @@ impl TenantRows {
                 join_keys: Vec::new(),
                 connection: None,
                 takes: None,
+                locked_first: false,
             });
 
-        deleted_after_the_tables_of_the_application
+        let mut rows: Vec<Self> = deleted_after_the_tables_of_the_application
             .chain(named)
-            .collect()
+            .collect();
+        for row in &mut rows {
+            row.locked_first = marked.contains(&row.table.as_str());
+        }
+        rows
     }
 }
 
@@ -434,13 +445,16 @@ async fn delete_rows(
     central: &Connection,
     application: &str,
     id: &TenantId,
+    locked_first: bool,
 ) -> laravel::Result<()> {
     let config = laravel::config();
     let tables = config
         .get::<Tenancy>()
         .map_or(&[][..], |tenancy| &tenancy.rows);
     let named_last_refers_to_the_ones_before = tables.iter().rev();
-    for table in named_last_refers_to_the_ones_before {
+    let tables =
+        named_last_refers_to_the_ones_before.filter(|table| table.locked_first == locked_first);
+    for table in tables {
         let connection = match table.connection {
             Some(name) if name != application => db::connection(name)?,
             _ => central.clone(),
@@ -614,6 +628,7 @@ fn a_second_run_can_cure(error: &laravel::Error) -> bool {
         ErrorKind::Deadlock,
         ErrorKind::SerializationFailure,
         ErrorKind::ForeignKeyViolation,
+        ErrorKind::Busy,
     ];
     let record_has_changed_since_last_read = 1020;
 
@@ -623,39 +638,96 @@ fn a_second_run_can_cure(error: &laravel::Error) -> bool {
     })
 }
 
-async fn remove(id: &TenantId) -> laravel::Result<bool> {
-    let application = db::default_connection()?;
+fn joins_a_transaction(application: &Connection) -> bool {
     let a_test_keeps_the_connection_in_its_transaction =
         laravel::config().app.env == Environment::Testing;
-    let joins_a_transaction =
-        application.in_transaction() || a_test_keeps_the_connection_in_its_transaction;
+
+    application.in_transaction() || a_test_keeps_the_connection_in_its_transaction
+}
+
+async fn at_read_committed_on_postgres(id: &TenantId) -> laravel::Result<()> {
+    let application = db::default_connection()?;
+    if application.driver() != Driver::Postgres || !joins_a_transaction(&application) {
+        return Ok(());
+    }
+    let level = application.query("SELECT current_setting('transaction_isolation')");
+    let level = level.scalar::<String>().await?.unwrap_or_default();
+    if level == "read committed" {
+        return Ok(());
+    }
+
+    Err(Error::DeleteNeedsReadCommitted {
+        id: id.clone(),
+        level: level.to_ascii_uppercase(),
+    }
+    .into())
+}
+
+const EXCLUDES_EACH_HOLD_AND_EACH_DELETE_OF_THE_TENANT: &str =
+    "SELECT pg_advisory_xact_lock(hashtextextended($1, 1936028277))";
+
+async fn again_while_sqlite_is_busy<W>(work: impl Fn() -> W) -> laravel::Result<()>
+where
+    W: Future<Output = laravel::Result<()>>,
+{
+    let mut attempt = 1;
+    loop {
+        match work().await {
+            Err(error) if attempt < ATTEMPTS && is_busy(&error) => attempt += 1,
+            done => return done,
+        }
+    }
+}
+
+fn is_busy(error: &laravel::Error) -> bool {
+    let server = error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error);
+
+    server.is_some_and(|server| server.kind == ErrorKind::Busy)
+}
+
+async fn remove(id: &TenantId) -> laravel::Result<bool> {
+    let application = db::default_connection()?;
+    let joins_a_transaction = joins_a_transaction(&application);
     let (own, attempts) = if joins_a_transaction {
         (None, 1)
     } else {
         (of_its_own_at_read_committed(&application)?, ATTEMPTS)
     };
     let connection = own.clone().unwrap_or_else(|| application.clone());
+    let postgres = connection.driver() == Driver::Postgres;
     let mut attempt = 1;
     let removed = loop {
         let removed = connection
             .transaction(async |_| {
-                let row = || {
-                    connection
-                        .table("tenants")
-                        .filter(col("id").eq(id.as_str()))
+                let of_the_tenant =
+                    |table| connection.table(table).filter(col("id").eq(id.as_str()));
+                if postgres && !joins_a_transaction {
+                    let level = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
+                    connection.query(level).statement().await?;
+                }
+                if postgres {
+                    let lock = connection.query(EXCLUDES_EACH_HOLD_AND_EACH_DELETE_OF_THE_TENANT);
+                    lock.bind(id.as_str()).statement().await?;
+                }
+                let gate = of_the_tenant("tenant_gates").select(["generation"]);
+                let Some(gate) = gate.lock_for_update().get::<Gate>().await?.pop() else {
+                    if of_the_tenant("tenants").exists().await? {
+                        return Err(Error::NoGate { id: id.clone() }.into());
+                    }
+                    return Ok(None);
                 };
-                let generation = row()
-                    .lock_for_update()
-                    .value::<String>("generation")
-                    .await?;
-                delete_rows(&connection, application.name(), id).await?;
+                delete_rows(&connection, application.name(), id, true).await?;
+                let row = of_the_tenant("tenants").lock_for_update();
+                row.value::<String>("id").await?;
+                delete_rows(&connection, application.name(), id, false).await?;
                 for table in ["domains", "tenant_impersonations"] {
                     delete_by_the_tenant_column(&connection, table, "tenant_id", id).await?;
                 }
-                let gate = connection.table("tenant_gates");
-                gate.filter(col("id").eq(id.as_str())).delete().await?;
-                let removed = row().delete().await?;
-                Ok((removed > 0).then_some(generation))
+                of_the_tenant("tenant_gates").delete().await?;
+                of_the_tenant("tenants").delete().await?;
+                Ok(Some(gate.generation))
             })
             .await;
         match removed {
@@ -816,12 +888,14 @@ pub async fn delete(id: impl Into<TenantId>) -> laravel::Result<()> {
     let unlocked = database::Unlocked::here()?;
     let id = id.into();
     let tenant = known(id.clone()).await?;
+    central(|| at_read_committed_on_postgres(&id)).await?;
 
     let removed = async {
         delete_files(&id).await?;
         central(|| remove(&id)).await
     };
-    let destroyed = central(|| database::destroy(unlocked, &tenant, set_down(&id, true), removed));
+    let down = again_while_sqlite_is_busy(|| set_down(&id, true));
+    let destroyed = central(|| database::destroy(unlocked, &tenant, down, removed));
     if !Box::pin(destroyed).await? {
         return Err(Error::UnknownTenant { id: tenant.id }.into());
     }
@@ -1407,21 +1481,30 @@ async fn gate_on_postgres(connection: &Connection, id: &TenantId) -> laravel::Re
 }
 
 async fn without_a_gate(id: &TenantId, entered_a_tenant: bool) -> laravel::Result<Reach> {
-    let row = || {
-        db::table("tenants")
-            .filter(col("id").eq(id.as_str()))
-            .exists()
-    };
-    if central(row).await? {
-        laravel::report(Error::NoGate { id: id.clone() });
-        return Ok(Reach::Later);
+    let found = central(|| async {
+        let connection = db::default_connection()?;
+        let latest = match connection.driver() {
+            Driver::Postgres => "SELECT 1 FROM tenants WHERE id = $1",
+            Driver::MySql => "SELECT 1 FROM tenants WHERE id = ? FOR SHARE NOWAIT",
+            Driver::MariaDb => "SELECT 1 FROM tenants WHERE id = ? LOCK IN SHARE MODE NOWAIT",
+            Driver::Sqlite => "SELECT 1 FROM tenants WHERE id = ?",
+        };
+        connection
+            .query(latest)
+            .bind(id.as_str())
+            .select_one()
+            .await
+    });
+    match found.await {
+        Err(error) if is_locked(&error) => Ok(Reach::Later),
+        Err(error) => Err(error),
+        Ok(Some(_)) => {
+            laravel::report(Error::NoGate { id: id.clone() });
+            Ok(Reach::Later)
+        }
+        Ok(None) if entered_a_tenant => Ok(Reach::Gone),
+        Ok(None) => Ok(Reach::Yes),
     }
-
-    Ok(if entered_a_tenant {
-        Reach::Gone
-    } else {
-        Reach::Yes
-    })
 }
 
 fn connection() -> Option<String> {

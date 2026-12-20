@@ -319,6 +319,8 @@ async fn a_tenant_without_a_generation_keeps_its_keys(_app: Application) -> lara
     storage::fake("public")?;
     let earlier = values! { id: "acme", data: &json!({}) };
     central(|| db::table("tenants").insert(earlier)).await?;
+    let gate_of_the_migration = values! { id: "acme" };
+    central(|| db::table("tenant_gates").insert(gate_of_the_migration)).await?;
     cache::put("tenant:acme:greeting", "hello from 0.7", 10.minutes()).await?;
     let greeting = || async { Ok(key("greeting")) };
 
@@ -471,7 +473,7 @@ async fn a_delete_fails_until_migrate_adds_the_generation_and_the_gates(
     let connection = acme_in_the_tenants_table_of_0_7().await?;
 
     let error = tenants::delete(tenant_id("acme")).await.unwrap_err();
-    assert!(format!("{error:#}").contains("generation"), "{error:#}");
+    assert!(format!("{error:#}").contains("tenant_gates"), "{error:#}");
     let acme = tenants::find(tenant_id("acme")).await?;
     assert!(acme.is_some_and(|acme| acme.down), "acme isn't down");
 
@@ -722,7 +724,10 @@ async fn a_delete_in_the_testing_environment_runs_once(_app: Application) -> lar
         let runs = Arc::clone(&runs);
         move |query| {
             let sql = query.sql.to_lowercase();
-            if sql.starts_with("select") && sql.contains("generation") && sql.contains("tenants") {
+            if sql.starts_with("select")
+                && sql.contains("tenant_gates")
+                && sql.contains("generation")
+            {
                 runs.fetch_add(1, Ordering::SeqCst);
             }
         }
