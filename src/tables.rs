@@ -441,14 +441,18 @@ pub(crate) async fn seen(release: &[Entry], id: &TenantId) -> laravel::Result<Se
     let listed = read(&application, false).await?;
     let marked = listed.iter().map(|(_, entry)| entry).chain(release);
     let marked = marked.filter(|entry| entry.locked_first).cloned().collect();
-    let ids = listed.iter().map(|(id, _)| *id).collect();
+    let named = listed
+        .iter()
+        .filter(|(_, entry)| entry.is_named_by(release));
+    let named: Vec<i64> = named.map(|(id, _)| *id).collect();
     let live = live(&application, release, listed, id).await?;
+    let handled = named.into_iter().chain(live.iter().map(|(id, _)| *id));
 
     Ok(Seen {
         read: true,
-        ids,
+        ids: handled.collect(),
         marked,
-        live,
+        live: live.into_iter().map(|(_, live)| live).collect(),
     })
 }
 
@@ -457,9 +461,9 @@ async fn live(
     release: &[Entry],
     listed: Vec<(i64, Entry)>,
     id: &TenantId,
-) -> laravel::Result<Vec<Live>> {
+) -> laravel::Result<Vec<(i64, Live)>> {
     let mut unnamed = Vec::new();
-    for (_, entry) in listed {
+    for (at, entry) in listed {
         if entry.is_named_by(release) {
             continue;
         }
@@ -471,12 +475,12 @@ async fn live(
             }
             .into());
         };
-        unnamed.push((on, entry));
+        unnamed.push((at, on, entry));
     }
     let mut live = Vec::new();
-    for (on, entry) in unnamed {
+    for (at, on, entry) in unnamed {
         if let Some(type_name) = type_of_the_column(&on?, &entry).await? {
-            live.push(Live { entry, type_name });
+            live.push((at, Live { entry, type_name }));
         }
     }
 
@@ -519,9 +523,10 @@ impl Seen {
             return Ok(Vec::new());
         }
         let listed = read(connection, true).await?;
-        let new = listed.into_iter().filter(|(at, _)| !self.ids.contains(at));
+        let not_handled = listed.into_iter().filter(|(at, _)| !self.ids.contains(at));
+        let live = live(connection, release, not_handled.collect(), id).await?;
 
-        live(connection, release, new.collect(), id).await
+        Ok(live.into_iter().map(|(_, live)| live).collect())
     }
 }
 

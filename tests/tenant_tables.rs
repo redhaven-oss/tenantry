@@ -1564,6 +1564,64 @@ async fn an_entry_recorded_during_the_delete_is_deleted_after_the_late_read() ->
     Ok(())
 }
 
+/// 21. An entry that the first read found without its table, whose table a migration of a newer
+/// release creates and fills during the delete, is live at the late read: its rows go. A new
+/// release records its tables at boot, and only then runs its migration.
+#[laravel::test]
+async fn an_entry_whose_table_comes_after_the_first_read_loses_its_rows() -> laravel::Result<()> {
+    let deployment = Deployment::new("tables_backfilled");
+    if deployment.server.is_none() {
+        return Ok(());
+    }
+    let hand = migrated(&deployment).await?;
+    let (notes, reached, _) = waiting_at_the_notes(&deployment, release().tenant_table("notes"));
+    create(&notes, &["acme"]).await?;
+    write(&hand, "acme", &["notes"]).await?;
+    enter(&hand, "", "backfilled", "tenant_id", false).await?;
+
+    let (deleted, meanwhile) = during_a_delete(&hand, &notes, &reached, async || {
+        create_table(&hand, "backfilled").await?;
+        write(&hand, "acme", &["backfilled"]).await
+    })
+    .await;
+    meanwhile?;
+    deleted?;
+
+    assert_eq!(
+        rows(&hand, "backfilled", "acme").await?,
+        0,
+        "the table is live at the late read"
+    );
+    Ok(())
+}
+
+/// 21. A table of the release that its migration creates and fills during the delete loses its
+/// rows too, as the delete reads its columns at its place.
+#[laravel::test]
+async fn a_table_of_the_release_that_comes_during_the_delete_loses_its_rows() -> laravel::Result<()>
+{
+    let deployment = Deployment::new("tables_own_backfilled");
+    if deployment.server.is_none() {
+        return Ok(());
+    }
+    let hand = migrated(&deployment).await?;
+    let names = release().tenant_table("backfilled").tenant_table("notes");
+    let (notes, reached, _) = waiting_at_the_notes(&deployment, names);
+    create(&notes, &["acme"]).await?;
+    write(&hand, "acme", &["notes"]).await?;
+
+    let (deleted, meanwhile) = during_a_delete(&hand, &notes, &reached, async || {
+        create_table(&hand, "backfilled").await?;
+        write(&hand, "acme", &["backfilled"]).await
+    })
+    .await;
+    meanwhile?;
+    deleted?;
+
+    assert_eq!(rows(&hand, "backfilled", "acme").await?, 0);
+    Ok(())
+}
+
 /// 22. When the tables of the release ran without savepoints, and one failed on the foreign key
 /// of an entry recorded during the delete, the run fails, and the next run starts with the first
 /// read again. It finds the entry, and deletes every table.
