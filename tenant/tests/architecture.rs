@@ -31,7 +31,7 @@ const SURFACES: [(&str, &[&str], &str); 2] = [
 
 /// The public API, complete, as `src/` writes it. It holds for every 1.x release, and there is no
 /// 2.0.
-const PUBLIC_API: [&str; 37] = [
+const PUBLIC_API: [&str; 39] = [
     "#[derive(Clone, Debug, PartialEq, Eq)] #[non_exhaustive] pub enum Current",
     "#[derive(Clone, Debug, PartialEq, Eq, Hash)] pub struct Id",
     "#[derive(Clone, Copy, Debug, PartialEq, Eq)] #[non_exhaustive] pub enum Reach",
@@ -54,7 +54,9 @@ const PUBLIC_API: [&str; 37] = [
      Reaching, connection: fn() -> Option<String>, list: fn(Option<Id>, u32) -> Listing) -> Self }",
     "impl Tenancy { pub fn name(&self) -> &'static str }",
     "impl TenantTable { pub const fn new(table: &'static str, column: &'static str) -> Self }",
+    "impl TenantTable { pub const fn locked_first(self) -> Self }",
     "impl TenantTable { pub fn column(&self) -> &'static str }",
+    "impl TenantTable { pub fn is_locked_first(&self) -> bool }",
     "impl TenantTable { pub fn table(&self) -> &'static str }",
     "impl fmt::Display for Id",
     "pub fn enter<F: Future>(state: Current, work: F) -> impl Future<Output = F::Output>",
