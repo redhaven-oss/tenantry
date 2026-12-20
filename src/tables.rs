@@ -57,10 +57,10 @@ impl From<Listed> for (i64, Entry) {
 }
 
 const THE_LIST: &str = "SELECT id, connection_name, table_name, column_name, prefix, locked_first \
-    FROM tenant_tables";
+    FROM tenant_tables ORDER BY id";
 
 const THE_LATEST_LIST_ON_INNODB: &str = "SELECT id, connection_name, table_name, column_name, \
-    prefix, locked_first FROM tenant_tables LOCK IN SHARE MODE";
+    prefix, locked_first FROM tenant_tables ORDER BY id LOCK IN SHARE MODE";
 
 async fn read(connection: &Connection, latest: bool) -> laravel::Result<Vec<(i64, Entry)>> {
     let list = match connection.driver() {
