@@ -69,19 +69,16 @@ async fn read(connection: &Connection) -> laravel::Result<Vec<(i64, Entry)>> {
     Ok(listed.into_iter().map(Into::into).collect())
 }
 
-async fn the_latest(connection: &Connection) -> laravel::Result<Vec<(i64, Entry)>> {
+fn of_its_own(connection: &Connection) -> laravel::Result<Option<Connection>> {
     let the_delete_holds_the_write_lock = connection.driver() == Driver::Sqlite;
     if the_delete_holds_the_write_lock {
-        return read(connection).await;
+        return Ok(None);
     }
     let mut config = connection.configuration().clone();
     config.read = None;
     config.max_connections = 1;
-    let of_its_own = db::manager().connect(config)?;
-    let listed = read(&of_its_own).await;
-    of_its_own.close().await;
 
-    listed
+    db::manager().connect(config).map(Some)
 }
 
 fn testing() -> bool {
@@ -564,11 +561,20 @@ impl Seen {
         if !self.read {
             return Ok(Vec::new());
         }
-        let listed = the_latest(connection).await?;
-        let not_handled = listed.into_iter().filter(|(at, _)| !self.ids.contains(at));
-        let live = live(connection, release, not_handled.collect(), id).await?;
+        let of_its_own = of_its_own(connection)?;
+        let on = of_its_own.as_ref().unwrap_or(connection);
+        let live = match read(on).await {
+            Ok(listed) => {
+                let not_handled = listed.into_iter().filter(|(at, _)| !self.ids.contains(at));
+                live(on, release, not_handled.collect(), id).await
+            }
+            Err(error) => Err(error),
+        };
+        if let Some(of_its_own) = of_its_own {
+            of_its_own.close().await;
+        }
 
-        Ok(live.into_iter().map(|(_, live)| live).collect())
+        Ok(live?.into_iter().map(|(_, live)| live).collect())
     }
 }
 

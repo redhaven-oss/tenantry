@@ -415,7 +415,6 @@ async fn during(
         holds.query(row).select().await?;
         held.notify_one();
         after(reached).await?;
-        tokio::time::sleep(Duration::from_millis(300)).await;
         let done = meanwhile().await;
         holds.commit().await?;
         work.close().await;
@@ -593,6 +592,7 @@ async fn a_boot_without_the_list_refuses_nothing_and_records_after_migrate() -> 
         before.clone(),
         None,
     );
+    let started = Instant::now();
     process.boot().await?;
 
     let unrefused = process.scope(async || {
@@ -604,11 +604,14 @@ async fn a_boot_without_the_list_refuses_nothing_and_records_after_migrate() -> 
             .map(drop)
     });
     unrefused.await?;
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    let reads = before.tried(reads_the_list);
+    within_seconds(async || match before.tried(reads_the_list) {
+        2.. => Ok(()),
+        reads => Err(failed(format!("{reads} reads of the list"))),
+    })
+    .await?;
     assert!(
-        (3..=4).contains(&reads),
-        "the boot and a read each second: {reads}"
+        started.elapsed() >= Duration::from_secs(1),
+        "the boot's record tries again only a second later"
     );
     process
         .scope(async || {

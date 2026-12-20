@@ -2165,8 +2165,9 @@ async fn a_delete_in_a_task_that_a_transaction_spawned_changes_nothing() -> lara
 
 /// On MySQL and MariaDB, each statement of the delete's transaction runs on a connection of its
 /// own, the statement of a tenant model that names the application's connection too. On
-/// PostgreSQL and SQLite, each statement runs on the application's connection, and the delete
-/// opens no other. The transaction locks the tenant's row first, then deletes the rows of each
+/// PostgreSQL and SQLite, each statement of the transaction runs on the application's connection.
+/// SQLite opens no other. PostgreSQL opens one for the late read of the list, which only reads,
+/// outside the transaction. The transaction locks the tenant's row first, then deletes the rows of each
 /// table once. Each statement joins the transaction, so each runs on its one session. On MySQL
 /// and MariaDB, the server's general log shows that session, and each delete of a table with an
 /// index that starts with the tenant column names that index.
@@ -2249,8 +2250,9 @@ async fn each_statement_of_a_delete_runs_on_one_connection() -> laravel::Result<
             assert_eq!(by_the_index, mysql && indexed, "{sql}");
         }
         if own == "app" {
-            let others: Vec<_> = sent.iter().filter(|(name, ..)| name != "app").collect();
-            assert!(others.is_empty(), "{others:#?}");
+            let mut others = sent.iter().filter(|(name, ..)| name != "app");
+            let late = |(_, sql, joined): &(_, String, _)| !joined && sql.starts_with("select");
+            assert!(others.all(|sent| driver == Driver::Postgres && late(sent)));
         }
         if let Some(server) = server {
             server

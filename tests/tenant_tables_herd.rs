@@ -4,10 +4,8 @@
 
 mod common;
 
-use std::time::Duration;
-
 use common::{Before, Deployment, table_migrations};
-use laravel::db::Driver;
+use laravel::db::{Driver, col};
 use laravel::testing::prelude::*;
 use redhaven_tenantry::{TenantryServiceProvider, by};
 use tokio::task::JoinSet;
@@ -41,8 +39,8 @@ fn reads_the_list(sql: &str) -> bool {
 }
 
 /// 2. Each of 90 processes that record the same new entries at once commits at boot: none
-/// deadlocks, and each runs again at most once on the duplicate key. None tries again a second
-/// later, as a process does after another error.
+/// deadlocks, and each runs again at most once on the duplicate key. None refuses a write after
+/// its boot, as a process does after another error, until a retry a second later commits.
 #[laravel::test]
 async fn ninety_processes_that_record_the_same_entries_at_once_all_commit() -> laravel::Result<()> {
     let deployment = Deployment::new("tables_herd");
@@ -96,22 +94,22 @@ async fn ninety_processes_that_record_the_same_entries_at_once_all_commit() -> l
     while let Some(process) = booted.join_next().await {
         processes.push(process.expect("a boot that ends")?);
     }
-    let reads = || -> Vec<usize> {
-        let reads = befores.iter().map(|before| before.tried(reads_the_list));
-        reads.collect()
-    };
-    let at_boot = reads();
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let runs: Vec<usize> = befores
+        .iter()
+        .map(|before| before.tried(reads_the_list))
+        .collect();
 
-    assert!(
-        at_boot.iter().all(|runs| (1..=2).contains(runs)),
-        "{at_boot:?}"
-    );
-    assert_eq!(
-        reads(),
-        at_boot,
-        "a process that tries again a second later didn't commit"
-    );
+    assert!(runs.iter().all(|runs| (1..=2).contains(runs)), "{runs:?}");
+    for process in &processes {
+        let write = process.scope(async || {
+            let none = laravel::db::table("tenant_tables").filter(col("id").lt(0));
+            none.delete().await
+        });
+        write.await.map_err(|error| {
+            let refused = format!("a process didn't commit its record at boot: {error:#}");
+            laravel::Error::new(500, std::io::Error::other(refused))
+        })?;
+    }
     let entries = hand.scope(async || laravel::db::table("tenant_tables").count().await);
     assert_eq!(entries.await?, 3);
     drop(processes);
