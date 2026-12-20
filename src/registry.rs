@@ -787,30 +787,38 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 /// [`path`](crate::path) puts its files, its rows in each
 /// [tenant table](crate::TenantryServiceProvider::tenant_table), its domains, and its row.
 ///
-/// It takes the tenant [down](down) first, inside the lock on the tenant's database, so no request
-/// writes to a tenant that loses its database. The row goes last, so no new tenant gets the ID
-/// while the database or a file stays. The rows of the tenant tables go in the transaction that
-/// removes the row, so no new tenant reads them. The transaction reads no row without a lock. So
-/// with MariaDB's `innodb_snapshot_isolation` on, a row that other work changes during the delete
-/// doesn't fail it. A [`migrate`] or an [`up`] in any process waits for the drop and the row, so
-/// it doesn't build the database again, or bring up a tenant without one. Then it dispatches
-/// [`TenantDeleted`]. It works on the tenant's database in [`central`](crate::central), so the
-/// [`run`] of another tenant can delete it.
+/// It reads the tenant's gate first, on the writer: its row in `tenant_gates`. A tenant whose row has
+/// no gate makes it return [`Error::NoGate`] before it changes anything. On PostgreSQL, a delete
+/// that joins a transaction at another level than READ COMMITTED returns
+/// [`Error::DeleteNeedsReadCommitted`] then too.
 ///
-/// The transaction locks the tenant's row first. Then it deletes the tenant's rows of each tenant
-/// table, once, then its domains, then its row. Work of the tenant that writes a row with a
-/// foreign key to `tenants.id` waits for the lock, and fails after the delete. When that work
-/// already holds a row that the delete needs, the two deadlock, and the server ends either one:
-/// the work fails, or the delete runs again and deletes the work's row. A row with a foreign key
-/// to another row of the tenant waits and fails too, or makes the delete run again, and the next
-/// run deletes it. Work of the tenant that writes a row without such a key doesn't wait. On MySQL
-/// and MariaDB, the delete of a table waits for a row of the tenant that other work wrote and
-/// hasn't committed, and deletes it. So such a row stays when the work writes it after the delete
-/// of its table. On PostgreSQL, the delete of a table doesn't see a row that commits after the
-/// statement starts, so such a row stays when it commits after the delete of its table starts. At
-/// REPEATABLE READ, PostgreSQL reads each table as it was at the lock, so a row that commits after
-/// the lock stays too. So give each tenant table a foreign key to `tenants.id`, or to a table that
-/// has one.
+/// Then it takes the tenant [down](down), inside the lock on the tenant's database, so no request
+/// writes to a tenant that loses its database. A delete that joins a transaction takes it down
+/// inside its transaction instead, as the order below says. The row goes last, so no new tenant
+/// gets the ID while the database or a file stays. The rows of the tenant tables go in the
+/// transaction that removes the row, so no new tenant reads them. A [`migrate`] or an [`up`] in
+/// any process waits for the drop and the row, so it doesn't build the database again, or bring up
+/// a tenant without one. Then it dispatches [`TenantDeleted`]. It works on the tenant's database in
+/// [`central`](crate::central), so the [`run`] of another tenant can delete it.
+///
+/// The transaction takes its locks in one order. On PostgreSQL, it takes an advisory lock of the
+/// tenant's ID first. Then it locks the tenant's gate, which [`create`] writes and nothing changes.
+/// With one database for all tenants on PostgreSQL, MySQL, or MariaDB, each `redhaven_tenant::hold`
+/// of the tenant gives `Later` while the delete holds the gate. Then
+/// it deletes the tenant's rows of each tenant table that a package marks as locked first. A
+/// delete that joins a transaction takes the tenant down there. Then it locks the tenant's row.
+/// Then it deletes the tenant's rows of each other tenant table, once, then its domains, then its
+/// gate, then its row. Work of the tenant that writes a row with a foreign key to `tenants.id`
+/// waits for the lock, and fails after the delete. When that work already holds a row that the
+/// delete needs, the two deadlock, and the server ends either one: the work fails, or the delete
+/// runs again and deletes the work's row. A row with a foreign key to another row of the tenant
+/// waits and fails too, or makes the delete run again, and the next run deletes it. Work of the
+/// tenant that writes a row without such a key doesn't wait. On MySQL and MariaDB, the delete of a
+/// table waits for a row of the tenant that other work wrote and hasn't committed, and deletes it.
+/// So such a row stays when the work writes it after the delete of its table. On PostgreSQL, the
+/// delete of a table doesn't see a row that commits after the statement starts, so such a row
+/// stays when it commits after the delete of its table starts. So give each tenant table a foreign
+/// key to `tenants.id`, or to a table that has one.
 ///
 /// On MySQL and MariaDB, the transaction runs at READ COMMITTED, on a connection of its own to the
 /// application's database. At REPEATABLE READ, the default of both, a delete also locks the gap
@@ -818,8 +826,9 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 /// tenant's rows would wait. The connection has the settings of the application's connection,
 /// without its replica. The delete closes it when the transaction ends. A read after the delete,
 /// in the same request or command, goes to the writer, as after any write. On PostgreSQL and
-/// SQLite, the transaction runs on the application's connection, at the isolation level that the
-/// application gave it.
+/// SQLite, the transaction runs on the application's connection. On PostgreSQL, it runs at READ
+/// COMMITTED, so each statement reads the rows that committed before it. At REPEATABLE READ, it
+/// would read each table as it was at its first statement, and keep a row that commits after that.
 ///
 /// On MySQL and MariaDB, the delete reads each tenant table through an index whose first part is
 /// the whole tenant column: a B-tree or hash index, and not an invisible or ignored one. It names
@@ -838,14 +847,21 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 /// work does, and waits for its locks. In a task that a transaction's task spawned, the framework
 /// refuses each statement, so the delete fails before it changes anything. In the `testing`
 /// environment, the delete runs on the application's connection, which the test holds in its
-/// transaction. With the binary log on and `binlog_format` at `STATEMENT`, MySQL and MariaDB
-/// refuse a write at READ COMMITTED. So there the connection of its own keeps the level of the
-/// session, REPEATABLE READ by default. In each of these cases, an insert of another tenant beside
-/// the tenant's rows can wait for the end of the delete.
+/// transaction, and joins it. A joined delete on PostgreSQL runs at the level of the transaction,
+/// so it refuses one at another level than READ COMMITTED. A joined delete that fails leaves the
+/// tenant up, because its take down rolls back with it. With a database for each tenant, the drop
+/// comes before the transaction, so a joined delete that fails after the drop leaves the tenant up
+/// without its database. A second delete does the rest. With the binary log on and
+/// `binlog_format` at `STATEMENT`, MySQL and MariaDB refuse a write at READ COMMITTED. So there the
+/// connection of its own keeps the level of the session, REPEATABLE READ by default. In each of
+/// these cases, an insert of another tenant beside the tenant's rows can wait for the end of the
+/// delete.
 ///
 /// When its own transaction ends with a deadlock, a serialization failure, MariaDB's error 1020,
-/// or a foreign key error, the delete runs it again from the start. It runs the transaction at
-/// most three times in all, and then returns the last error. Work of the tenant that writes during
+/// a foreign key error, or SQLite's busy error, the delete runs it again from the start. With
+/// MariaDB's `innodb_snapshot_isolation` on, a row that other work changes during the delete
+/// causes error 1020. It runs the transaction at most three times in all, and then returns the
+/// last error. Its take down of the tenant runs again the same way, for SQLite's busy error alone. Work of the tenant that writes during
 /// the delete causes each of these, and a later run deletes what it wrote. A row that stays causes
 /// a foreign key error too, such as a row of another tenant, or of a table that isn't a tenant
 /// table, that refers to a row of the tenant. The server's error doesn't say whose row refers, so
@@ -904,10 +920,13 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 ///
 /// # Errors
 ///
-/// Returns an error when the tenant doesn't exist, when the database can't be dropped, when a disk
-/// can't delete the directory, when the server refuses the connection of its own, such as at its
-/// connection limit, or when the last run of the transaction fails. The tenant stays then, down,
-/// and a second `delete` does the rest. An [`up`] of the tenant then returns
+/// Returns [`Error::NoGate`] when the tenant has no gate, and on PostgreSQL
+/// [`Error::DeleteNeedsReadCommitted`] when it joins a transaction at another level than READ
+/// COMMITTED. Neither changes anything. Returns an error when the tenant doesn't exist, when the
+/// database can't be dropped, when a disk can't delete the directory, when the server refuses the
+/// connection of its own, such as at its connection limit, or when the last run of the transaction
+/// fails. The tenant stays then, down, unless the delete joined a transaction, and a second
+/// `delete` does the rest. An [`up`] of the tenant then returns
 /// [`Error::Unmigrated`]. It also returns the error of a listener that fails, and the tenant is
 /// gone then. A tenant migration that calls it gets [`Error::MigratesInMigration`], and the tenant
 /// stays up.
