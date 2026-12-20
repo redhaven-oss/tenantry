@@ -1522,15 +1522,8 @@ async fn hold_gives_the_servers_error_for_a_snapshot_older_than_the_delete() -> 
     .await
 }
 
-/// SQLite takes one write at a time, and a delete waits for a transaction that writes as long as
-/// `busy_timeout`. Past it, the delete fails with `SQLITE_BUSY`, and runs again.
-#[laravel::test]
-async fn a_delete_during_a_transaction_that_holds_the_write_lock_past_the_busy_timeout_runs_again()
--> laravel::Result<()> {
-    let deployment = Deployment::new("busy");
-    if deployment.server.is_some() {
-        return Ok(());
-    }
+/// An application on SQLite files whose connection waits for another write 1 second at most.
+fn deployed_with_a_short_busy_timeout(deployment: &Deployment) -> Application {
     let central = deployment.url(&deployment.central());
     let short = central.replace("busy_timeout=60000", "busy_timeout=1000");
     assert_ne!(short, central);
@@ -1539,7 +1532,7 @@ async fn a_delete_during_a_transaction_that_holds_the_write_lock_past_the_busy_t
         .tenant_model::<Ticket>()
         .tenant_table("replies")
         .tenant_table("items");
-    let app = deployment
+    deployment
         .configure()
         .with_migrations(ticket_migrations())
         .with_migrations(gate_migrations())
@@ -1550,9 +1543,108 @@ async fn a_delete_during_a_transaction_that_holds_the_write_lock_past_the_busy_t
         .with_providers(|providers| {
             providers.add(provider);
         })
-        .create();
+        .create()
+}
+
+/// `count` errors that SQLite gives a write while another connection holds the write lock:
+/// `SQLITE_BUSY`, past a `busy_timeout` of 0.
+async fn busy_errors(
+    deployment: &Deployment,
+    count: usize,
+) -> laravel::Result<Vec<laravel::Error>> {
+    let central = deployment.url(&deployment.central());
+    let holder = db::manager().connect(ConnectionConfig::new(central.clone()))?;
+    let mut held = holder.begin().await?;
+    held.query("UPDATE tenants SET down = down")
+        .statement()
+        .await?;
+    let at_once = central.replace("busy_timeout=60000", "busy_timeout=0");
+    let other = db::manager().connect(ConnectionConfig::new(at_once))?;
+    let mut errors = Vec::new();
+    for _ in 0..count {
+        let refused = other
+            .query("UPDATE tenants SET down = down")
+            .statement()
+            .await;
+        errors.push(refused.expect_err("the write lock is held"));
+    }
+    held.rollback().await?;
+    holder.close().await;
+    other.close().await;
+
+    Ok(errors)
+}
+
+/// Gives the next statements that `at` picks the errors of `errors`, one each, and counts the
+/// statements that it picks. A transaction's start is the statement `begin`.
+struct Injected {
+    errors: Mutex<Vec<laravel::Error>>,
+    picked: AtomicUsize,
+}
+
+impl Injected {
+    fn install(at: fn(&str) -> bool) -> Arc<Self> {
+        let injected = Arc::new(Self {
+            errors: Mutex::new(Vec::new()),
+            picked: AtomicUsize::new(0),
+        });
+        db::manager().before_executing({
+            let injected = Arc::clone(&injected);
+            move |query| injected.check(at, &query.sql.to_ascii_lowercase())
+        });
+        db::manager().before_starting_transaction({
+            let injected = Arc::clone(&injected);
+            move |_, _| injected.check(at, "begin")
+        });
+
+        injected
+    }
+
+    fn check(&self, at: fn(&str) -> bool, sql: &str) -> laravel::Result<()> {
+        if !at(sql) {
+            return Ok(());
+        }
+        self.picked.fetch_add(1, Ordering::SeqCst);
+        self.errors.lock().unwrap().pop().map_or(Ok(()), Err)
+    }
+
+    /// Runs `work` with `errors` to give, and returns what it returns, and how many statements
+    /// `at` picked.
+    async fn during<T>(
+        &self,
+        errors: Vec<laravel::Error>,
+        work: impl IntoFuture<Output = T>,
+    ) -> (T, usize) {
+        *self.errors.lock().unwrap() = errors;
+        self.picked.store(0, Ordering::SeqCst);
+        let done = work.await;
+        self.errors.lock().unwrap().clear();
+
+        (done, self.picked.load(Ordering::SeqCst))
+    }
+}
+
+fn takes_the_tenant_down(sql: &str) -> bool {
+    sql.starts_with("update") && sql.contains("tenants") && sql.contains("down")
+}
+
+fn begins(sql: &str) -> bool {
+    sql == "begin"
+}
+
+/// SQLite takes one write at a time, and a statement waits for a transaction that writes as long
+/// as `busy_timeout`. A delete takes the tenant down first, in a statement of its own. Past the
+/// timeout, that statement fails with `SQLITE_BUSY`, and runs again.
+#[laravel::test]
+async fn a_take_down_during_a_transaction_that_holds_the_write_lock_past_the_busy_timeout_runs_again()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("busy_down");
+    if deployment.server.is_some() {
+        return Ok(());
+    }
     let test = async |_| {
         acme_and_globex().await?;
+        let downs = Injected::install(takes_the_tenant_down);
         let (held, commit) = (Notify::new(), Notify::new());
         let delete_then_commit = async {
             after(&held).await?;
@@ -1560,19 +1652,106 @@ async fn a_delete_during_a_transaction_that_holds_the_write_lock_past_the_busy_t
                 tokio::time::sleep(Duration::from_millis(1500)).await;
                 commit.notify_one();
             };
-            tokio::join!(tenants::delete(tenant_id("acme")), then_commit).0
+            let deleted = downs.during(Vec::new(), tenants::delete(tenant_id("acme")));
+            Ok::<_, laravel::Error>(tokio::join!(deleted, then_commit).0)
         };
         let writes = writer(Writes::TicketAndItem, Some(&held), Some(&commit));
 
         let (written, deleted) = tokio::join!(writes, delete_then_commit);
+        let (deleted, runs) = deleted?;
 
         assert_eq!(written?.0, Reach::Yes);
         deleted?;
+        assert_eq!(runs, 2);
         assert_eq!(rows_of_acme_and_globex().await?, [0, 6]);
         Ok(())
     };
 
-    deployment.run(app, test).await
+    deployment
+        .run(deployed_with_a_short_busy_timeout(&deployment), test)
+        .await
+}
+
+/// Another connection takes the write lock after the delete took the tenant down, and holds it
+/// past `busy_timeout` when the delete's transaction starts. The transaction fails with
+/// `SQLITE_BUSY`, and the delete runs it again.
+#[laravel::test]
+async fn a_delete_during_a_transaction_that_holds_the_write_lock_past_the_busy_timeout_runs_again()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("busy_remove");
+    if deployment.server.is_some() {
+        return Ok(());
+    }
+    let test = async |_| {
+        acme_and_globex().await?;
+        let busy = busy_errors(&deployment, 1).await?;
+        let starts = Injected::install(begins);
+
+        let (deleted, runs) = starts
+            .during(busy, tenants::delete(tenant_id("acme")))
+            .await;
+
+        deleted?;
+        assert_eq!(runs, 2);
+        assert_eq!(rows_of_acme_and_globex().await?, [0, 6]);
+        Ok(())
+    };
+
+    deployment
+        .run(deployed_with_a_short_busy_timeout(&deployment), test)
+        .await
+}
+
+/// A take down that SQLite finds busy each time runs three times in all, and the delete returns
+/// the busy error. The tenant stays, with each of its rows.
+#[laravel::test]
+async fn a_take_down_that_stays_busy_runs_three_times() -> laravel::Result<()> {
+    let deployment = Deployment::new("busy_thrice");
+    if deployment.server.is_some() {
+        return Ok(());
+    }
+    let test = async |_| {
+        acme_and_globex().await?;
+        let busy = busy_errors(&deployment, 3).await?;
+        let downs = Injected::install(takes_the_tenant_down);
+
+        let (deleted, runs) = downs.during(busy, tenants::delete(tenant_id("acme"))).await;
+
+        let error = deleted.unwrap_err();
+        assert!(format!("{error:#}").contains("locked"), "{error:#}");
+        assert_eq!(runs, 3);
+        assert_eq!(rows_of_acme_and_globex().await?, [6, 6]);
+        Ok(())
+    };
+
+    deployment
+        .run(deployed_with_a_short_busy_timeout(&deployment), test)
+        .await
+}
+
+/// A take down that fails for another cause than a busy database runs once.
+#[laravel::test]
+async fn a_take_down_that_fails_for_another_cause_runs_once() -> laravel::Result<()> {
+    let deployment = Deployment::new("down_fails");
+    if deployment.server.is_some() {
+        return Ok(());
+    }
+    let test = async |_| {
+        acme_and_globex().await?;
+        let downs = Injected::install(takes_the_tenant_down);
+        let away = vec![laravel::Error::msg("the database is away")];
+
+        let (deleted, runs) = downs.during(away, tenants::delete(tenant_id("acme"))).await;
+
+        let error = deleted.unwrap_err();
+        assert!(format!("{error:#}").contains("away"), "{error:#}");
+        assert_eq!(runs, 1);
+        Ok(())
+    };
+
+    deployment
+        .run(deployed_with_a_short_busy_timeout(&deployment), test)
+        .await
 }
 
 /// `in_one_database`, whose provider names `orders` too, as an application does that names a table
