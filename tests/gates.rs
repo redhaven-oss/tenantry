@@ -1779,6 +1779,36 @@ async fn a_delete_during_a_transaction_that_holds_the_write_lock_past_the_busy_t
         .await
 }
 
+/// A delete whose transaction fails with an error that no second run can cure, such as one that
+/// isn't the server's, runs it once, and returns that error. The tenant stays, down, with each of
+/// its rows.
+#[laravel::test]
+async fn a_delete_whose_error_no_second_run_can_cure_runs_once() -> laravel::Result<()> {
+    let deployment = Deployment::new("uncured");
+    let test = async |_| {
+        acme_and_globex().await?;
+        let away = (0..3).map(|_| laravel::Error::msg("the disk of the server is full"));
+        let starts = Injected::install(begins);
+
+        let (deleted, runs) = starts
+            .during(away.collect(), tenants::delete(tenant_id("acme")))
+            .await;
+
+        let error = deleted.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("the disk of the server is full"),
+            "{error:#}"
+        );
+        assert_eq!(runs, 1);
+        let acme = tenants::find(tenant_id("acme")).await?.expect("acme stays");
+        assert!(acme.down);
+        assert_eq!(rows_of_acme_and_globex().await?, [6, 6]);
+        Ok(())
+    };
+
+    deployment.run(deployed(&deployment), test).await
+}
+
 /// A take down that SQLite finds busy each time runs three times in all, and the delete returns
 /// the busy error. The tenant stays, with each of its rows.
 #[laravel::test]
