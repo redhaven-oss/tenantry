@@ -307,8 +307,11 @@ async fn a_delete_never_drops_the_database_whose_name_the_server_cuts() -> larav
 
         // `create` refuses this ID, so its row comes from outside Tenantry.
         let cut = tenant_id(format!("{fits}a"));
-        let row = values! { id: cut.as_str(), data: &json!({}) };
+        let generation = "01jf3k5f0v8xg1m7c9q2r4t6yw";
+        let row = values! { id: cut.as_str(), data: &json!({}), generation: generation };
         central(|| db::table("tenants").insert(row)).await?;
+        let gate = values! { id: cut.as_str(), generation: generation };
+        central(|| db::table("tenant_gates").insert(gate)).await?;
         let error = tenants::delete(&cut).await.unwrap_err();
         assert!(
             matches!(error.downcast_ref(), Some(Error::LongDatabaseName { .. })),
@@ -1582,15 +1585,18 @@ async fn the_binary_log_takes_statements() -> laravel::Result<bool> {
     Ok(central(|| application.query(takes).scalar::<i64>()).await? == Some(1))
 }
 
-/// Counts the runs of the delete's transaction: each run reads the tenant's generation first. It
-/// counts the read as it starts, so a run whose read fails counts too.
+/// Counts the runs of the delete's transaction: each run locks the tenant's gate first. It counts
+/// the lock as it starts, so a run whose lock fails counts too.
 fn runs_of_the_delete() -> Arc<AtomicUsize> {
     let runs = Arc::new(AtomicUsize::new(0));
     db::manager().before_executing({
         let runs = Arc::clone(&runs);
         move |query| {
             let sql = query.sql.to_lowercase();
-            if sql.starts_with("select") && sql.contains("generation") && sql.contains("tenants") {
+            if sql.starts_with("select")
+                && sql.contains("tenant_gates")
+                && sql.contains("generation")
+            {
                 runs.fetch_add(1, Ordering::SeqCst);
             }
             Ok(())
@@ -2202,7 +2208,10 @@ async fn each_statement_of_a_delete_runs_on_one_connection() -> laravel::Result<
         let own = if mysql { "on-demand" } else { "app" };
         let of_the_transaction: Vec<_> = sent
             .iter()
-            .filter(|(_, sql, _)| sql.starts_with("delete") || sql.contains("generation"))
+            .filter(|(_, sql, _)| {
+                let locks = sql.contains("for update") || sql.contains("generation");
+                sql.starts_with("delete") || locks
+            })
             .collect();
         let tables: Vec<_> = of_the_transaction
             .iter()
@@ -2215,19 +2224,28 @@ async fn each_statement_of_a_delete_runs_on_one_connection() -> laravel::Result<
                 )
             })
             .collect();
-        let lock_then_one_pass = [
+        let locks_then_one_pass = [
+            "tenant_gates",
             "tenants",
             "replies",
             "tickets",
             "domains",
             "tenant_impersonations",
+            "tenant_gates",
             "tenants",
         ];
-        assert_eq!(tables, lock_then_one_pass.map(|table| (own, table)));
+        let sqlite_takes_no_row_lock = |at: &usize| driver != Driver::Sqlite || *at != 1;
+        let expected: Vec<_> = (0..locks_then_one_pass.len())
+            .filter(sqlite_takes_no_row_lock)
+            .map(|at| (own, locks_then_one_pass[at]))
+            .collect();
+        assert_eq!(tables, expected);
         for (_, sql, joined) in &of_the_transaction {
             assert!(joined, "outside the transaction: {sql}");
             let by_the_index = sql.contains("force index (");
-            let indexed = !sql.contains("generation") && !sql.contains(" `tenants` ");
+            let by_the_key = [" `tenants` ", " `tenant_gates` "];
+            let indexed = sql.starts_with("delete")
+                && !by_the_key.iter().any(|by_the_key| sql.contains(by_the_key));
             assert_eq!(by_the_index, mysql && indexed, "{sql}");
         }
         if own == "app" {
@@ -2288,6 +2306,8 @@ async fn a_delete_works_where_the_binary_log_takes_statements() -> laravel::Resu
 /// A read after a delete, in the same request or command, reads the writer, as after any write of
 /// the application's connection. A replica that hasn't applied the delete yet still has the
 /// tenant. The test's replica is a database that holds the tenant's row: no server replicates it.
+/// A second delete that finds the tenant on the replica reads its gate on the writer, and gets
+/// "the tenant doesn't exist".
 #[laravel::test]
 async fn a_read_after_a_delete_reads_the_writer_and_not_a_replica() -> laravel::Result<()> {
     let deployment = Deployment::new("replica");
@@ -2344,6 +2364,12 @@ async fn a_read_after_a_delete_reads_the_writer_and_not_a_replica() -> laravel::
 
         assert!(application.has_modified_records());
         assert!(tenants::find(&acme).await?.is_none());
+        application.set_record_modification_state(false);
+        let again = tenants::delete(&acme).await.unwrap_err();
+        assert!(
+            matches!(again.downcast_ref(), Some(Error::UnknownTenant { .. })),
+            "a delete that the replica sends to a tenant that the writer doesn't have: {again:#}"
+        );
         Ok(())
     };
 
@@ -2667,10 +2693,13 @@ async fn a_migrate_that_loses_the_database_finishes_on_the_next_run() -> laravel
     let deployment = Deployment::new("lost_migrate");
     let test = async |app: Application| {
         let faults = Faults::install();
-        // A tenant that is in the `tenants` table, and whose database isn't built.
+        // A tenant that is in the `tenants` table, with its gate, and whose database isn't built.
         let unbuilt = async |id: &TenantId| {
-            let tenant = values! { id: id.as_str(), data: &json!({}) };
-            central(|| db::table("tenants").insert(tenant)).await
+            let generation = "01jf3k5f0v8xg1m7c9q2r4t6yw";
+            let tenant = values! { id: id.as_str(), data: &json!({}), generation: generation };
+            central(|| db::table("tenants").insert(tenant)).await?;
+            let gate = values! { id: id.as_str(), generation: generation };
+            central(|| db::table("tenant_gates").insert(gate)).await
         };
         unbuilt(&tenant_id("whole")).await?;
         let (migrated, statements) = faults.during(NONE, migrate(tenant_id("whole"))).await;

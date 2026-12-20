@@ -16,8 +16,6 @@ use serde_json::Value;
 
 use crate::{Error, Tenancy};
 
-redhaven_tenant::tenancy!(redhaven_tenant::Tenancy::new(env!("CARGO_PKG_NAME")));
-
 pub(crate) fn stop_on_a_second_tenancy_package() {
     let _linked = redhaven_tenant::tenancy();
 }
@@ -492,16 +490,17 @@ where
 /// ```
 ///
 /// The key holds the tenant's ID and its generation: a ULID that
-/// [`tenants::create`](crate::tenants::create) gives each tenant, in the `tenants` table. A new
+/// [`tenants::create`](crate::tenants::create) gives each tenant, in its row of `tenants` and in
+/// its gate in `tenant_gates`. [`run`](crate::run) reads it from the gate. A new
 /// tenant with the ID of a deleted tenant gets another generation, so it reads none of the old
 /// tenant's values. Those values stay in the store until they expire, or until the store is
 /// flushed. [`run`](crate::run) reads the generation once in each request, job, or command, so
 /// `key` sends no query. Work keeps the generation that it read, so work of the old tenant that
 /// runs on after the delete keeps the old keys.
 ///
-/// A tenant whose row has no generation, such as one that an earlier version of Tenantry
-/// created, keeps its keys as they were, such as `tenant:acme:settings`. So does work as an ID
-/// that the `tenants` table doesn't have. A `run` that can't read the generation returns the
+/// Each gate has a generation: `migrate` gives a new one to each tenant that an earlier version
+/// of Tenantry created without one. Work as an ID that has no gate gets keys without a
+/// generation, such as `tenant:acme:settings`. A `run` that can't read the generation returns the
 /// error, and its work doesn't run, so no work gets another key of its tenant.
 ///
 /// Outside a tenant, it returns `name`. A tenant's key starts with `tenant:`, so keep that

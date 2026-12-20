@@ -11,7 +11,7 @@ pub type Work = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 pub type Reaching =
     Pin<Box<dyn Future<Output = Result<Reach, Box<dyn Error + Send + Sync>>> + Send + 'static>>;
 
-/// What [`list`](crate::list) gives: tenant IDs in ascending order, or the package's error.
+/// What [`list`](crate::list) gives: tenant IDs in the tenancy package's order, or its error.
 pub type Listing =
     Pin<Box<dyn Future<Output = Result<Vec<Id>, Box<dyn Error + Send + Sync>>> + Send + 'static>>;
 

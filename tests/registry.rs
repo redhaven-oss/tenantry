@@ -311,32 +311,17 @@ async fn in_one_database_a_new_tenant_with_a_deleted_tenants_id_reads_none_of_it
     a_new_tenant_reads_none_of_the_values_of_a_deleted_one().await
 }
 
-/// A tenant that an earlier version created has no generation, because the migration that adds
-/// the column writes none.
+/// An ID that the `tenants` table doesn't have gets no generation, so its keys have none.
 #[laravel::test(app = without_databases)]
-async fn a_tenant_without_a_generation_keeps_its_keys(_app: Application) -> laravel::Result<()> {
-    storage::fake("local")?;
-    storage::fake("public")?;
-    let earlier = values! { id: "acme", data: &json!({}) };
-    central(|| db::table("tenants").insert(earlier)).await?;
-    cache::put("tenant:acme:greeting", "hello from 0.7", 10.minutes()).await?;
+async fn an_id_without_a_tenant_gets_keys_without_a_generation(
+    _app: Application,
+) -> laravel::Result<()> {
     let greeting = || async { Ok(key("greeting")) };
 
     assert_eq!(
-        run(tenant_id("acme"), greeting).await?,
-        "tenant:acme:greeting"
-    );
-    let kept = run(tenant_id("acme"), cached).await?;
-    assert_eq!(kept, [Some("hello from 0.7".to_owned()), None]);
-    assert_eq!(
         run(tenant_id("globex"), greeting).await?,
-        "tenant:globex:greeting",
-        "an ID that the `tenants` table doesn't have gets no generation"
+        "tenant:globex:greeting"
     );
-
-    tenants::delete(tenant_id("acme")).await?;
-    tenants::create().id(tenant_id("acme")).await?;
-    assert_eq!(run(tenant_id("acme"), cached).await?, [None, None]);
     Ok(())
 }
 
@@ -431,7 +416,7 @@ async fn work_whose_generation_cant_be_read_fails_and_doesnt_run(
     let ran = AtomicBool::new(false);
     let error = greeting_of_acme(&ran).await.unwrap_err();
 
-    assert!(format!("{error:#}").contains("tenants"), "{error:#}");
+    assert!(format!("{error:#}").contains("tenant_gates"), "{error:#}");
     assert!(!ran.load(Ordering::SeqCst), "the work ran");
     let reported = REPORTED.lock().unwrap().clone();
     assert!(reported.is_empty(), "{reported:?}");
@@ -439,10 +424,10 @@ async fn work_whose_generation_cant_be_read_fails_and_doesnt_run(
 }
 
 /// An upgrade that hasn't run `migrate` has the `tenants` table of 0.7, without the `generation`
-/// column. Each work of a tenant fails until `migrate` adds it. The next run reads the generation
-/// again.
+/// column and without `tenant_gates`. Each work of a tenant fails until `migrate` adds them. The
+/// next run reads the generation again, from the gate.
 #[laravel::test(app = without_the_tenants_table)]
-async fn work_fails_until_migrate_adds_the_generation(_app: Application) -> laravel::Result<()> {
+async fn work_fails_until_migrate_adds_the_gates(_app: Application) -> laravel::Result<()> {
     let connection = acme_in_the_tenants_table_of_0_7().await?;
     let ran = AtomicBool::new(false);
 
@@ -450,12 +435,10 @@ async fn work_fails_until_migrate_adds_the_generation(_app: Application) -> lara
     assert!(format!("{error:#}").contains("generation"), "{error:#}");
     assert!(!ran.load(Ordering::SeqCst), "the work ran");
 
-    let migrated = connection.schema().alter("tenants", |table| {
-        table.string("generation").length(26).nullable();
-    });
-    migrated.await?;
-    let generation = values! { generation: "01jf3k5f0v8xg1m7c9q2r4t6yw" };
-    central(|| db::table("tenants").update(generation)).await?;
+    migrate_the_tables_of_0_7(&connection).await?;
+    let generation = || values! { generation: "01jf3k5f0v8xg1m7c9q2r4t6yw" };
+    central(|| db::table("tenants").update(generation())).await?;
+    central(|| db::table("tenant_gates").update(generation())).await?;
     assert_eq!(
         greeting_of_acme(&ran).await?,
         "tenant:acme:01jf3k5f0v8xg1m7c9q2r4t6yw:greeting"
@@ -464,25 +447,43 @@ async fn work_fails_until_migrate_adds_the_generation(_app: Application) -> lara
     Ok(())
 }
 
-/// On the `tenants` table of 0.7, a delete fails before it removes the tenant's row, and the
-/// tenant stays down. After `migrate` adds the generation, a second delete removes the tenant.
+/// On the tables of 0.7, a delete fails before it removes the tenant's row. In the `testing`
+/// environment, the delete joins the test's transaction and takes the tenant down in its own
+/// savepoint, so the tenant stays up. After `migrate` adds the generation and the gates, a second
+/// delete removes the tenant.
 #[laravel::test(app = without_the_tenants_table)]
-async fn a_delete_fails_until_migrate_adds_the_generation(
+async fn a_delete_fails_until_migrate_adds_the_generation_and_the_gates(
     _app: Application,
 ) -> laravel::Result<()> {
     let connection = acme_in_the_tenants_table_of_0_7().await?;
 
     let error = tenants::delete(tenant_id("acme")).await.unwrap_err();
-    assert!(format!("{error:#}").contains("generation"), "{error:#}");
+    assert!(format!("{error:#}").contains("tenant_gates"), "{error:#}");
     let acme = tenants::find(tenant_id("acme")).await?;
-    assert!(acme.is_some_and(|acme| acme.down), "acme isn't down");
+    assert!(acme.is_some_and(|acme| !acme.down), "acme is gone or down");
 
+    migrate_the_tables_of_0_7(&connection).await?;
+    tenants::delete(tenant_id("acme")).await?;
+    assert!(tenants::find(tenant_id("acme")).await?.is_none());
+    Ok(())
+}
+
+/// Adds what `migrate` adds to the tables of 0.7: the `generation` column, a generation for each
+/// tenant, and the gate of each tenant, with its generation.
+async fn migrate_the_tables_of_0_7(connection: &db::Connection) -> laravel::Result<()> {
     let migrated = connection.schema().alter("tenants", |table| {
         table.string("generation").length(26).nullable();
     });
     migrated.await?;
-    tenants::delete(tenant_id("acme")).await?;
-    assert!(tenants::find(tenant_id("acme")).await?.is_none());
+    let given = values! { generation: "01jf3k5f0v8xg1m7c9q2r4t6yv" };
+    central(|| connection.table("tenants").update(given)).await?;
+    let gates = connection.schema().create("tenant_gates", |table| {
+        table.string("id").primary();
+        table.string("generation").length(26);
+    });
+    gates.await?;
+    let backfill = "INSERT INTO tenant_gates (id, generation) SELECT id, generation FROM tenants";
+    central(|| connection.query(backfill).statement()).await?;
     Ok(())
 }
 
@@ -549,9 +550,10 @@ async fn a_delete_that_fails_keeps_the_tenant_for_a_second_delete(
 
     assert!(tenants::delete(tenant_id("acme")).await.is_err());
 
-    // The ID isn't free while a disk can still hold the tenant's files.
-    let kept = Tenant { down: true, ..acme };
-    assert_eq!(tenants::find(tenant_id("acme")).await?, Some(kept));
+    // The ID isn't free while a disk can still hold the tenant's files. In the `testing`
+    // environment, the delete joins the test's transaction, and takes the tenant down only in its
+    // savepoint, after the files, so the tenant stays up.
+    assert_eq!(tenants::find(tenant_id("acme")).await?, Some(acme.clone()));
     assert_stopped!(
         Error::TenantExists { .. },
         [tenants::create().id(tenant_id("acme"))]
@@ -710,7 +712,10 @@ async fn a_delete_in_the_testing_environment_runs_once(_app: Application) -> lar
         let runs = Arc::clone(&runs);
         move |query| {
             let sql = query.sql.to_lowercase();
-            if sql.starts_with("select") && sql.contains("generation") && sql.contains("tenants") {
+            if sql.starts_with("select")
+                && sql.contains("tenant_gates")
+                && sql.contains("generation")
+            {
                 runs.fetch_add(1, Ordering::SeqCst);
             }
         }

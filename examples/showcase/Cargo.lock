@@ -2951,7 +2951,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-tenantry"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "form_urlencoded",
  "inventory",
@@ -2969,22 +2969,22 @@ dependencies = [
 
 [[package]]
 name = "redhaven-tenantry-database-url"
-version = "0.12.1"
+version = "0.13.0"
 
 [[package]]
 name = "redhaven-tenantry-guard"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "sqlparser",
 ]
 
 [[package]]
 name = "redhaven-tenantry-host"
-version = "0.12.1"
+version = "0.13.0"
 
 [[package]]
 name = "redhaven-tenantry-macros"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "proc-macro2",
  "quote",

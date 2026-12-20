@@ -3,14 +3,15 @@
 //! these tenants.
 
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use laravel::config::app::Environment;
 use laravel::db::{self, Condition, Connection, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::event::Event;
 use laravel::queue::{Next, middleware};
 use laravel::{storage, str};
+use redhaven_tenant::{Current, Id, Listing, Reach, Reaching, Work};
 use serde_json::Value;
 
 use crate::guard::TenantTable;
@@ -330,6 +331,8 @@ async fn write(tenant: &Tenant, generation: &str) -> laravel::Result<()> {
             let row =
                 values! { id: tenant.id.as_str(), data: &tenant.data, generation: generation };
             db::table("tenants").insert(row).await?;
+            let gate = values! { id: tenant.id.as_str(), generation: generation };
+            db::table("tenant_gates").insert(gate).await?;
             let domains = tenant.domains.iter();
             let domains: Vec<_> = domains
                 .map(|domain| values! { domain: domain, tenant_id: tenant.id.as_str() })
@@ -377,6 +380,7 @@ pub(crate) struct TenantRows {
     join_keys: Vec<String>,
     connection: Option<&'static str>,
     takes: Option<fn(&TenantId) -> bool>,
+    locked_first: bool,
 }
 
 impl TenantRows {
@@ -391,10 +395,15 @@ impl TenantRows {
             join_keys: table.join_keys().to_vec(),
             connection,
             takes,
+            locked_first: false,
         }
     }
 
     pub(crate) fn with_the_tables_of_packages(named: Vec<Self>) -> Vec<Self> {
+        let marked: Vec<&str> = redhaven_tenant::tenant_tables()
+            .filter(|table| table.is_locked_first())
+            .map(redhaven_tenant::TenantTable::table)
+            .collect();
         let mut packages: Vec<(&str, &str)> = redhaven_tenant::tenant_tables()
             .map(|table| (table.table(), table.column()))
             .filter(|(table, _)| !named.iter().any(|row| row.table == *table))
@@ -408,11 +417,16 @@ impl TenantRows {
                 join_keys: Vec::new(),
                 connection: None,
                 takes: None,
+                locked_first: false,
             });
 
-        deleted_after_the_tables_of_the_application
+        let mut rows: Vec<Self> = deleted_after_the_tables_of_the_application
             .chain(named)
-            .collect()
+            .collect();
+        for row in &mut rows {
+            row.locked_first = marked.contains(&row.table.as_str());
+        }
+        rows
     }
 }
 
@@ -431,13 +445,16 @@ async fn delete_rows(
     central: &Connection,
     application: &str,
     id: &TenantId,
+    locked_first: bool,
 ) -> laravel::Result<()> {
     let config = laravel::config();
     let tables = config
         .get::<Tenancy>()
         .map_or(&[][..], |tenancy| &tenancy.rows);
     let named_last_refers_to_the_ones_before = tables.iter().rev();
-    for table in named_last_refers_to_the_ones_before {
+    let tables =
+        named_last_refers_to_the_ones_before.filter(|table| table.locked_first == locked_first);
+    for table in tables {
         let connection = match table.connection {
             Some(name) if name != application => db::connection(name)?,
             _ => central.clone(),
@@ -611,6 +628,7 @@ fn a_second_run_can_cure(error: &laravel::Error) -> bool {
         ErrorKind::Deadlock,
         ErrorKind::SerializationFailure,
         ErrorKind::ForeignKeyViolation,
+        ErrorKind::Busy,
     ];
     let record_has_changed_since_last_read = 1020;
 
@@ -620,37 +638,123 @@ fn a_second_run_can_cure(error: &laravel::Error) -> bool {
     })
 }
 
-async fn remove(id: &TenantId) -> laravel::Result<bool> {
-    let application = db::default_connection()?;
+fn joins_a_transaction(application: &Connection) -> bool {
     let a_test_keeps_the_connection_in_its_transaction =
         laravel::config().app.env == Environment::Testing;
-    let joins_a_transaction =
-        application.in_transaction() || a_test_keeps_the_connection_in_its_transaction;
+
+    application.in_transaction() || a_test_keeps_the_connection_in_its_transaction
+}
+
+async fn refuses_or_joins(id: &TenantId) -> laravel::Result<bool> {
+    let application = db::default_connection()?;
+    let gate_and_row = match application.driver() {
+        Driver::Postgres => GATE_AND_ROW_ON_POSTGRES,
+        _ => GATE_AND_ROW,
+    };
+    let read = application
+        .query(gate_and_row)
+        .bind(id.as_str())
+        .bind(id.as_str());
+    let (gate, row): (i64, i64) = match read.use_write_connection().select_one().await? {
+        Some(read) => (read.try_get(0)?, read.try_get(1)?),
+        None => (0, 0),
+    };
+    if gate == 0 && row > 0 {
+        return Err(Error::NoGate { id: id.clone() }.into());
+    }
+    let joins = joins_a_transaction(&application);
+    if application.driver() != Driver::Postgres || !joins {
+        return Ok(joins);
+    }
+    let level = application.query("SELECT current_setting('transaction_isolation')");
+    let level = level.scalar::<String>().await?.unwrap_or_default();
+    if level == "read committed" {
+        return Ok(joins);
+    }
+
+    Err(Error::DeleteNeedsReadCommitted {
+        id: id.clone(),
+        level: level.to_ascii_uppercase(),
+    }
+    .into())
+}
+
+const GATE_AND_ROW: &str = "SELECT (SELECT COUNT(*) FROM tenant_gates WHERE id = ?), (SELECT \
+    COUNT(*) FROM tenants WHERE id = ?)";
+
+const GATE_AND_ROW_ON_POSTGRES: &str = "SELECT (SELECT COUNT(*) FROM tenant_gates WHERE id = $1), \
+    (SELECT COUNT(*) FROM tenants WHERE id = $2)";
+
+const EXCLUDES_EACH_HOLD_AND_EACH_DELETE_OF_THE_TENANT: &str =
+    "SELECT pg_advisory_xact_lock(hashtextextended($1, 1936028277))";
+
+async fn again_while_sqlite_is_busy<W>(work: impl Fn() -> W) -> laravel::Result<()>
+where
+    W: Future<Output = laravel::Result<()>>,
+{
+    let mut attempt = 1;
+    loop {
+        match work().await {
+            Err(error) if attempt < ATTEMPTS && is_busy(&error) => attempt += 1,
+            done => return done,
+        }
+    }
+}
+
+fn is_busy(error: &laravel::Error) -> bool {
+    let server = error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error);
+
+    server.is_some_and(|server| server.kind == ErrorKind::Busy)
+}
+
+async fn remove(id: &TenantId) -> laravel::Result<bool> {
+    let application = db::default_connection()?;
+    let joins_a_transaction = joins_a_transaction(&application);
     let (own, attempts) = if joins_a_transaction {
         (None, 1)
     } else {
         (of_its_own_at_read_committed(&application)?, ATTEMPTS)
     };
     let connection = own.clone().unwrap_or_else(|| application.clone());
+    let postgres = connection.driver() == Driver::Postgres;
     let mut attempt = 1;
     let removed = loop {
         let removed = connection
             .transaction(async |_| {
-                let row = || {
-                    connection
-                        .table("tenants")
-                        .filter(col("id").eq(id.as_str()))
+                let of_the_tenant =
+                    |table| connection.table(table).filter(col("id").eq(id.as_str()));
+                if postgres && !joins_a_transaction {
+                    let level = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
+                    connection.query(level).statement().await?;
+                }
+                if postgres {
+                    let lock = connection.query(EXCLUDES_EACH_HOLD_AND_EACH_DELETE_OF_THE_TENANT);
+                    lock.bind(id.as_str()).statement().await?;
+                }
+                let gate = of_the_tenant("tenant_gates").select(["generation"]);
+                let Some(gate) = gate.lock_for_update().get::<Gate>().await?.pop() else {
+                    if of_the_tenant("tenants").exists().await? {
+                        return Err(Error::NoGate { id: id.clone() }.into());
+                    }
+                    return Ok(None);
                 };
-                let generation = row()
-                    .lock_for_update()
-                    .value::<String>("generation")
-                    .await?;
-                delete_rows(&connection, application.name(), id).await?;
+                delete_rows(&connection, application.name(), id, true).await?;
+                if joins_a_transaction {
+                    of_the_tenant("tenants")
+                        .update(values! { down: true })
+                        .await?;
+                }
+                let row = of_the_tenant("tenants").lock_for_update();
+                row.value::<String>("id").await?;
+                delete_rows(&connection, application.name(), id, false).await?;
                 for table in ["domains", "tenant_impersonations"] {
                     delete_by_the_tenant_column(&connection, table, "tenant_id", id).await?;
                 }
-                let removed = row().delete().await?;
-                Ok((removed > 0).then_some(generation))
+                of_the_tenant("tenant_gates").delete().await?;
+                of_the_tenant("tenants").delete().await?;
+                Ok(Some(gate.generation))
             })
             .await;
         match removed {
@@ -675,7 +779,7 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
     let Some(generation) = removed else {
         return Ok(false);
     };
-    database::deleted(id, generation.map(Generation::from));
+    database::deleted(id, Some(Generation::from(generation)));
     Ok(true)
 }
 
@@ -683,30 +787,38 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 /// [`path`](crate::path) puts its files, its rows in each
 /// [tenant table](crate::TenantryServiceProvider::tenant_table), its domains, and its row.
 ///
-/// It takes the tenant [down](down) first, inside the lock on the tenant's database, so no request
-/// writes to a tenant that loses its database. The row goes last, so no new tenant gets the ID
-/// while the database or a file stays. The rows of the tenant tables go in the transaction that
-/// removes the row, so no new tenant reads them. The transaction reads no row without a lock. So
-/// with MariaDB's `innodb_snapshot_isolation` on, a row that other work changes during the delete
-/// doesn't fail it. A [`migrate`] or an [`up`] in any process waits for the drop and the row, so
-/// it doesn't build the database again, or bring up a tenant without one. Then it dispatches
-/// [`TenantDeleted`]. It works on the tenant's database in [`central`](crate::central), so the
-/// [`run`] of another tenant can delete it.
+/// It reads the tenant's gate first, on the writer: its row in `tenant_gates`. A tenant whose row has
+/// no gate makes it return [`Error::NoGate`] before it changes anything. On PostgreSQL, a delete
+/// that joins a transaction at another level than READ COMMITTED returns
+/// [`Error::DeleteNeedsReadCommitted`] then too.
 ///
-/// The transaction locks the tenant's row first. Then it deletes the tenant's rows of each tenant
-/// table, once, then its domains, then its row. Work of the tenant that writes a row with a
-/// foreign key to `tenants.id` waits for the lock, and fails after the delete. When that work
-/// already holds a row that the delete needs, the two deadlock, and the server ends either one:
-/// the work fails, or the delete runs again and deletes the work's row. A row with a foreign key
-/// to another row of the tenant waits and fails too, or makes the delete run again, and the next
-/// run deletes it. Work of the tenant that writes a row without such a key doesn't wait. On MySQL
-/// and MariaDB, the delete of a table waits for a row of the tenant that other work wrote and
-/// hasn't committed, and deletes it. So such a row stays when the work writes it after the delete
-/// of its table. On PostgreSQL, the delete of a table doesn't see a row that commits after the
-/// statement starts, so such a row stays when it commits after the delete of its table starts. At
-/// REPEATABLE READ, PostgreSQL reads each table as it was at the lock, so a row that commits after
-/// the lock stays too. So give each tenant table a foreign key to `tenants.id`, or to a table that
-/// has one.
+/// Then it takes the tenant [down](down), inside the lock on the tenant's database, so no request
+/// writes to a tenant that loses its database. A delete that joins a transaction takes it down
+/// inside its transaction instead, as the order below says. The row goes last, so no new tenant
+/// gets the ID while the database or a file stays. The rows of the tenant tables go in the
+/// transaction that removes the row, so no new tenant reads them. A [`migrate`] or an [`up`] in
+/// any process waits for the drop and the row, so it doesn't build the database again, or bring up
+/// a tenant without one. Then it dispatches [`TenantDeleted`]. It works on the tenant's database in
+/// [`central`](crate::central), so the [`run`] of another tenant can delete it.
+///
+/// The transaction takes its locks in one order. On PostgreSQL, it takes an advisory lock of the
+/// tenant's ID first. Then it locks the tenant's gate, which [`create`] writes and nothing changes.
+/// With one database for all tenants on PostgreSQL, MySQL, or MariaDB, each `redhaven_tenant::hold`
+/// of the tenant gives `Later` while the delete holds the gate. Then
+/// it deletes the tenant's rows of each tenant table that a package marks as locked first. A
+/// delete that joins a transaction takes the tenant down there. Then it locks the tenant's row.
+/// Then it deletes the tenant's rows of each other tenant table, once, then its domains, then its
+/// gate, then its row. Work of the tenant that writes a row with a foreign key to `tenants.id`
+/// waits for the lock, and fails after the delete. When that work already holds a row that the
+/// delete needs, the two deadlock, and the server ends either one: the work fails, or the delete
+/// runs again and deletes the work's row. A row with a foreign key to another row of the tenant
+/// waits and fails too, or makes the delete run again, and the next run deletes it. Work of the
+/// tenant that writes a row without such a key doesn't wait. On MySQL and MariaDB, the delete of a
+/// table waits for a row of the tenant that other work wrote and hasn't committed, and deletes it.
+/// So such a row stays when the work writes it after the delete of its table. On PostgreSQL, the
+/// delete of a table doesn't see a row that commits after the statement starts, so such a row
+/// stays when it commits after the delete of its table starts. So give each tenant table a foreign
+/// key to `tenants.id`, or to a table that has one.
 ///
 /// On MySQL and MariaDB, the transaction runs at READ COMMITTED, on a connection of its own to the
 /// application's database. At REPEATABLE READ, the default of both, a delete also locks the gap
@@ -714,8 +826,9 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 /// tenant's rows would wait. The connection has the settings of the application's connection,
 /// without its replica. The delete closes it when the transaction ends. A read after the delete,
 /// in the same request or command, goes to the writer, as after any write. On PostgreSQL and
-/// SQLite, the transaction runs on the application's connection, at the isolation level that the
-/// application gave it.
+/// SQLite, the transaction runs on the application's connection. On PostgreSQL, it runs at READ
+/// COMMITTED, so each statement reads the rows that committed before it. At REPEATABLE READ, it
+/// would read each table as it was at its first statement, and keep a row that commits after that.
 ///
 /// On MySQL and MariaDB, the delete reads each tenant table through an index whose first part is
 /// the whole tenant column: a B-tree or hash index, and not an invisible or ignored one. It names
@@ -734,14 +847,21 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 /// work does, and waits for its locks. In a task that a transaction's task spawned, the framework
 /// refuses each statement, so the delete fails before it changes anything. In the `testing`
 /// environment, the delete runs on the application's connection, which the test holds in its
-/// transaction. With the binary log on and `binlog_format` at `STATEMENT`, MySQL and MariaDB
-/// refuse a write at READ COMMITTED. So there the connection of its own keeps the level of the
-/// session, REPEATABLE READ by default. In each of these cases, an insert of another tenant beside
-/// the tenant's rows can wait for the end of the delete.
+/// transaction, and joins it. A joined delete on PostgreSQL runs at the level of the transaction,
+/// so it refuses one at another level than READ COMMITTED. A joined delete that fails leaves the
+/// tenant up, because its take down rolls back with it. With a database for each tenant, the drop
+/// comes before the transaction, so a joined delete that fails after the drop leaves the tenant up
+/// without its database. A second delete does the rest. With the binary log on and
+/// `binlog_format` at `STATEMENT`, MySQL and MariaDB refuse a write at READ COMMITTED. So there the
+/// connection of its own keeps the level of the session, REPEATABLE READ by default. In each of
+/// these cases, an insert of another tenant beside the tenant's rows can wait for the end of the
+/// delete.
 ///
 /// When its own transaction ends with a deadlock, a serialization failure, MariaDB's error 1020,
-/// or a foreign key error, the delete runs it again from the start. It runs the transaction at
-/// most three times in all, and then returns the last error. Work of the tenant that writes during
+/// a foreign key error, or SQLite's busy error, the delete runs it again from the start. With
+/// MariaDB's `innodb_snapshot_isolation` on, a row that other work changes during the delete
+/// causes error 1020. It runs the transaction at most three times in all, and then returns the
+/// last error. Its take down of the tenant runs again the same way, for SQLite's busy error alone. Work of the tenant that writes during
 /// the delete causes each of these, and a later run deletes what it wrote. A row that stays causes
 /// a foreign key error too, such as a row of another tenant, or of a table that isn't a tenant
 /// table, that refers to a row of the tenant. The server's error doesn't say whose row refers, so
@@ -800,10 +920,13 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 ///
 /// # Errors
 ///
-/// Returns an error when the tenant doesn't exist, when the database can't be dropped, when a disk
-/// can't delete the directory, when the server refuses the connection of its own, such as at its
-/// connection limit, or when the last run of the transaction fails. The tenant stays then, down,
-/// and a second `delete` does the rest. An [`up`] of the tenant then returns
+/// Returns [`Error::NoGate`] when the tenant has no gate, and on PostgreSQL
+/// [`Error::DeleteNeedsReadCommitted`] when it joins a transaction at another level than READ
+/// COMMITTED. Neither changes anything. Returns an error when the tenant doesn't exist, when the
+/// database can't be dropped, when a disk can't delete the directory, when the server refuses the
+/// connection of its own, such as at its connection limit, or when the last run of the transaction
+/// fails. The tenant stays then, down, unless the delete joined a transaction, and a second
+/// `delete` does the rest. An [`up`] of the tenant then returns
 /// [`Error::Unmigrated`]. It also returns the error of a listener that fails, and the tenant is
 /// gone then. A tenant migration that calls it gets [`Error::MigratesInMigration`], and the tenant
 /// stays up.
@@ -811,12 +934,19 @@ pub async fn delete(id: impl Into<TenantId>) -> laravel::Result<()> {
     let unlocked = database::Unlocked::here()?;
     let id = id.into();
     let tenant = known(id.clone()).await?;
+    let joins_a_transaction = central(|| refuses_or_joins(&id)).await?;
 
     let removed = async {
         delete_files(&id).await?;
         central(|| remove(&id)).await
     };
-    let destroyed = central(|| database::destroy(unlocked, &tenant, set_down(&id, true), removed));
+    let down = async {
+        if joins_a_transaction {
+            return Ok(());
+        }
+        again_while_sqlite_is_busy(|| set_down(&id, true)).await
+    };
+    let destroyed = central(|| database::destroy(unlocked, &tenant, down, removed));
     if !Box::pin(destroyed).await? {
         return Err(Error::UnknownTenant { id: tenant.id }.into());
     }
@@ -1048,7 +1178,9 @@ async fn set_down(id: &TenantId, down: bool) -> laravel::Result<()> {
 /// Inside `work`, [`id`](crate::id) returns the tenant's ID and [`scope`](crate::scope) filters on it. With a
 /// [tenant database](crate::TenantryServiceProvider::tenant_database), the tenant's database is
 /// also the default connection of `work`. With the `tenants` table, it reads the tenant's
-/// generation for [`key`](crate::key), once in each request, job, or command.
+/// generation for [`key`](crate::key) from the tenant's gate in `tenant_gates`, once in each
+/// request, job, or command. An ID without a gate names no tenant, and its work gets no
+/// generation.
 ///
 /// `work` is a closure, because a query picks its connection when it is built. The closure runs
 /// as the tenant, so what it builds belongs to the tenant.
@@ -1117,7 +1249,7 @@ static STALE_READS: AtomicU64 = AtomicU64::new(0);
 
 async fn read_generation((id, _): (TenantId, u64)) -> laravel::Result<Option<Generation>> {
     let read = central(|| {
-        db::table("tenants")
+        db::table("tenant_gates")
             .filter(col("id").eq(id.as_str()))
             .value::<String>("generation")
     });
@@ -1213,4 +1345,266 @@ pub(crate) async fn prepare(tenant: &Tenant) -> laravel::Result<usize> {
     };
 
     database::prepare(tenant, generation, still_known).await
+}
+
+redhaven_tenant::tenancy!(
+    redhaven_tenant::Tenancy::new(env!("CARGO_PKG_NAME")).visits(visit, hold, connection, list)
+);
+
+fn keeps_tenants() -> bool {
+    laravel::config()
+        .get::<Tenancy>()
+        .is_some_and(Tenancy::keeps_tenants)
+}
+
+fn visit(current: Current, work: Work) -> Reaching {
+    Box::pin(async move {
+        match current {
+            Current::Central => {
+                central(|| work).await;
+                Ok(Reach::Yes)
+            }
+            Current::Tenant(id) => Ok(visit_tenant(id, work).await?),
+            _ => Err(Error::NoTenant.into()),
+        }
+    })
+}
+
+async fn visit_tenant(id: Id, work: Work) -> laravel::Result<Reach> {
+    let Ok(id) = TenantId::new(id.as_str()) else {
+        return Ok(Reach::Gone);
+    };
+    if !keeps_tenants() {
+        tenant::within(id, None, None, || work).await;
+        return Ok(Reach::Yes);
+    }
+    if tenant::connection(&id).is_none() {
+        let generation = read_gate(&id).await?;
+        tenant::within(id, None, generation.map(Generation::from), || work).await;
+        return Ok(Reach::Yes);
+    }
+    let row = find(&id).await?;
+    let gate = read_gate(&id).await?;
+    let (Some(row), Some(generation)) = (row, gate) else {
+        return Ok(Reach::Gone);
+    };
+    let row = Arc::new(row);
+    database::register(&row).await?;
+    let generation = Some(Generation::from(generation));
+    tenant::within(id, Some(row), generation, || work).await;
+
+    Ok(Reach::Yes)
+}
+
+#[derive(db::FromRow)]
+struct Gate {
+    generation: String,
+}
+
+async fn read_gate(id: &TenantId) -> laravel::Result<Option<String>> {
+    let gate = central(|| {
+        db::table("tenant_gates")
+            .select(["generation"])
+            .filter(col("id").eq(id.as_str()))
+            .get::<Gate>()
+    });
+
+    Ok(gate.await?.pop().map(|gate| gate.generation))
+}
+
+fn hold() -> Reaching {
+    let scope = Scope::current();
+    let keeps_tenants = keeps_tenants();
+
+    Box::pin(async move {
+        if !keeps_tenants {
+            return Ok(Reach::Yes);
+        }
+        if !db::in_transaction()? {
+            return Err(Error::HoldOutsideATransaction.into());
+        }
+        let Some(Scope::Tenant(id, _, generation)) = scope else {
+            return Err(Error::NoTenant.into());
+        };
+        let held = match tenant::central_connection() {
+            Some(_) => central(|| read_gate(&id)).await.map(|gate| match gate {
+                Some(gate) => Gated::Read(gate),
+                None => Gated::Absent,
+            }),
+            None => gate_of_this_transaction(&id).await,
+        };
+        let reach = match held? {
+            Gated::Read(gate) if Some(gate.as_str()) != generation.as_deref() => Reach::Gone,
+            Gated::Read(_) => Reach::Yes,
+            Gated::Busy => Reach::Later,
+            Gated::Absent => without_a_gate(&id, generation.is_some()).await?,
+        };
+        if reach == Reach::Gone {
+            STALE_READS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        Ok(reach)
+    })
+}
+
+enum Gated {
+    Read(String),
+    Busy,
+    Absent,
+}
+
+const SHARE_THE_GATE_UNLESS_A_DELETE_HOLDS_IT_OR_WAITS_FOR_IT: &str = "SELECT generation, \
+    pg_try_advisory_xact_lock_shared(hashtextextended($1, 1936028277)) FROM tenant_gates WHERE id \
+    = $2 FOR KEY SHARE SKIP LOCKED";
+
+const WHETHER_A_DELETE_HOLDS_THE_GATE: &str =
+    "SELECT EXISTS (SELECT 1 FROM tenant_gates WHERE id = $1)";
+
+async fn gate_of_this_transaction(id: &TenantId) -> laravel::Result<Gated> {
+    let connection = db::default_connection()?;
+    if matches!(connection.driver(), Driver::MySql | Driver::MariaDb)
+        && rolls_back_the_transaction_on_a_lock_error(&connection).await?
+    {
+        return Err(Error::RollsBackOnTimeout.into());
+    }
+    let (share, share_or_fail) = match connection.driver() {
+        Driver::Postgres => return gate_on_postgres(&connection, id).await,
+        Driver::MySql => (
+            "SELECT generation FROM tenant_gates WHERE id = ? FOR SHARE SKIP LOCKED",
+            "SELECT generation FROM tenant_gates WHERE id = ? FOR SHARE NOWAIT",
+        ),
+        Driver::MariaDb => (
+            "SELECT generation FROM tenant_gates WHERE id = ? LOCK IN SHARE MODE SKIP LOCKED",
+            "SELECT generation FROM tenant_gates WHERE id = ? LOCK IN SHARE MODE NOWAIT",
+        ),
+        Driver::Sqlite => {
+            let read = "SELECT generation FROM tenant_gates WHERE id = ?";
+            let gate = connection
+                .query(read)
+                .bind(id.as_str())
+                .select_one()
+                .await?;
+            return gate.map_or(Ok(Gated::Absent), |gate| Ok(Gated::Read(gate.try_get(0)?)));
+        }
+    };
+    let gate = connection.query(share).bind(id.as_str()).select_one();
+    if let Some(gate) = gate.await? {
+        return Ok(Gated::Read(gate.try_get(0)?));
+    }
+    let locked = connection
+        .query(share_or_fail)
+        .bind(id.as_str())
+        .select_one();
+    match locked.await {
+        Err(error) if is_locked(&error) => Ok(Gated::Busy),
+        Err(error) => Err(error),
+        Ok(Some(_)) => Ok(Gated::Busy),
+        Ok(None) => Ok(Gated::Absent),
+    }
+}
+
+static ROLLS_BACK_THE_TRANSACTION_ON_A_LOCK_ERROR: OnceLock<bool> = OnceLock::new();
+
+async fn rolls_back_the_transaction_on_a_lock_error(
+    connection: &Connection,
+) -> laravel::Result<bool> {
+    if let Some(rolls_back) = ROLLS_BACK_THE_TRANSACTION_ON_A_LOCK_ERROR.get() {
+        return Ok(*rolls_back);
+    }
+    let set_at_the_start_of_the_server = "SELECT @@GLOBAL.innodb_rollback_on_timeout";
+    let set = connection.query(set_at_the_start_of_the_server);
+    let rolls_back = set.scalar::<i64>().await? == Some(1);
+
+    Ok(*ROLLS_BACK_THE_TRANSACTION_ON_A_LOCK_ERROR.get_or_init(|| rolls_back))
+}
+
+fn is_locked(error: &laravel::Error) -> bool {
+    let lock_wait_ends_at_once = [3572, 1205];
+    let server = error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error);
+
+    server.is_some_and(|server| {
+        server
+            .mysql_errno
+            .is_some_and(|errno| lock_wait_ends_at_once.contains(&errno))
+    })
+}
+
+async fn gate_on_postgres(connection: &Connection, id: &TenantId) -> laravel::Result<Gated> {
+    let gate = connection
+        .query(SHARE_THE_GATE_UNLESS_A_DELETE_HOLDS_IT_OR_WAITS_FOR_IT)
+        .bind(id.as_str())
+        .bind(id.as_str())
+        .select_one();
+    if let Some(gate) = gate.await? {
+        let shared: bool = gate.try_get(1)?;
+        return Ok(match gate.try_get(0)? {
+            generation if shared => Gated::Read(generation),
+            _ => Gated::Busy,
+        });
+    }
+    let held = connection.query(WHETHER_A_DELETE_HOLDS_THE_GATE);
+    let held = held.bind(id.as_str()).scalar::<bool>().await?;
+
+    Ok(if held == Some(true) {
+        Gated::Busy
+    } else {
+        Gated::Absent
+    })
+}
+
+async fn without_a_gate(id: &TenantId, entered_a_tenant: bool) -> laravel::Result<Reach> {
+    let found = central(|| async {
+        let connection = db::default_connection()?;
+        let latest = match connection.driver() {
+            Driver::Postgres => "SELECT 1 FROM tenants WHERE id = $1",
+            Driver::MySql => "SELECT 1 FROM tenants WHERE id = ? FOR SHARE NOWAIT",
+            Driver::MariaDb => "SELECT 1 FROM tenants WHERE id = ? LOCK IN SHARE MODE NOWAIT",
+            Driver::Sqlite => "SELECT 1 FROM tenants WHERE id = ?",
+        };
+        connection
+            .query(latest)
+            .bind(id.as_str())
+            .select_one()
+            .await
+    });
+    match found.await {
+        Err(error) if is_locked(&error) => Ok(Reach::Later),
+        Err(error) => Err(error),
+        Ok(Some(_)) => {
+            laravel::report(Error::NoGate { id: id.clone() });
+            Ok(Reach::Later)
+        }
+        Ok(None) if entered_a_tenant => Ok(Reach::Gone),
+        Ok(None) => Ok(Reach::Yes),
+    }
+}
+
+fn connection() -> Option<String> {
+    match Scope::current() {
+        Some(Scope::Tenant(id, ..)) => tenant::connection(&id),
+        _ => None,
+    }
+}
+
+fn list(after: Option<Id>, limit: u32) -> Listing {
+    let keeps_tenants = keeps_tenants();
+
+    Box::pin(async move {
+        if !keeps_tenants {
+            return Err(Error::NoTenantsTable.into());
+        }
+        let ids = central(|| {
+            let ids = db::table("tenants").select(["id"]).order_by("id");
+            let ids = match &after {
+                Some(after) => ids.filter(col("id").gt(after.as_str())),
+                None => ids,
+            };
+            ids.limit(u64::from(limit)).pluck::<String>("id")
+        });
+        let ids = ids.await?;
+
+        Ok(ids.iter().map(|id| Id::from(id.as_str())).collect())
+    })
 }

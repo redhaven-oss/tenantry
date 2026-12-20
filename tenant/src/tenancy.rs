@@ -153,7 +153,9 @@ pub fn connection() -> Option<String> {
     (visits.connection)()
 }
 
-/// Up to `limit` tenant IDs after `after`, in ascending order; empty past the last.
+/// Up to `limit` tenant IDs after `after`; empty past the last. The order is the tenancy package's
+/// own, and the same on each call, so a page that starts after the last ID of the page before
+/// skips no tenant and gives none twice.
 ///
 /// # Panics
 ///

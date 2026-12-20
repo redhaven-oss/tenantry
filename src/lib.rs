@@ -610,6 +610,59 @@ pub enum Error {
          lock on their tenant's database; do that work after the migrations"
     )]
     MigratesInMigration,
+    /// `redhaven_tenant::hold` ran outside a transaction. It belongs last in the transaction that
+    /// wrote the tenant's rows, on the connection that wrote them.
+    #[error(
+        "`redhaven_tenant::hold` ran outside a transaction; call it last in the transaction that wrote the \
+         tenant's rows, just before its commit, on the connection that wrote them"
+    )]
+    HoldOutsideATransaction,
+    /// On PostgreSQL, [`tenants::delete`] ran inside a transaction at another level than READ
+    /// COMMITTED. At REPEATABLE READ, its deletes would read the tenant's rows as they were before
+    /// its wait for the gate, and miss what work of the tenant committed during that wait. It
+    /// refuses before it changes anything.
+    #[error(
+        "the delete of the tenant `{id}` runs inside a transaction at {level}; on PostgreSQL it runs at READ \
+         COMMITTED, so that each of its deletes sees what work of the tenant committed while it waited. Call \
+         `delete` outside the transaction, or begin the transaction at READ COMMITTED."
+    )]
+    #[status(409)]
+    DeleteNeedsReadCommitted {
+        /// The ID of the tenant.
+        id: TenantId,
+        /// The level of the transaction, such as `REPEATABLE READ`.
+        level: String,
+    },
+    /// A tenant has a row in `tenants` and no gate in `tenant_gates`. [`tenants::create`] writes
+    /// both, and the migration that creates the table gives each tenant its gate. So only code
+    /// that inserts a `tenants` row by hand, such as a seeder or a fixture, leaves such a tenant.
+    /// `redhaven_tenant::hold` reports it and gives `Later`, and [`tenants::delete`] returns it
+    /// before it changes anything.
+    #[error(
+        "the tenant `{id}` has no row in `tenant_gates`; code that inserts a `tenants` row by hand, such as a \
+         seeder or a fixture, inserts its gate too: a row of `tenant_gates` with the same `id` and \
+         `generation`, as `tenants::create` writes"
+    )]
+    NoGate {
+        /// The ID of the tenant without a gate.
+        id: TenantId,
+    },
+    /// MySQL or MariaDB has `innodb_rollback_on_timeout` ON. `redhaven_tenant::hold` reads the
+    /// gate with `NOWAIT`, and a lock that other work holds then rolls back the whole transaction
+    /// of the hold, the writes of the application's own before it too. So with one database for
+    /// all tenants, the hold refuses each transaction on such a server.
+    #[error(
+        "the server has `innodb_rollback_on_timeout` ON; Tenantry's hold needs it OFF, its default, \
+         because a lock error would roll back the whole transaction"
+    )]
+    RollsBackOnTimeout,
+    /// `redhaven_tenant::list` ran in an application without the `tenants` table, so Tenantry
+    /// knows no tenant to list.
+    #[error(
+        "the application has no `tenants` table, so Tenantry can't list its tenants; give the provider a \
+         resolver with `TenantryServiceProvider::identify`, or a tenant database"
+    )]
+    NoTenantsTable,
     /// [`tenants::up`] found a tenant database without each tenant migration, such as the
     /// database of a [delete](tenants::delete) that failed after its drop. The tenant stays down.
     #[error(

@@ -148,6 +148,7 @@ async fn delete_removes_the_rows_of_the_application_first_then_each_package_tabl
             "package_rows",
             "domains",
             "tenant_impersonations",
+            "tenant_gates",
             "tenants",
         ]
     );
