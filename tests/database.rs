@@ -13,11 +13,12 @@ use laravel::config::database::ConnectionConfig;
 use laravel::db::AssertSqlSafe;
 use laravel::db::{self, Driver, col, values};
 use laravel::model::{HasMany, create, model, update};
+use laravel::queue::{IntoMiddleware, Queueable, job};
 use laravel::storage;
 use laravel::testing::prelude::*;
 use redhaven_tenantry::{
-    Error, TenantCondition, TenantMigrations, TenantModel, TenantryServiceProvider, central,
-    migrate, run, scope, tenants,
+    Error, TenantCondition, TenantId, TenantMigrations, TenantModel, TenantryServiceProvider,
+    central, in_tenant, migrate, run, scope, tenants,
 };
 
 async fn bodies() -> laravel::Result<Vec<String>> {
@@ -777,4 +778,55 @@ async fn a_delete_empties_a_database_in_memory_through_its_one_connection(
     tenants::create().id(tenant_id("acme")).await?;
     assert_eq!(run(tenant_id("acme"), bodies).await?, [""; 0]);
     Ok(())
+}
+
+/// A job that writes a note, as `tenant_id` when it has one.
+#[derive(Queueable)]
+struct WriteNote {
+    tenant_id: Option<TenantId>,
+}
+
+#[job(tries = 1)]
+impl WriteNote {
+    fn middleware(&self) -> impl IntoMiddleware {
+        self.tenant_id.clone().map(in_tenant)
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        create!(Note { body: "From a job" }).await?;
+        Ok(())
+    }
+}
+
+/// A job that runs at once, on the `sync` queue connection or by `dispatch_sync`, starts on the
+/// application's database. So in a tenant, its statements on that connection fail, and the job
+/// with `in_tenant` writes in the tenant's database.
+#[laravel::test(app = create)]
+async fn a_job_that_runs_at_once_in_a_tenant_reaches_the_tenants_database_only_with_in_tenant(
+    _app: Application,
+) -> laravel::Result<()> {
+    tenants::create().id(tenant_id("acme")).await?;
+    let acme = || Some(tenant_id("acme"));
+
+    run(tenant_id("acme"), || async {
+        let lost = [
+            laravel::queue::dispatch(WriteNote { tenant_id: None })
+                .await
+                .map(drop),
+            laravel::queue::dispatch_sync(WriteNote { tenant_id: None }).await,
+        ];
+        for job in lost {
+            let error = job.expect_err("the job runs on the application's database");
+            let refused = error.downcast_ref::<Error>();
+            assert!(
+                matches!(refused, Some(Error::LostTenantDatabase { .. })),
+                "{error}"
+            );
+        }
+        laravel::queue::dispatch(WriteNote { tenant_id: acme() }).await?;
+        laravel::queue::dispatch_sync(WriteNote { tenant_id: acme() }).await?;
+        assert_eq!(bodies().await?, ["From a job", "From a job"]);
+        Ok(())
+    })
+    .await
 }

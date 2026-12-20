@@ -351,6 +351,17 @@ pub(crate) fn connection(id: &TenantId) -> Option<String> {
     central_connection().map(|_| connection_of(id))
 }
 
+pub(crate) fn lost_its_database(connection: &str) -> Option<TenantId> {
+    let Some(Scope::Tenant(id, ..)) = Scope::current() else {
+        return None;
+    };
+    let central = central_connection()?;
+    let on_central_by_default =
+        connection == central && db::manager().default_connection_name() == central;
+
+    on_central_by_default.then_some(id)
+}
+
 pub(crate) fn connection_of(id: &TenantId) -> String {
     format!("{A_TENANTS_CONNECTION_STARTS_WITH}{id}")
 }

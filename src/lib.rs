@@ -720,6 +720,26 @@ pub enum Error {
         /// a function that doesn't pass on its caller, such as a model's `find`.
         location: &'static Location<'static>,
     },
+    /// A statement in the [`run`] of a tenant with a
+    /// [database](TenantryServiceProvider::tenant_database) ran on the application's database, as
+    /// the default connection. A job that runs at once, on the `sync` queue connection or by
+    /// `dispatch_sync`, starts on the application's database, in the tenant of its dispatch.
+    ///
+    /// The [`in_tenant`] middleware runs the job in the tenant's database. A statement that names
+    /// the application's connection passes.
+    #[error(
+        "the statement {} runs as the tenant `{tenant}`, on the application's database: a job that runs at \
+         once, on the `sync` queue connection or by `dispatch_sync`, starts there; give the job the tenant's \
+         ID and name the `in_tenant` middleware, or name the application's connection",
+        guard::At(.location)
+    )]
+    LostTenantDatabase {
+        /// The tenant that the work runs as.
+        tenant: TenantId,
+        /// Where the statement was built: a line of the application's code, or of the framework for
+        /// a function that doesn't pass on its caller, such as a model's `find`.
+        location: &'static Location<'static>,
+    },
     /// An insert into a tenant table didn't set its tenant column.
     ///
     /// On a table with [tenant keys](TenantKey), an insert in [`run`] didn't set the key, and then
