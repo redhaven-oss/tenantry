@@ -514,15 +514,18 @@ async fn delete_table(
         Some(name) if name != application => db::connection(name)?,
         _ => central.clone(),
     };
-    let in_the_tenants_database_alone =
-        !connection.schema().has_table(table.table.as_str()).await?;
+    let columns = connection.schema().columns(table.table.as_str()).await?;
+    let in_the_tenants_database_alone = columns.is_empty();
     if in_the_tenants_database_alone {
         return Ok(());
     }
     let joined = !table.join_keys.is_empty();
-    let takes = match table.takes {
-        Some(takes) => takes(id),
-        None => joined || id.is_a::<i64>() || !integer_column(&connection, table).await?,
+    let column = columns.iter().find(|column| column.name == table.column);
+    let takes = if let Some(takes) = table.takes {
+        takes(id)
+    } else {
+        let driver = connection.driver();
+        joined || column.is_none_or(|column| tables::takes(driver, &column.type_name, id))
     };
     if takes && joined {
         let rows = connection.table(table.table.as_str());
@@ -595,15 +598,6 @@ fn is_a_foreign_key_error(error: &laravel::Error) -> bool {
         .and_then(DatabaseError::as_server_error);
 
     server.is_some_and(|server| server.kind == ErrorKind::ForeignKeyViolation)
-}
-
-async fn integer_column(connection: &Connection, table: &TenantRows) -> laravel::Result<bool> {
-    let columns = connection.schema().columns(table.table.as_str()).await?;
-    let as_sqlite_reads_a_type = |name: &str| name.to_ascii_lowercase().contains("int");
-
-    Ok(columns
-        .iter()
-        .any(|column| column.name == table.column && as_sqlite_reads_a_type(&column.type_name)))
 }
 
 async fn delete_by_the_tenant_column(

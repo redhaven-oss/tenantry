@@ -22,7 +22,7 @@ use laravel::config::database::ConnectionConfig;
     reason = "a test drops the application's database by hand, as a person does"
 )]
 use laravel::db::AssertSqlSafe;
-use laravel::db::{self, DatabaseError, ErrorKind, col, values};
+use laravel::db::{self, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::model::model;
 use laravel::testing::prelude::*;
 use redhaven_tenantry::{Error, TenantTable, TenantryServiceProvider, by, tenants};
@@ -1657,6 +1657,167 @@ async fn a_text_id_never_reaches_an_integer_column() -> laravel::Result<()> {
         counted(&hand, 7).await?,
         0,
         "an integer ID takes the column"
+    );
+    Ok(())
+}
+
+/// The number types of each engine, as tables of entries and as tables of the release. Each has
+/// the rows of the tenants `100` and `0`, and a float type also the row of `16777216`.
+fn number_types(driver: Driver) -> &'static [(&'static str, &'static str, &'static str)] {
+    match driver {
+        Driver::Postgres => &[
+            ("e_smallint", "o_smallint", "smallint"),
+            ("e_integer", "o_integer", "integer"),
+            ("e_bigint", "o_bigint", "bigint"),
+            ("e_numeric", "o_numeric", "numeric"),
+            ("e_decimal", "o_decimal", "numeric(20,0)"),
+            ("e_real", "o_real", "real"),
+            ("e_double", "o_double", "double precision"),
+        ],
+        Driver::MySql | Driver::MariaDb => &[
+            ("e_tinyint", "o_tinyint", "tinyint"),
+            ("e_smallint", "o_smallint", "smallint"),
+            ("e_mediumint", "o_mediumint", "mediumint"),
+            ("e_integer", "o_integer", "int"),
+            ("e_unsigned", "o_unsigned", "int unsigned"),
+            ("e_bigint", "o_bigint", "bigint"),
+            ("e_decimal", "o_decimal", "decimal(20,0)"),
+            ("e_real", "o_real", "float"),
+            ("e_double", "o_double", "double"),
+        ],
+        Driver::Sqlite => &[
+            ("e_integer", "o_integer", "integer"),
+            ("e_numeric", "o_numeric", "numeric"),
+            ("e_decimal", "o_decimal", "decimal(20,0)"),
+            ("e_double", "o_double", "real"),
+        ],
+    }
+}
+
+/// Runs `sql`, made of the names and types of `number_types` and of numbers, and gives a count.
+async fn sql(hand: &Application, sql: String) -> laravel::Result<i64> {
+    hand.scope(async || {
+        let connection = db::default_connection()?;
+        if sql.starts_with("SELECT") {
+            let count = connection.query(AssertSqlSafe(sql)).scalar::<i64>().await?;
+            return Ok(count.unwrap_or_default());
+        }
+        connection
+            .query(AssertSqlSafe(sql))
+            .statement()
+            .await
+            .map(|_| 0)
+    })
+    .await
+}
+
+/// 23. A number column takes only an ID that is a whole number as the engine writes it, in the
+/// column's range: no sign but `-`, no leading zero, and for a float type, no larger than the
+/// float holds exactly. So the delete of `0100` or of `acme` keeps the rows of `100` and of `0`,
+/// and the delete of `16777217` keeps the row of `16777216` that a float holds for it. Each type
+/// of each engine, as an entry and as a table of the release.
+#[laravel::test]
+async fn a_number_column_takes_only_a_whole_number_in_its_range() -> laravel::Result<()> {
+    let deployment = Deployment::new("tables_numbers");
+    let hand = migrated(&deployment).await?;
+    let driver = hand.scope(async || Ok::<_, laravel::Error>(db::default_connection()?.driver()));
+    let types = number_types(driver.await?);
+    let mut names = release().tenant_table("notes");
+    for &(entry, own, type_name) in types {
+        for table in [entry, own] {
+            sql(
+                &hand,
+                format!("CREATE TABLE {table} (tenant_id {type_name})"),
+            )
+            .await?;
+            let values = if type_name.contains("real") || type_name.contains("float") {
+                "(100), (0), (16777216)"
+            } else {
+                "(100), (0)"
+            };
+            sql(
+                &hand,
+                format!("INSERT INTO {table} (tenant_id) VALUES {values}"),
+            )
+            .await?;
+        }
+        enter(&hand, "", entry, "tenant_id", false).await?;
+        names = names.tenant_table(own);
+    }
+    let process = process(&deployment, names);
+    create(&process, &["100", "0100", "acme", "16777217", "40000"]).await?;
+    let rows_of = async |table: &str, value: u32| {
+        sql(
+            &hand,
+            format!("SELECT COUNT(*) FROM {table} WHERE tenant_id = {value}"),
+        )
+        .await
+    };
+
+    for id in ["0100", "acme", "16777217", "40000", "100"] {
+        delete(&process, id)
+            .await
+            .map_err(|error| failed(format!("{id}: {error:#}")))?;
+        for &(entry, own, type_name) in types {
+            for table in [entry, own] {
+                let left = i64::from(id != "100");
+                assert_eq!(
+                    rows_of(table, 100).await?,
+                    left,
+                    "{table} {type_name} after {id}"
+                );
+                assert_eq!(
+                    rows_of(table, 0).await?,
+                    1,
+                    "{table} {type_name} after {id}"
+                );
+                if type_name.contains("real") || type_name.contains("float") {
+                    assert_eq!(
+                        rows_of(table, 16_777_216).await?,
+                        1,
+                        "{table} {type_name} after {id}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 23. In an entry's `decimal(20,0)` column, the delete of `01000` keeps the row of the tenant
+/// `1000`, and the delete of `acme` keeps the row of the tenant `0`, which MariaDB reads `'acme'`
+/// as.
+#[laravel::test]
+async fn a_decimal_column_keeps_the_rows_of_another_tenant() -> laravel::Result<()> {
+    let deployment = Deployment::new("tables_decimal");
+    let hand = migrated(&deployment).await?;
+    let create_amounts = "CREATE TABLE amounts (tenant_id decimal(20,0), body varchar(50))";
+    sql(&hand, create_amounts.to_owned()).await?;
+    let notes = process(&deployment, release().tenant_table("notes"));
+    create(&notes, &["1000", "01000", "acme"]).await?;
+    let rows = "INSERT INTO amounts (tenant_id, body) VALUES (1000, 'x'), (0, 'x')";
+    sql(&hand, rows.to_owned()).await?;
+    enter(&hand, "", "amounts", "tenant_id", false).await?;
+
+    delete(&notes, "01000").await?;
+    delete(&notes, "acme").await?;
+
+    let of = async |tenant: &str| {
+        sql(
+            &hand,
+            format!("SELECT COUNT(*) FROM amounts WHERE tenant_id = {tenant}"),
+        )
+        .await
+    };
+    assert_eq!(
+        of("1000").await?,
+        1,
+        "the delete of `01000` took the row of `1000`"
+    );
+    assert_eq!(
+        of("0").await?,
+        1,
+        "the delete of `acme` took the row of `0`"
     );
     Ok(())
 }

@@ -286,16 +286,141 @@ pub(crate) struct Live {
 
 impl Live {
     pub(crate) fn takes(&self, driver: Driver, id: &TenantId) -> bool {
-        let name = self.type_name.to_ascii_lowercase();
-        if self.entry.prefix || !name.contains("int") {
-            return true;
+        self.entry.prefix || takes(driver, &self.type_name, id)
+    }
+}
+
+pub(crate) fn takes(driver: Driver, type_name: &str, id: &TenantId) -> bool {
+    Numbers::of(driver, type_name).is_none_or(|numbers| numbers.take(id.as_str()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Numbers {
+    Whole { min: i128, max: i128 },
+    Digits { whole: Option<u32>, unsigned: bool },
+}
+
+const EXACT_IN_A_FLOAT: i128 = 1 << 24;
+
+const EXACT_IN_A_DOUBLE: i128 = 1 << 53;
+
+impl Numbers {
+    fn of(driver: Driver, type_name: &str) -> Option<Self> {
+        let name = type_name.to_ascii_lowercase();
+        match driver {
+            Driver::Sqlite => Self::of_the_affinity(&name.to_ascii_uppercase()),
+            Driver::Postgres => Self::on_postgres(&name),
+            Driver::MySql | Driver::MariaDb => Self::on_mysql(&name),
         }
-        if driver == Driver::Sqlite || name.contains("bigint") {
-            id.is_a::<i64>()
-        } else if name.contains("smallint") {
-            id.is_a::<i16>()
+    }
+
+    fn of_the_affinity(name: &str) -> Option<Self> {
+        let has = |parts: &[&str]| parts.iter().any(|part| name.contains(part));
+        if has(&["INT"]) {
+            Some(Self::bits(64, false))
+        } else if has(&["CHAR", "CLOB", "TEXT", "BLOB"]) || name.is_empty() {
+            None
+        } else if has(&["REAL", "FLOA", "DOUB"]) {
+            Some(Self::exact(EXACT_IN_A_DOUBLE, None, false))
         } else {
-            id.is_a::<i32>()
+            Some(Self::bits(64, false))
+        }
+    }
+
+    fn on_postgres(name: &str) -> Option<Self> {
+        let (base, args) = Self::parts(name);
+        match base {
+            "smallint" | "int2" => Some(Self::bits(16, false)),
+            "integer" | "int" | "int4" => Some(Self::bits(32, false)),
+            "bigint" | "int8" => Some(Self::bits(64, false)),
+            "numeric" | "decimal" => Some(Self::digits(&args, None, false)),
+            "real" | "float4" => Some(Self::exact(EXACT_IN_A_FLOAT, None, false)),
+            "double" | "float8" => Some(Self::exact(EXACT_IN_A_DOUBLE, None, false)),
+            _ => None,
+        }
+    }
+
+    fn on_mysql(name: &str) -> Option<Self> {
+        let (base, args) = Self::parts(name);
+        let unsigned = name.contains("unsigned");
+        let digits = match args[..] {
+            [precision, scale] => Some(precision.saturating_sub(scale)),
+            _ => None,
+        };
+        match base {
+            "tinyint" => Some(Self::bits(8, unsigned)),
+            "smallint" => Some(Self::bits(16, unsigned)),
+            "mediumint" => Some(Self::bits(24, unsigned)),
+            "int" | "integer" => Some(Self::bits(32, unsigned)),
+            "bigint" => Some(Self::bits(64, unsigned)),
+            "decimal" | "numeric" | "dec" | "fixed" => {
+                Some(Self::digits(&args, Some(10), unsigned))
+            }
+            "float" => Some(Self::exact(EXACT_IN_A_FLOAT, digits, unsigned)),
+            "double" | "real" => Some(Self::exact(EXACT_IN_A_DOUBLE, digits, unsigned)),
+            _ => None,
+        }
+    }
+
+    fn parts(name: &str) -> (&str, Vec<u32>) {
+        let base = name.split(['(', ' ']).next().unwrap_or_default();
+        let inside = name
+            .split_once('(')
+            .and_then(|(_, rest)| rest.split_once(')'));
+        let args = inside.map_or("", |(args, _)| args).split(',');
+
+        (
+            base,
+            args.filter_map(|arg| arg.trim().parse().ok()).collect(),
+        )
+    }
+
+    fn bits(bits: u32, unsigned: bool) -> Self {
+        if unsigned {
+            Self::Whole {
+                min: 0,
+                max: (1 << bits) - 1,
+            }
+        } else {
+            Self::Whole {
+                min: -(1 << (bits - 1)),
+                max: (1 << (bits - 1)) - 1,
+            }
+        }
+    }
+
+    fn digits(args: &[u32], precision: Option<u32>, unsigned: bool) -> Self {
+        let precision = args.first().copied().or(precision);
+        let scale = args.get(1).copied().unwrap_or_default();
+        let whole = precision.map(|precision| precision.saturating_sub(scale));
+
+        Self::Digits { whole, unsigned }
+    }
+
+    fn exact(exact: i128, digits: Option<u32>, unsigned: bool) -> Self {
+        let in_the_digits = digits.map_or(exact, |digits| 10_i128.pow(digits) - 1);
+        let max = exact.min(in_the_digits);
+        let min = if unsigned { 0 } else { -max };
+
+        Self::Whole { min, max }
+    }
+
+    fn take(&self, id: &str) -> bool {
+        let (negative, digits) = id
+            .strip_prefix('-')
+            .map_or((false, id), |digits| (true, digits));
+        let canonical = !digits.is_empty()
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+            && (!digits.starts_with('0') || digits == "0" && !negative);
+        if !canonical {
+            return false;
+        }
+        match *self {
+            Self::Whole { min, max } => id.parse().is_ok_and(|id| (min..=max).contains(&id)),
+            Self::Digits { whole, unsigned } => {
+                let fits = |whole| digits.len() <= whole as usize || digits == "0";
+                !(negative && unsigned) && whole.is_none_or(fits)
+            }
         }
     }
 }
@@ -397,5 +522,189 @@ impl Seen {
         let new = listed.into_iter().filter(|(at, _)| !self.ids.contains(at));
 
         live(connection, release, new.collect(), id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use laravel::db::Driver;
+
+    use super::Numbers;
+
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "each row of a table compares with `Numbers::of`"
+    )]
+    fn whole(min: i128, max: i128) -> Option<Numbers> {
+        Some(Numbers::Whole { min, max })
+    }
+
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "each row of a table compares with `Numbers::of`"
+    )]
+    fn digits(whole: Option<u32>, unsigned: bool) -> Option<Numbers> {
+        Some(Numbers::Digits { whole, unsigned })
+    }
+
+    #[test]
+    fn each_integer_type_of_mysql_and_mariadb_has_its_range() {
+        for driver in [Driver::MySql, Driver::MariaDb] {
+            for (name, numbers) in [
+                ("tinyint", whole(-128, 127)),
+                ("tinyint(4)", whole(-128, 127)),
+                ("tinyint(1)", whole(-128, 127)),
+                ("tinyint(3) unsigned", whole(0, 255)),
+                ("smallint(6)", whole(-32_768, 32_767)),
+                ("smallint unsigned", whole(0, 65_535)),
+                ("mediumint", whole(-8_388_608, 8_388_607)),
+                ("mediumint(8) unsigned", whole(0, 16_777_215)),
+                ("int", whole(-2_147_483_648, 2_147_483_647)),
+                ("int(11)", whole(-2_147_483_648, 2_147_483_647)),
+                ("integer", whole(-2_147_483_648, 2_147_483_647)),
+                ("int(10) unsigned zerofill", whole(0, 4_294_967_295)),
+                ("bigint(20)", whole(i64::MIN.into(), i64::MAX.into())),
+                ("bigint unsigned", whole(0, u64::MAX.into())),
+                ("INT UNSIGNED", whole(0, 4_294_967_295)),
+            ] {
+                assert_eq!(Numbers::of(driver, name), numbers, "{driver:?} {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_other_number_type_of_mysql_and_mariadb_has_its_range() {
+        for driver in [Driver::MySql, Driver::MariaDb] {
+            for (name, numbers) in [
+                ("decimal(20,0)", digits(Some(20), false)),
+                ("decimal(20,0) unsigned", digits(Some(20), true)),
+                ("decimal(10,2)", digits(Some(8), false)),
+                ("decimal(5,5)", digits(Some(0), false)),
+                ("decimal", digits(Some(10), false)),
+                ("decimal(12)", digits(Some(12), false)),
+                ("numeric(6,1)", digits(Some(5), false)),
+                ("dec(4,0)", digits(Some(4), false)),
+                ("fixed(3,0)", digits(Some(3), false)),
+                ("float", whole(-16_777_216, 16_777_216)),
+                ("float unsigned", whole(0, 16_777_216)),
+                ("float(7,4)", whole(-999, 999)),
+                ("float(12,0)", whole(-16_777_216, 16_777_216)),
+                ("double", whole(-(1 << 53), 1 << 53)),
+                ("double(10,2)", whole(-99_999_999, 99_999_999)),
+                ("real", whole(-(1 << 53), 1 << 53)),
+                ("double precision", whole(-(1 << 53), 1 << 53)),
+                ("varchar(255)", None),
+                ("char(36)", None),
+                ("text", None),
+                ("bit(1)", None),
+            ] {
+                assert_eq!(Numbers::of(driver, name), numbers, "{driver:?} {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_number_type_of_postgres_has_its_range() {
+        for (name, numbers) in [
+            ("smallint", whole(-32_768, 32_767)),
+            ("int2", whole(-32_768, 32_767)),
+            ("integer", whole(-2_147_483_648, 2_147_483_647)),
+            ("int", whole(-2_147_483_648, 2_147_483_647)),
+            ("int4", whole(-2_147_483_648, 2_147_483_647)),
+            ("bigint", whole(i64::MIN.into(), i64::MAX.into())),
+            ("int8", whole(i64::MIN.into(), i64::MAX.into())),
+            ("numeric", digits(None, false)),
+            ("numeric(20,0)", digits(Some(20), false)),
+            ("numeric(10,2)", digits(Some(8), false)),
+            ("decimal(5)", digits(Some(5), false)),
+            ("real", whole(-16_777_216, 16_777_216)),
+            ("float4", whole(-16_777_216, 16_777_216)),
+            ("double precision", whole(-(1 << 53), 1 << 53)),
+            ("float8", whole(-(1 << 53), 1 << 53)),
+            ("character varying(255)", None),
+            ("text", None),
+            ("uuid", None),
+            ("money", None),
+        ] {
+            assert_eq!(Numbers::of(Driver::Postgres, name), numbers, "{name}");
+        }
+    }
+
+    #[test]
+    fn each_affinity_of_sqlite_has_its_range() {
+        let integers = whole(i64::MIN.into(), i64::MAX.into());
+        for (name, numbers) in [
+            ("integer", integers.clone()),
+            ("INT", integers.clone()),
+            ("bigint", integers.clone()),
+            ("tinyint", integers.clone()),
+            ("decimal(20,0)", integers.clone()),
+            ("numeric", integers.clone()),
+            ("boolean", integers.clone()),
+            ("real", whole(-(1 << 53), 1 << 53)),
+            ("float", whole(-(1 << 53), 1 << 53)),
+            ("double precision", whole(-(1 << 53), 1 << 53)),
+            ("varchar(255)", None),
+            ("character(20)", None),
+            ("clob", None),
+            ("text", None),
+            ("blob", None),
+            ("", None),
+        ] {
+            assert_eq!(Numbers::of(Driver::Sqlite, name), numbers, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_whole_number_type_takes_a_canonical_integer_in_its_range() {
+        let tinyint = Numbers::Whole {
+            min: -128,
+            max: 127,
+        };
+        for id in ["0", "1", "-1", "127", "-128", "10"] {
+            assert!(tinyint.take(id), "{id}");
+        }
+        for id in [
+            "128", "-129", "01", "-0", "+1", "1a", "acme", "", "-", "1-", "00", "-01",
+        ] {
+            assert!(!tinyint.take(id), "{id}");
+        }
+        let wide = Numbers::Whole {
+            min: 0,
+            max: i128::MAX,
+        };
+        assert!(!wide.take("1234567890123456789012345678901234567890"));
+    }
+
+    #[test]
+    fn a_decimal_type_takes_a_canonical_integer_with_room_for_its_digits() {
+        let five = Numbers::Digits {
+            whole: Some(5),
+            unsigned: false,
+        };
+        for id in ["0", "99999", "-99999", "10000", "7"] {
+            assert!(five.take(id), "{id}");
+        }
+        for id in ["100000", "-100000", "01000", "-0", "+5", "acme", "1.5", ""] {
+            assert!(!five.take(id), "{id}");
+        }
+        let unsigned = Numbers::Digits {
+            whole: Some(5),
+            unsigned: true,
+        };
+        assert!(unsigned.take("5"));
+        assert!(!unsigned.take("-5"));
+        let none = Numbers::Digits {
+            whole: Some(0),
+            unsigned: false,
+        };
+        assert!(none.take("0"));
+        assert!(!none.take("1"));
+        let unbounded = Numbers::Digits {
+            whole: None,
+            unsigned: false,
+        };
+        assert!(unbounded.take(&"9".repeat(100)));
+        assert!(!unbounded.take("0100"));
     }
 }

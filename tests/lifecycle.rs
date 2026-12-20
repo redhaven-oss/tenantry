@@ -107,10 +107,6 @@ const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
          same rows without it. It changes nothing else.",
     ),
     (
-        "registry::integer_column",
-        "Reads the type of a tenant column in the `Remove` step, and changes nothing.",
-    ),
-    (
         "tenant::announce",
         "Dispatches an event. `TenantEntered` is the `Enter` step, and the `Listen` step waits for \
          its listener.",
@@ -215,12 +211,7 @@ const AWAITS: &[(&str, &[&str])] = &[
     ("registry::delete_rows", &["delete_listed", "delete_table"]),
     (
         "registry::delete_table",
-        &[
-            "has_table",
-            "integer_column",
-            "delete",
-            "delete_by_the_tenant_column",
-        ],
+        &["columns", "delete", "delete_by_the_tenant_column"],
     ),
     ("registry::down", &["known", "set_down"]),
     ("registry::free", &["exists", "value"]),
