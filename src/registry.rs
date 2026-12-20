@@ -1399,6 +1399,9 @@ fn hold() -> Reaching {
             Gated::Busy => Reach::Later,
             Gated::Absent => without_a_gate(&id, generation.is_some()).await?,
         };
+        if reach == Reach::Gone {
+            STALE_READS.fetch_add(1, Ordering::SeqCst);
+        }
 
         Ok(reach)
     })

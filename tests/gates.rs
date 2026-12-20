@@ -2079,3 +2079,50 @@ async fn work_of_a_tenant_that_migrate_gave_a_generation_writes_nothing_after_it
 
     deployment.run(deployed(&deployment), test).await
 }
+
+/// One command enters `acme`, and keeps the generation that it read. Another process deletes
+/// `acme`, and creates it again, or only deletes it. The command's next hold gives `Gone`, and the
+/// next entry of `acme` in the command reads the gate again: it gets the new tenant's generation,
+/// and its hold gives `Yes`, or no generation, for an ID without a tenant.
+#[laravel::test]
+async fn an_entry_after_a_hold_that_gave_gone_reads_the_gate_again() -> laravel::Result<()> {
+    let deployment = Deployment::new("remembered");
+    let test = async |_| {
+        tenants::create().id(tenant_id("acme")).await?;
+        let keyed = || run(tenant_id("acme"), || async { Ok(key("x")) });
+        let first = keyed().await?;
+        let in_another_process = async |generation: Option<&str>| {
+            let deleted = [
+                "DELETE FROM domains WHERE tenant_id = 'acme'",
+                "DELETE FROM tenant_gates WHERE id = 'acme'",
+                "DELETE FROM tenants WHERE id = 'acme'",
+            ];
+            for sql in deleted {
+                central(|| async { db::default_connection()?.query(sql).statement().await })
+                    .await?;
+            }
+            let Some(generation) = generation else {
+                return Ok::<(), laravel::Error>(());
+            };
+            let row = values! { id: "acme", data: &json!({}), generation: generation };
+            central(|| db::table("tenants").insert(row)).await?;
+            let gate = values! { id: "acme", generation: generation };
+            central(|| db::table("tenant_gates").insert(gate)).await?;
+            Ok(())
+        };
+        let second = "01jzzzzzzzzzzzzzzzzzzzzzzz";
+        in_another_process(Some(second)).await?;
+
+        assert_eq!(writer(Writes::Item, None, None).await?.0, Reach::Gone);
+        assert_eq!(writer(Writes::Item, None, None).await?.0, Reach::Yes);
+        assert_eq!(keyed().await?, format!("tenant:acme:{second}:x"));
+        assert_ne!(first, format!("tenant:acme:{second}:x"));
+
+        in_another_process(None).await?;
+        assert_eq!(writer(Writes::Item, None, None).await?.0, Reach::Gone);
+        assert_eq!(keyed().await?, "tenant:acme:x");
+        Ok(())
+    };
+
+    deployment.run(deployed(&deployment), test).await
+}
