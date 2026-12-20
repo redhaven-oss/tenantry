@@ -641,6 +641,15 @@ pub enum Error {
         /// The ID of the tenant without a gate.
         id: TenantId,
     },
+    /// MySQL or MariaDB has `innodb_rollback_on_timeout` ON. `redhaven_tenant::hold` reads the
+    /// gate with `NOWAIT`, and a lock that other work holds then rolls back the whole transaction
+    /// of the hold, the writes of the application's own before it too. So the hold refuses each
+    /// transaction on such a server.
+    #[error(
+        "the server has `innodb_rollback_on_timeout` ON; Tenantry's hold needs it OFF, its default, \
+         because a lock error would roll back the whole transaction"
+    )]
+    RollsBackOnTimeout,
     /// `redhaven_tenant::list` ran in an application without the `tenants` table, so Tenantry
     /// knows no tenant to list.
     #[error(

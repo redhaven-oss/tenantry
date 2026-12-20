@@ -3,8 +3,8 @@
 //! these tenants.
 
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use laravel::config::app::Environment;
 use laravel::db::{self, Condition, Connection, DatabaseError, Driver, ErrorKind, col, values};
@@ -1443,6 +1443,11 @@ const WHETHER_A_DELETE_HOLDS_THE_GATE: &str =
 
 async fn gate_of_this_transaction(id: &TenantId) -> laravel::Result<Gated> {
     let connection = db::default_connection()?;
+    if matches!(connection.driver(), Driver::MySql | Driver::MariaDb)
+        && rolls_back_the_transaction_on_a_lock_error(&connection).await?
+    {
+        return Err(Error::RollsBackOnTimeout.into());
+    }
     let (share, share_or_fail) = match connection.driver() {
         Driver::Postgres => return gate_on_postgres(&connection, id).await,
         Driver::MySql => (
@@ -1477,6 +1482,21 @@ async fn gate_of_this_transaction(id: &TenantId) -> laravel::Result<Gated> {
         Ok(Some(_)) => Ok(Gated::Busy),
         Ok(None) => Ok(Gated::Absent),
     }
+}
+
+static ROLLS_BACK_THE_TRANSACTION_ON_A_LOCK_ERROR: OnceLock<bool> = OnceLock::new();
+
+async fn rolls_back_the_transaction_on_a_lock_error(
+    connection: &Connection,
+) -> laravel::Result<bool> {
+    if let Some(rolls_back) = ROLLS_BACK_THE_TRANSACTION_ON_A_LOCK_ERROR.get() {
+        return Ok(*rolls_back);
+    }
+    let set_at_the_start_of_the_server = "SELECT @@GLOBAL.innodb_rollback_on_timeout";
+    let set = connection.query(set_at_the_start_of_the_server);
+    let rolls_back = set.scalar::<i64>().await? == Some(1);
+
+    Ok(*ROLLS_BACK_THE_TRANSACTION_ON_A_LOCK_ERROR.get_or_init(|| rolls_back))
 }
 
 fn is_locked(error: &laravel::Error) -> bool {

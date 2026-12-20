@@ -2515,3 +2515,37 @@ async fn a_delete_of_a_tenant_without_a_gate_drops_no_database() -> laravel::Res
         .run(deployed_with_databases(&deployment), test)
         .await
 }
+
+/// With `innodb_rollback_on_timeout` ON, a lock error rolls back the whole transaction on MySQL
+/// and MariaDB, the application's own writes before the hold too. So the hold refuses each
+/// transaction, with an error that names the fix. With the server's default, OFF, it gives `Yes`.
+/// The server reads the setting at its start: the test reads which one it has.
+#[laravel::test]
+async fn hold_refuses_a_server_that_rolls_back_the_transaction_on_a_lock_error()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("rollback_on_timeout");
+    let test = async |_| {
+        if !matches!(engine(&deployment), Some("mysql" | "mariadb")) {
+            return Ok(());
+        }
+        tenants::create().id(tenant_id("acme")).await?;
+        let setting = "SELECT @@GLOBAL.innodb_rollback_on_timeout";
+        let setting = db::default_connection()?.query(setting).scalar::<i64>();
+        let rolls_back = central(|| setting).await? == Some(1);
+
+        let held = run(tenant_id("acme"), hold_last).await?;
+
+        if rolls_back {
+            let error = held.unwrap_err();
+            assert!(
+                error.starts_with("the server has `innodb_rollback_on_timeout` ON"),
+                "{error}"
+            );
+        } else {
+            assert_eq!(held, Ok(Reach::Yes));
+        }
+        Ok(())
+    };
+
+    deployment.run(deployed(&deployment), test).await
+}
