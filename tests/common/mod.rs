@@ -21,7 +21,7 @@ use laravel::db::{self, Connection, Driver, values};
 use laravel::foundation::ApplicationBuilder;
 use laravel::model::{HasMany, create, model, row};
 use laravel::testing::prelude::*;
-use redhaven_tenantry::{TenantId, TenantModel, TenantryServiceProvider};
+use redhaven_tenantry::{TenantId, TenantModel, TenantryServiceProvider, by};
 
 #[model]
 pub struct User {
@@ -249,8 +249,10 @@ impl Deployment {
             })
     }
 
-    /// Runs `test` in `app`, on new databases. The databases are new before `app` boots, because
-    /// its boot records its tenant tables in the central database.
+    /// Runs `test` in `app`, on new databases. The databases are new, with the list of tenant
+    /// tables, before `app` boots: its boot records its tenant tables there. Without the list, the
+    /// record would run again each second, and its statements would reach the hooks of the test.
+    /// The process that makes the list runs in `testing`, so it records nothing itself.
     pub async fn run<T>(
         &self,
         app: Application,
@@ -260,6 +262,22 @@ impl Deployment {
             .create()
             .scope(async || self.reset().await)
             .await?;
+        let records_nothing = "testing";
+        let migrator = self
+            .configure()
+            .with_env("APP_ENV", records_nothing)
+            .with_providers(|providers| {
+                providers.add(TenantryServiceProvider::new().identify(by::domain()));
+            })
+            .create();
+        migrator
+            .scope(async || {
+                migrator
+                    .command("migrate --force")
+                    .await
+                    .assert_successful();
+            })
+            .await;
         app.clone()
             .scope(async || {
                 app.command("migrate --force").await.assert_successful();
