@@ -2305,3 +2305,105 @@ async fn an_entry_after_a_hold_that_gave_gone_reads_the_gate_again() -> laravel:
 
     deployment.run(deployed(&deployment), test).await
 }
+
+/// A tenant's row without a gate, which another commit changes after the snapshot of the
+/// transaction that holds. At REPEATABLE READ with MariaDB's snapshot isolation on, the hold's
+/// read of the row fails with error 1020, and the hold gives that error: no other work holds a
+/// lock there.
+#[laravel::test]
+async fn hold_gives_the_servers_error_for_a_changed_row_of_a_tenant_without_a_gate()
+-> laravel::Result<()> {
+    at_each_level(
+        [
+            Deployment::new("changed_df"),
+            Deployment::new("changed_rc"),
+            Deployment::new("changed_rr"),
+            Deployment::new("changed_si"),
+        ],
+        async |deployment, level| {
+            if engine(deployment) != Some("mariadb") || level != Level::Snapshot {
+                return Ok(());
+            }
+            let by_hand =
+                values! { id: "acme", data: &json!({}), generation: "01jf3k5f0v8xg1m7c9q2r4t6yw" };
+            central(|| db::table("tenants").insert(by_hand)).await?;
+            let (read, changed) = (Notify::new(), Notify::new());
+            let holds = run(tenant_id("acme"), || async {
+                let mut transaction = db::begin().await?;
+                let held = transaction
+                    .scope(async |_| {
+                        let snapshot = "SELECT COUNT(*) FROM tenants";
+                        db::default_connection()?
+                            .query(snapshot)
+                            .scalar::<i64>()
+                            .await?;
+                        read.notify_one();
+                        after(&changed).await?;
+                        Ok(hold().await)
+                    })
+                    .await;
+                transaction.rollback().await?;
+                held
+            });
+            let change = async {
+                after(&read).await?;
+                let pro = values! { data: &json!({ "plan": "pro" }) };
+                let acme = db::table("tenants").filter(col("id").eq("acme"));
+                central(|| acme.update(pro)).await?;
+                changed.notify_one();
+                Ok::<(), laravel::Error>(())
+            };
+
+            let (held, changed) = tokio::join!(holds, change);
+
+            changed?;
+            let error = held?.unwrap_err();
+            assert!(error.contains("Record has changed"), "{error}");
+            Ok(())
+        },
+    )
+    .await
+}
+
+fn reads_the_gate_again_without_waiting(sql: &str) -> bool {
+    sql.contains("tenant_gates") && sql.contains("nowait")
+}
+
+fn reads_the_row_of_a_tenant_without_a_gate(sql: &str) -> bool {
+    sql.starts_with("select 1 from tenants")
+}
+
+/// On MySQL and MariaDB, the hold reads the gate again with `NOWAIT` when its first read skipped
+/// it, and then reads the tenant's row with `NOWAIT` when the gate isn't there. The hold gives
+/// `Later` for a lock that other work holds, and gives each other error of those reads.
+#[laravel::test]
+async fn hold_gives_each_error_of_its_reads_that_isnt_a_lock_of_other_work() -> laravel::Result<()>
+{
+    let deployment = Deployment::new("read_errors");
+    let test = async |_| {
+        if !matches!(engine(&deployment), Some("mysql" | "mariadb")) {
+            return Ok(());
+        }
+        let by_hand =
+            values! { id: "acme", data: &json!({}), generation: "01jf3k5f0v8xg1m7c9q2r4t6yw" };
+        central(|| db::table("tenants").insert(by_hand)).await?;
+        let away = || vec![laravel::Error::msg("the database is away")];
+
+        let second = Injected::install(reads_the_gate_again_without_waiting);
+        let (held, reads) = second
+            .during(away(), run(tenant_id("acme"), hold_last))
+            .await;
+        assert_eq!(reads, 1);
+        let error = held?.unwrap_err();
+        assert!(error.contains("away"), "{error}");
+
+        let row = Injected::install(reads_the_row_of_a_tenant_without_a_gate);
+        let (held, reads) = row.during(away(), run(tenant_id("acme"), hold_last)).await;
+        assert_eq!(reads, 1);
+        let error = held?.unwrap_err();
+        assert!(error.contains("away"), "{error}");
+        Ok(())
+    };
+
+    deployment.run(deployed(&deployment), test).await
+}
