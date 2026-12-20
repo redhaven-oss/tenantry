@@ -187,7 +187,8 @@ const AWAITS: &[(&str, &[&str])] = &[
             "central(at_read_committed_on_postgres)",
             "delete_files",
             "central(remove)",
-            "central(destroy(again_while_sqlite_is_busy(set_down)))",
+            "again_while_sqlite_is_busy(set_down)",
+            "central(destroy)",
             "dispatch",
         ],
     ),
@@ -214,6 +215,7 @@ const AWAITS: &[(&str, &[&str])] = &[
             "get",
             "exists",
             "delete_rows",
+            "update",
             "value",
             "delete_rows",
             "delete_by_the_tenant_column",
@@ -328,7 +330,9 @@ enum Step {
     /// generation that the work read.
     Work,
     /// `registry::set_down` in `database::destroy`, inside the lock of the database: a delete
-    /// takes the tenant down. A row that another delete removed takes no write.
+    /// takes the tenant down. A row that another delete removed takes no write. A delete that
+    /// joins a transaction writes `down` in the `Remove` step instead, which no other work sees
+    /// before the transaction commits, so the model has the step for a delete of its own.
     Down,
     /// `database::destroy`: drops the database. On SQLite, it drops the tables. The rows of work go
     /// with them.
@@ -342,8 +346,8 @@ enum Step {
     /// COMMITTED and takes the tenant's advisory lock on PostgreSQL, then locks the gate and reads
     /// its generation, and with a database for each tenant, `database::deleted` keeps it in the
     /// process. A tenant without a gate fails the step, and an ID without a tenant removes
-    /// nothing. Then it deletes the rows of the tables marked as locked first, locks the row, and
-    /// deletes the rows of the other tables. On MySQL and MariaDB, the transaction runs at READ COMMITTED, on a
+    /// nothing. Then it deletes the rows of the tables marked as locked first, writes `down`
+    /// in a transaction that it joins, locks the row, and deletes the rows of the other tables. On MySQL and MariaDB, the transaction runs at READ COMMITTED, on a
     /// connection of its own that closes after it. Work of the tenant that writes a row with a
     /// foreign key to the tenant's row waits for the lock. Work of the tenant that writes a row
     /// that a foreign key of a tenant table refers to can make a statement of the transaction

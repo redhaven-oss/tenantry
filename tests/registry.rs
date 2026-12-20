@@ -464,8 +464,10 @@ async fn work_fails_until_migrate_adds_the_gates(_app: Application) -> laravel::
     Ok(())
 }
 
-/// On the tables of 0.7, a delete fails before it removes the tenant's row, and the tenant stays
-/// down. After `migrate` adds the generation and the gates, a second delete removes the tenant.
+/// On the tables of 0.7, a delete fails before it removes the tenant's row. In the `testing`
+/// environment, the delete joins the test's transaction and takes the tenant down in its own
+/// savepoint, so the tenant stays up. After `migrate` adds the generation and the gates, a second
+/// delete removes the tenant.
 #[laravel::test(app = without_the_tenants_table)]
 async fn a_delete_fails_until_migrate_adds_the_generation_and_the_gates(
     _app: Application,
@@ -475,7 +477,7 @@ async fn a_delete_fails_until_migrate_adds_the_generation_and_the_gates(
     let error = tenants::delete(tenant_id("acme")).await.unwrap_err();
     assert!(format!("{error:#}").contains("tenant_gates"), "{error:#}");
     let acme = tenants::find(tenant_id("acme")).await?;
-    assert!(acme.is_some_and(|acme| acme.down), "acme isn't down");
+    assert!(acme.is_some_and(|acme| !acme.down), "acme is gone or down");
 
     migrate_the_tables_of_0_7(&connection).await?;
     tenants::delete(tenant_id("acme")).await?;
@@ -563,9 +565,10 @@ async fn a_delete_that_fails_keeps_the_tenant_for_a_second_delete(
 
     assert!(tenants::delete(tenant_id("acme")).await.is_err());
 
-    // The ID isn't free while a disk can still hold the tenant's files.
-    let kept = Tenant { down: true, ..acme };
-    assert_eq!(tenants::find(tenant_id("acme")).await?, Some(kept));
+    // The ID isn't free while a disk can still hold the tenant's files. In the `testing`
+    // environment, the delete joins the test's transaction, and takes the tenant down only in its
+    // savepoint, after the files, so the tenant stays up.
+    assert_eq!(tenants::find(tenant_id("acme")).await?, Some(acme.clone()));
     assert_stopped!(
         Error::TenantExists { .. },
         [tenants::create().id(tenant_id("acme"))]

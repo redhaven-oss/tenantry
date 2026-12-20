@@ -645,15 +645,16 @@ fn joins_a_transaction(application: &Connection) -> bool {
     application.in_transaction() || a_test_keeps_the_connection_in_its_transaction
 }
 
-async fn at_read_committed_on_postgres(id: &TenantId) -> laravel::Result<()> {
+async fn at_read_committed_on_postgres(id: &TenantId) -> laravel::Result<bool> {
     let application = db::default_connection()?;
-    if application.driver() != Driver::Postgres || !joins_a_transaction(&application) {
-        return Ok(());
+    let joins = joins_a_transaction(&application);
+    if application.driver() != Driver::Postgres || !joins {
+        return Ok(joins);
     }
     let level = application.query("SELECT current_setting('transaction_isolation')");
     let level = level.scalar::<String>().await?.unwrap_or_default();
     if level == "read committed" {
-        return Ok(());
+        return Ok(joins);
     }
 
     Err(Error::DeleteNeedsReadCommitted {
@@ -719,6 +720,11 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
                     return Ok(None);
                 };
                 delete_rows(&connection, application.name(), id, true).await?;
+                if joins_a_transaction {
+                    of_the_tenant("tenants")
+                        .update(values! { down: true })
+                        .await?;
+                }
                 let row = of_the_tenant("tenants").lock_for_update();
                 row.value::<String>("id").await?;
                 delete_rows(&connection, application.name(), id, false).await?;
@@ -888,13 +894,18 @@ pub async fn delete(id: impl Into<TenantId>) -> laravel::Result<()> {
     let unlocked = database::Unlocked::here()?;
     let id = id.into();
     let tenant = known(id.clone()).await?;
-    central(|| at_read_committed_on_postgres(&id)).await?;
+    let joins_a_transaction = central(|| at_read_committed_on_postgres(&id)).await?;
 
     let removed = async {
         delete_files(&id).await?;
         central(|| remove(&id)).await
     };
-    let down = again_while_sqlite_is_busy(|| set_down(&id, true));
+    let down = async {
+        if joins_a_transaction {
+            return Ok(());
+        }
+        again_while_sqlite_is_busy(|| set_down(&id, true)).await
+    };
     let destroyed = central(|| database::destroy(unlocked, &tenant, down, removed));
     if !Box::pin(destroyed).await? {
         return Err(Error::UnknownTenant { id: tenant.id }.into());

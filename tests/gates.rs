@@ -1960,3 +1960,57 @@ async fn a_hold_while_a_delete_holds_the_gate_reports_nothing() -> laravel::Resu
     )
     .await
 }
+
+/// A delete inside a transaction of the application, against a writer that locks the tenant's
+/// order first, and then writes a ticket, whose foreign key reads the tenant's row. The delete
+/// takes the tenant down in its transaction only after the marked tables, so the writer's ticket
+/// doesn't wait for it, and the two never wait for each other in turn. The writer's hold gives
+/// `Later`, and the delete removes each row of the tenant.
+#[laravel::test]
+async fn a_joined_delete_against_a_writer_that_locks_a_marked_row_first_never_deadlocks()
+-> laravel::Result<()> {
+    at_each_level(
+        [
+            Deployment::new("joined_marked_df"),
+            Deployment::new("joined_marked_rc"),
+            Deployment::new("joined_marked_rr"),
+            Deployment::new("joined_marked_si"),
+        ],
+        async |deployment, level| {
+            let refused = engine(deployment) == Some("postgres") && level != Level::ReadCommitted;
+            if deployment.server.is_none() || refused {
+                return Ok(());
+            }
+            acme_and_globex().await?;
+            let (locked, deleting) = (Notify::new(), at(deletes_the_orders));
+            let writes = run(tenant_id("acme"), || async {
+                let mut transaction = db::begin().await?;
+                let written = transaction
+                    .scope(async |_| {
+                        let order = "SELECT id FROM orders WHERE tenant_id = 'acme' FOR UPDATE";
+                        db::default_connection()?.query(order).select().await?;
+                        locked.notify_one();
+                        waits_at(&deleting).await?;
+                        create!(Ticket { subject: "late" }).await?;
+                        hold().await.map_err(failed)
+                    })
+                    .await;
+                transaction.rollback().await?;
+                written
+            });
+            let delete = async {
+                after(&locked).await?;
+                let joined = db::transaction(async |_| tenants::delete(tenant_id("acme")).await);
+                Box::pin(central(|| joined)).await
+            };
+
+            let (written, deleted) = tokio::join!(writes, delete);
+
+            assert_eq!(written?, Reach::Later, "{level:?}");
+            deleted?;
+            assert_eq!(rows_of_acme_and_globex().await?, [0, 6], "{level:?}");
+            Ok(())
+        },
+    )
+    .await
+}
