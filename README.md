@@ -867,6 +867,7 @@ ArchiveProjects { tenant_id: redhaven_tenantry::id()? }.dispatch().await?;
 Things to know:
 
 - A job that runs inline, as the `sync` queue connection does in tests, does inherit the dispatcher's tenant. A job on a worker doesn't. Without the middleware, such a job passes your tests and fails on the worker.
+- With a database for each tenant, a job that runs inline starts on the application's database, in the dispatcher's tenant. Each of its statements on the default connection fails with `Error::LostTenantDatabase`. With the middleware, the job runs in the tenant's database.
 - The worker reads a model in a field of the job before the middleware runs. Carry the ID of a tenant's model, and read the model in `handle`.
 - The `failed` function of a job runs with no tenant. Call `redhaven_tenantry::run` there.
 
