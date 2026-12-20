@@ -15,7 +15,7 @@ use laravel::db::{self, Driver, col, values};
 use laravel::model::create;
 use laravel::testing::prelude::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
@@ -245,7 +245,7 @@ fn deployed_at(deployment: &Deployment, level: Level) -> Application {
         .tenant_model::<Ticket>()
         .tenant_table("replies")
         .tenant_table("items");
-    let statements = level.statements(engine(deployment));
+    let statements = level.statements(deployment);
     deployment
         .configure()
         .with_migrations(ticket_migrations())
@@ -286,13 +286,15 @@ enum Level {
 impl Level {
     fn each(deployment: &Deployment) -> Vec<Self> {
         match engine(deployment) {
-            Some("mariadb") => vec![Self::ReadCommitted, Self::RepeatableRead, Self::Snapshot],
+            Some("mariadb") if has_snapshot_isolation(deployment) => {
+                vec![Self::ReadCommitted, Self::RepeatableRead, Self::Snapshot]
+            }
             Some(_) => vec![Self::ReadCommitted, Self::RepeatableRead],
             None => vec![Self::Default],
         }
     }
 
-    fn statements(self, engine: Option<&str>) -> Vec<&'static str> {
+    fn statements(self, deployment: &Deployment) -> Vec<&'static str> {
         let postgres = match self {
             Self::Default => return Vec::new(),
             Self::ReadCommitted => {
@@ -308,17 +310,45 @@ impl Level {
             Self::Snapshot => "SET SESSION innodb_snapshot_isolation = ON",
             _ => "SET SESSION innodb_snapshot_isolation = OFF",
         };
-        match engine {
+        match engine(deployment) {
             Some("postgres") => vec![postgres, "SET lock_timeout = '5s'"],
-            Some("mysql") => vec![innodb, "SET SESSION innodb_lock_wait_timeout = 5"],
-            Some(_) => vec![
+            Some("mariadb") if has_snapshot_isolation(deployment) => vec![
                 innodb,
                 "SET SESSION innodb_lock_wait_timeout = 5",
                 snapshots,
             ],
+            Some(_) => vec![innodb, "SET SESSION innodb_lock_wait_timeout = 5"],
             None => Vec::new(),
         }
     }
+}
+
+static HAS_SNAPSHOT_ISOLATION: OnceLock<bool> = OnceLock::new();
+
+/// Whether the MariaDB server of the test has `innodb_snapshot_isolation`: 10.6.18, 10.11.8,
+/// 11.4.2, and each later release have it. The test asks once, in an application and on a thread
+/// of its own, since a deployment is built outside both.
+fn has_snapshot_isolation(deployment: &Deployment) -> bool {
+    *HAS_SNAPSHOT_ISOLATION.get_or_init(|| {
+        let app = deployment.configure().create();
+        let asked = std::thread::scope(|scope| {
+            let asks = scope.spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                runtime.expect("a runtime").block_on(app.scope(async || {
+                    let server = deployment.server().expect("a MariaDB server");
+                    let has = "SELECT COUNT(*) FROM information_schema.GLOBAL_VARIABLES WHERE \
+                               VARIABLE_NAME = 'INNODB_SNAPSHOT_ISOLATION'";
+                    let has = server.query(has).scalar::<i64>().await;
+                    server.close().await;
+                    has
+                }))
+            });
+            asks.join().expect("the question of the server's variables")
+        });
+        asked.expect("the server's variables") == Some(1)
+    })
 }
 
 /// Runs `test` at each level of the server, each on databases of its own: those of
