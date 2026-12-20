@@ -3,7 +3,7 @@ name = "redhaven-tenant"
 # 1.x forever, and a version of its own: not the shared version of the workspace. A 2.0 would be a
 # second copy of the crate in a build, so `tests/manifest.rs` fails on any other major version. A
 # release of Tenantry publishes this crate only when crates.io doesn't have this version yet.
-version = "1.0.0"
+version = "1.1.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Which tenant the running work is for: the agreement between a tenancy package and the packages that hold tenant data."
