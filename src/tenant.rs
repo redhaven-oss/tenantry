@@ -498,9 +498,9 @@ where
 /// `key` sends no query. Work keeps the generation that it read, so work of the old tenant that
 /// runs on after the delete keeps the old keys.
 ///
-/// A tenant whose gate has no generation, such as one that an earlier version of Tenantry
-/// created, keeps its keys as they were, such as `tenant:acme:settings`. So does work as an ID
-/// that has no gate. A `run` that can't read the generation returns the
+/// Each gate has a generation: `migrate` gives a new one to each tenant that an earlier version
+/// of Tenantry created without one. Work as an ID that has no gate gets keys without a
+/// generation, such as `tenant:acme:settings`. A `run` that can't read the generation returns the
 /// error, and its work doesn't run, so no work gets another key of its tenant.
 ///
 /// Outside a tenant, it returns `name`. A tenant's key starts with `tenant:`, so keep that

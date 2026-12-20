@@ -2684,9 +2684,10 @@ async fn a_migrate_that_loses_the_database_finishes_on_the_next_run() -> laravel
         let faults = Faults::install();
         // A tenant that is in the `tenants` table, with its gate, and whose database isn't built.
         let unbuilt = async |id: &TenantId| {
-            let tenant = values! { id: id.as_str(), data: &json!({}) };
+            let generation = "01jf3k5f0v8xg1m7c9q2r4t6yw";
+            let tenant = values! { id: id.as_str(), data: &json!({}), generation: generation };
             central(|| db::table("tenants").insert(tenant)).await?;
-            let gate = values! { id: id.as_str() };
+            let gate = values! { id: id.as_str(), generation: generation };
             central(|| db::table("tenant_gates").insert(gate)).await
         };
         unbuilt(&tenant_id("whole")).await?;

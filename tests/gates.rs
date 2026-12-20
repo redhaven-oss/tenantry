@@ -611,8 +611,9 @@ fn runs_of_the_delete() -> Arc<AtomicUsize> {
 
 const AT_ONCE: Duration = Duration::from_secs(1);
 
-/// An application of the release before has tenants and no `tenant_gates`. Its `migrate` creates
-/// the table and gives each tenant its gate, with the generation of its row, or none.
+/// An application of the release before has tenants and no `tenant_gates`. Its `migrate` gives a
+/// new generation to each tenant without one, creates the table, and gives each tenant its gate,
+/// with the generation of its row.
 #[laravel::test]
 async fn after_migrate_every_tenant_has_a_gate_with_its_generation() -> laravel::Result<()> {
     let deployment = Deployment::new("gates_backfill");
@@ -639,7 +640,10 @@ async fn after_migrate_every_tenant_has_a_gate_with_its_generation() -> laravel:
         assert_eq!(gates, generations().await?);
         let ids: Vec<&str> = gates.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, ["acme", "globex", "initech"]);
-        assert_eq!(gates[2].1, None);
+        assert_eq!(gates[1].1.as_deref(), Some("01jf3k5f0v8xg1m7c9q2r4t6yw"));
+        let given = gates[2].1.as_deref().unwrap_or_default();
+        assert_eq!(given.len(), 26, "{given}");
+        assert_ne!(given, gates[0].1.as_deref().unwrap_or_default());
         Ok(())
     };
 
@@ -2013,4 +2017,65 @@ async fn a_joined_delete_against_a_writer_that_locks_a_marked_row_first_never_de
         },
     )
     .await
+}
+
+/// A tenant of the release before without a generation gets one from `migrate`, in its row and its
+/// gate. So work that entered it before its delete gets `Gone` from a hold after it, and writes
+/// nothing of the deleted tenant.
+#[laravel::test]
+async fn work_of_a_tenant_that_migrate_gave_a_generation_writes_nothing_after_its_delete()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("given_generation");
+    let test = async |app: Application| {
+        let application = db::default_connection()?;
+        let gates_of_this_release = "2026_12_20_000000_create_tenant_gates_table";
+        central(|| async {
+            application.schema().drop("tenant_gates").await?;
+            let migrations = application.table("migrations");
+            let gate = migrations.filter(col("migration").eq(gates_of_this_release));
+            gate.delete().await?;
+            let earlier = values! { id: "acme", data: &json!({}), generation: None::<String> };
+            application.table("tenants").insert(earlier).await.map(drop)
+        })
+        .await?;
+        app.command("migrate --force").await.assert_successful();
+        let (entered, deleted) = (Notify::new(), Notify::new());
+        let writes = run(tenant_id("acme"), || async {
+            entered.notify_one();
+            after(&deleted).await?;
+            let mut transaction = db::begin().await?;
+            let reach = transaction
+                .scope(async |_| {
+                    write(Writes::Item).await?;
+                    hold().await.map_err(failed)
+                })
+                .await?;
+            if reach == Reach::Yes {
+                transaction.commit().await?;
+            } else {
+                transaction.rollback().await?;
+            }
+            Ok::<_, laravel::Error>(reach)
+        });
+        let delete = async {
+            after(&entered).await?;
+            let done = tenants::delete(tenant_id("acme")).await;
+            deleted.notify_one();
+            done
+        };
+
+        let (written, done) = tokio::join!(writes, delete);
+
+        done?;
+        assert_eq!(written?, Reach::Gone);
+        let items = central(|| {
+            db::table("items")
+                .filter(col("tenant_id").eq("acme"))
+                .count()
+        });
+        assert_eq!(items.await?, 0);
+        Ok(())
+    };
+
+    deployment.run(deployed(&deployment), test).await
 }

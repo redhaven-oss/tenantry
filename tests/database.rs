@@ -94,17 +94,19 @@ async fn a_second_create_keeps_the_connection_of_the_first(
 
 /// In a test, a delete keeps the tenant's database, and the create of a new acme uses its tables.
 /// A run of the old acme that started before the delete fails at its next statement there, so the
-/// new acme reads nothing of it. The old acme has no generation, as a tenant of an earlier version.
+/// new acme reads nothing of it. The old acme's rows are written by hand, as a seeder does, with the
+/// generation that the migration of the gates gives a tenant of an earlier version.
 #[laravel::test(app = create)]
-async fn a_run_of_a_tenant_without_a_generation_that_started_before_its_delete_writes_nothing(
+async fn a_run_of_a_tenant_written_by_hand_that_started_before_its_delete_writes_nothing(
     _app: Application,
 ) -> laravel::Result<()> {
     storage::fake("local")?;
     storage::fake("public")?;
-    let earlier = values! { id: "acme", data: &serde_json::json!({}) };
+    let generation = "01jf3k5f0v8xg1m7c9q2r4t6yw";
+    let earlier = values! { id: "acme", data: &serde_json::json!({}), generation: generation };
     central(|| db::table("tenants").insert(earlier)).await?;
-    let gate_of_the_migration = values! { id: "acme" };
-    central(|| db::table("tenant_gates").insert(gate_of_the_migration)).await?;
+    let gate = values! { id: "acme", generation: generation };
+    central(|| db::table("tenant_gates").insert(gate)).await?;
     migrate(tenant_id("acme")).await?;
     let (started, has_started) = tokio::sync::oneshot::channel();
     let (go, goes) = tokio::sync::oneshot::channel::<()>();

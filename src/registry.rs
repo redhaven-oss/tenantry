@@ -758,7 +758,7 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
     let Some(generation) = removed else {
         return Ok(false);
     };
-    database::deleted(id, generation.map(Generation::from));
+    database::deleted(id, Some(Generation::from(generation)));
     Ok(true)
 }
 
@@ -1339,7 +1339,7 @@ async fn visit_tenant(id: Id, work: Work) -> laravel::Result<Reach> {
         return Ok(Reach::Yes);
     }
     if tenant::connection(&id).is_none() {
-        let generation = read_gate(&id).await?.flatten();
+        let generation = read_gate(&id).await?;
         tenant::within(id, None, generation.map(Generation::from), || work).await;
         return Ok(Reach::Yes);
     }
@@ -1350,7 +1350,7 @@ async fn visit_tenant(id: Id, work: Work) -> laravel::Result<Reach> {
     };
     let row = Arc::new(row);
     database::register(&row).await?;
-    let generation = generation.map(Generation::from);
+    let generation = Some(Generation::from(generation));
     tenant::within(id, Some(row), generation, || work).await;
 
     Ok(Reach::Yes)
@@ -1358,10 +1358,10 @@ async fn visit_tenant(id: Id, work: Work) -> laravel::Result<Reach> {
 
 #[derive(db::FromRow)]
 struct Gate {
-    generation: Option<String>,
+    generation: String,
 }
 
-async fn read_gate(id: &TenantId) -> laravel::Result<Option<Option<String>>> {
+async fn read_gate(id: &TenantId) -> laravel::Result<Option<String>> {
     let gate = central(|| {
         db::table("tenant_gates")
             .select(["generation"])
@@ -1394,7 +1394,7 @@ fn hold() -> Reaching {
             None => gate_of_this_transaction(&id).await,
         };
         let reach = match held? {
-            Gated::Read(gate) if gate.as_deref() != generation.as_deref() => Reach::Gone,
+            Gated::Read(gate) if Some(gate.as_str()) != generation.as_deref() => Reach::Gone,
             Gated::Read(_) => Reach::Yes,
             Gated::Busy => Reach::Later,
             Gated::Absent => without_a_gate(&id, generation.is_some()).await?,
@@ -1405,7 +1405,7 @@ fn hold() -> Reaching {
 }
 
 enum Gated {
-    Read(Option<String>),
+    Read(String),
     Busy,
     Absent,
 }

@@ -311,34 +311,17 @@ async fn in_one_database_a_new_tenant_with_a_deleted_tenants_id_reads_none_of_it
     a_new_tenant_reads_none_of_the_values_of_a_deleted_one().await
 }
 
-/// A tenant that an earlier version created has no generation, because the migration that adds
-/// the column writes none.
+/// An ID that the `tenants` table doesn't have gets no generation, so its keys have none.
 #[laravel::test(app = without_databases)]
-async fn a_tenant_without_a_generation_keeps_its_keys(_app: Application) -> laravel::Result<()> {
-    storage::fake("local")?;
-    storage::fake("public")?;
-    let earlier = values! { id: "acme", data: &json!({}) };
-    central(|| db::table("tenants").insert(earlier)).await?;
-    let gate_of_the_migration = values! { id: "acme" };
-    central(|| db::table("tenant_gates").insert(gate_of_the_migration)).await?;
-    cache::put("tenant:acme:greeting", "hello from 0.7", 10.minutes()).await?;
+async fn an_id_without_a_tenant_gets_keys_without_a_generation(
+    _app: Application,
+) -> laravel::Result<()> {
     let greeting = || async { Ok(key("greeting")) };
 
     assert_eq!(
-        run(tenant_id("acme"), greeting).await?,
-        "tenant:acme:greeting"
-    );
-    let kept = run(tenant_id("acme"), cached).await?;
-    assert_eq!(kept, [Some("hello from 0.7".to_owned()), None]);
-    assert_eq!(
         run(tenant_id("globex"), greeting).await?,
-        "tenant:globex:greeting",
-        "an ID that the `tenants` table doesn't have gets no generation"
+        "tenant:globex:greeting"
     );
-
-    tenants::delete(tenant_id("acme")).await?;
-    tenants::create().id(tenant_id("acme")).await?;
-    assert_eq!(run(tenant_id("acme"), cached).await?, [None, None]);
     Ok(())
 }
 
@@ -485,16 +468,18 @@ async fn a_delete_fails_until_migrate_adds_the_generation_and_the_gates(
     Ok(())
 }
 
-/// Adds what `migrate` adds to the tables of 0.7: the `generation` column, and the gate of each
-/// tenant, without a generation.
+/// Adds what `migrate` adds to the tables of 0.7: the `generation` column, a generation for each
+/// tenant, and the gate of each tenant, with its generation.
 async fn migrate_the_tables_of_0_7(connection: &db::Connection) -> laravel::Result<()> {
     let migrated = connection.schema().alter("tenants", |table| {
         table.string("generation").length(26).nullable();
     });
     migrated.await?;
+    let given = values! { generation: "01jf3k5f0v8xg1m7c9q2r4t6yv" };
+    central(|| connection.table("tenants").update(given)).await?;
     let gates = connection.schema().create("tenant_gates", |table| {
         table.string("id").primary();
-        table.string("generation").length(26).nullable();
+        table.string("generation").length(26);
     });
     gates.await?;
     let backfill = "INSERT INTO tenant_gates (id, generation) SELECT id, generation FROM tenants";
