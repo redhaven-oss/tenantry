@@ -7,11 +7,31 @@ mod common;
 use std::time::Duration;
 
 use common::{Before, Deployment, table_migrations};
+use laravel::db::Driver;
 use laravel::testing::prelude::*;
 use redhaven_tenantry::{TenantryServiceProvider, by};
 use tokio::task::JoinSet;
 
 const PROCESSES: usize = 90;
+
+/// The connections that the herd needs at once on MySQL and MariaDB.
+const ROOM: i64 = 250;
+
+/// Raises the server's `max_connections` to `ROOM` on MySQL and MariaDB. On MariaDB 10.11, which
+/// has no TLS, each connect of a process opens a second connection for a moment. At the default
+/// 151, some of the 90 processes then fail to connect at boot, and try again a second later.
+async fn room_for_the_herd() -> laravel::Result<()> {
+    let connection = laravel::db::default_connection()?;
+    if !matches!(connection.driver(), Driver::MySql | Driver::MariaDb) {
+        return Ok(());
+    }
+    let limit = connection.query("SELECT CAST(@@GLOBAL.max_connections AS SIGNED)");
+    if limit.scalar::<i64>().await?.unwrap_or_default() < ROOM {
+        let raise = connection.query("SET GLOBAL max_connections = 250");
+        raise.statement().await?;
+    }
+    Ok(())
+}
 
 fn reads_the_list(sql: &str) -> bool {
     sql.starts_with("select") && sql.contains("from tenant_tables")
@@ -24,7 +44,11 @@ fn reads_the_list(sql: &str) -> bool {
 async fn ninety_processes_that_record_the_same_entries_at_once_all_commit() -> laravel::Result<()> {
     let deployment = Deployment::new("tables_herd");
     let hand = deployment.configure().create();
-    hand.scope(async || deployment.reset().await).await?;
+    hand.scope(async || {
+        deployment.reset().await?;
+        room_for_the_herd().await
+    })
+    .await?;
     let migrator = deployment
         .configure()
         .with_migrations(table_migrations())
@@ -69,13 +93,22 @@ async fn ninety_processes_that_record_the_same_entries_at_once_all_commit() -> l
     while let Some(process) = booted.join_next().await {
         processes.push(process.expect("a boot that ends")?);
     }
+    let reads = || -> Vec<usize> {
+        let reads = befores.iter().map(|before| before.tried(reads_the_list));
+        reads.collect()
+    };
+    let at_boot = reads();
     tokio::time::sleep(Duration::from_millis(1500)).await;
 
-    let runs: Vec<usize> = befores
-        .iter()
-        .map(|before| before.tried(reads_the_list))
-        .collect();
-    assert!(runs.iter().all(|runs| (1..=2).contains(runs)), "{runs:?}");
+    assert!(
+        at_boot.iter().all(|runs| (1..=2).contains(runs)),
+        "{at_boot:?}"
+    );
+    assert_eq!(
+        reads(),
+        at_boot,
+        "a process that tries again a second later didn't commit"
+    );
     let entries = hand.scope(async || laravel::db::table("tenant_tables").count().await);
     assert_eq!(entries.await?, 3);
     drop(processes);

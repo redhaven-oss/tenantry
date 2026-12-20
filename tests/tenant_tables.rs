@@ -382,10 +382,21 @@ async fn during_a_delete(
     reached: &Notify,
     meanwhile: impl AsyncFnOnce() -> laravel::Result<()>,
 ) -> (laravel::Result<()>, laravel::Result<()>) {
+    during(hand, reached, delete(deleting, "acme"), meanwhile).await
+}
+
+/// Runs `the_delete` of `acme` while another connection holds the tenant's row of `notes`, and
+/// `meanwhile` once `reached` tells that the delete deletes the rows of `notes`.
+async fn during(
+    hand: &Application,
+    reached: &Notify,
+    the_delete: impl Future<Output = laravel::Result<()>>,
+    meanwhile: impl AsyncFnOnce() -> laravel::Result<()>,
+) -> (laravel::Result<()>, laravel::Result<()>) {
     let held = Notify::new();
     let delete = async {
         after(&held).await?;
-        delete(deleting, "acme").await
+        the_delete.await
     };
     let other_work = hand.scope(async || {
         let mut config = db::default_connection()?.configuration().clone();
@@ -1690,6 +1701,51 @@ async fn a_row_of_a_table_first_recorded_during_the_delete_goes_at_each_level()
         assert_eq!(list(&hand).await?, [":notes.tenant_id", ":newt.tenant_id"]);
         assert_eq!(rows(&hand, "newt", "acme").await?, 0, "{level}");
     }
+    Ok(())
+}
+
+/// 26. A delete that joins a transaction that read before an entry's record still finds the entry
+/// at the late read. On MySQL and MariaDB, that transaction's plain reads see the list as it was at
+/// the first read, at REPEATABLE READ. The late read locks, and so sees the latest commit.
+#[laravel::test]
+async fn a_delete_in_a_transaction_that_read_before_finds_an_entry_recorded_since()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("tables_read_before");
+    if deployment.server.is_none() {
+        return Ok(());
+    }
+    let hand = migrated(&deployment).await?;
+    let (notes, reached, _) = waiting_at_the_notes(&deployment, release().tenant_table("notes"));
+    create(&notes, &["acme"]).await?;
+    write(&hand, "acme", &["notes"]).await?;
+    let names = release().tenant_table("notes").tenant_table("newt");
+    let writer = process_with(&deployment, names, Before::watching(), None);
+
+    let joined = Box::pin(notes.scope(async || {
+        db::transaction(async |_| {
+            db::table("tenants").count().await?;
+            tenants::delete(tenant_id("acme")).await
+        })
+        .await
+    }));
+    let (deleted, meanwhile) = during(&hand, &reached, joined, async || {
+        writer
+            .scope(async || {
+                let row = values! { tenant_id: "acme", body: "late" };
+                db::table("newt").insert(row).await.map(drop)
+            })
+            .await
+    })
+    .await;
+    deleted?;
+    meanwhile?;
+
+    assert_eq!(list(&hand).await?, [":notes.tenant_id", ":newt.tenant_id"]);
+    assert_eq!(
+        rows(&hand, "newt", "acme").await?,
+        0,
+        "the late read saw the list as it was at the transaction's first read"
+    );
     Ok(())
 }
 
