@@ -307,8 +307,11 @@ async fn a_delete_never_drops_the_database_whose_name_the_server_cuts() -> larav
 
         // `create` refuses this ID, so its row comes from outside Tenantry.
         let cut = tenant_id(format!("{fits}a"));
-        let row = values! { id: cut.as_str(), data: &json!({}) };
+        let generation = "01jf3k5f0v8xg1m7c9q2r4t6yw";
+        let row = values! { id: cut.as_str(), data: &json!({}), generation: generation };
         central(|| db::table("tenants").insert(row)).await?;
+        let gate = values! { id: cut.as_str(), generation: generation };
+        central(|| db::table("tenant_gates").insert(gate)).await?;
         let error = tenants::delete(&cut).await.unwrap_err();
         assert!(
             matches!(error.downcast_ref(), Some(Error::LongDatabaseName { .. })),
@@ -2303,6 +2306,8 @@ async fn a_delete_works_where_the_binary_log_takes_statements() -> laravel::Resu
 /// A read after a delete, in the same request or command, reads the writer, as after any write of
 /// the application's connection. A replica that hasn't applied the delete yet still has the
 /// tenant. The test's replica is a database that holds the tenant's row: no server replicates it.
+/// A second delete that finds the tenant on the replica reads its gate on the writer, and gets
+/// "the tenant doesn't exist".
 #[laravel::test]
 async fn a_read_after_a_delete_reads_the_writer_and_not_a_replica() -> laravel::Result<()> {
     let deployment = Deployment::new("replica");
@@ -2359,6 +2364,12 @@ async fn a_read_after_a_delete_reads_the_writer_and_not_a_replica() -> laravel::
 
         assert!(application.has_modified_records());
         assert!(tenants::find(&acme).await?.is_none());
+        application.set_record_modification_state(false);
+        let again = tenants::delete(&acme).await.unwrap_err();
+        assert!(
+            matches!(again.downcast_ref(), Some(Error::UnknownTenant { .. })),
+            "a delete that the replica sends to a tenant that the writer doesn't have: {again:#}"
+        );
         Ok(())
     };
 

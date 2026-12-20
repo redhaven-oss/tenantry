@@ -646,11 +646,22 @@ fn joins_a_transaction(application: &Connection) -> bool {
 }
 
 async fn refuses_or_joins(id: &TenantId) -> laravel::Result<bool> {
-    let of_the_tenant = |table| db::table(table).filter(col("id").eq(id.as_str()));
-    if !of_the_tenant("tenant_gates").exists().await? && of_the_tenant("tenants").exists().await? {
+    let application = db::default_connection()?;
+    let gate_and_row = match application.driver() {
+        Driver::Postgres => GATE_AND_ROW_ON_POSTGRES,
+        _ => GATE_AND_ROW,
+    };
+    let read = application
+        .query(gate_and_row)
+        .bind(id.as_str())
+        .bind(id.as_str());
+    let (gate, row): (i64, i64) = match read.use_write_connection().select_one().await? {
+        Some(read) => (read.try_get(0)?, read.try_get(1)?),
+        None => (0, 0),
+    };
+    if gate == 0 && row > 0 {
         return Err(Error::NoGate { id: id.clone() }.into());
     }
-    let application = db::default_connection()?;
     let joins = joins_a_transaction(&application);
     if application.driver() != Driver::Postgres || !joins {
         return Ok(joins);
@@ -667,6 +678,12 @@ async fn refuses_or_joins(id: &TenantId) -> laravel::Result<bool> {
     }
     .into())
 }
+
+const GATE_AND_ROW: &str = "SELECT (SELECT COUNT(*) FROM tenant_gates WHERE id = ?), (SELECT \
+    COUNT(*) FROM tenants WHERE id = ?)";
+
+const GATE_AND_ROW_ON_POSTGRES: &str = "SELECT (SELECT COUNT(*) FROM tenant_gates WHERE id = $1), \
+    (SELECT COUNT(*) FROM tenants WHERE id = $2)";
 
 const EXCLUDES_EACH_HOLD_AND_EACH_DELETE_OF_THE_TENANT: &str =
     "SELECT pg_advisory_xact_lock(hashtextextended($1, 1936028277))";
