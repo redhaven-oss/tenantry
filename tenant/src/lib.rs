@@ -105,11 +105,13 @@ mod current;
 mod id;
 mod tenancy;
 mod tenant_table;
+mod visit;
 
 pub use self::current::{Current, current, enter};
 pub use self::id::Id;
-pub use self::tenancy::{Tenancy, tenancy};
+pub use self::tenancy::{Tenancy, connection, hold, list, run, tenancy};
 pub use self::tenant_table::{TenantTable, tenant_tables};
+pub use self::visit::{Listing, Reach, Reaching, Work};
 
 #[doc(hidden)]
 pub mod __private {

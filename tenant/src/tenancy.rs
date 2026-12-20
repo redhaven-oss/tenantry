@@ -1,3 +1,10 @@
+use std::error::Error;
+use std::future::{Ready, ready};
+
+use crate::current::{Current, enter};
+use crate::id::Id;
+use crate::visit::{Listing, Reach, Reaching, Work};
+
 /// What a tenancy package says about itself.
 ///
 /// Its fields are private, so a 1.x release can add to it. A tenancy package submits one with
@@ -9,13 +16,44 @@
 /// with the same ID reads the old tenant's rows.
 pub struct Tenancy {
     name: &'static str,
+    visits: Option<Visits>,
+}
+
+#[derive(Clone, Copy)]
+struct Visits {
+    run: fn(Current, Work) -> Reaching,
+    hold: fn() -> Reaching,
+    connection: fn() -> Option<String>,
+    list: fn(Option<Id>, u32) -> Listing,
 }
 
 impl Tenancy {
     /// A tenancy package named `name`, such as the name of its crate.
     #[must_use]
     pub const fn new(name: &'static str) -> Self {
-        Self { name }
+        Self { name, visits: None }
+    }
+
+    /// Lets background work reach the package's tenants: `run` runs work in a scope, `hold` says
+    /// whether a transaction that wrote the scope's tenant data may commit, `connection` names the
+    /// connection to the scope's tenant's own database, and `list` pages through the tenants' IDs.
+    #[must_use]
+    pub const fn visits(
+        self,
+        run: fn(Current, Work) -> Reaching,
+        hold: fn() -> Reaching,
+        connection: fn() -> Option<String>,
+        list: fn(Option<Id>, u32) -> Listing,
+    ) -> Self {
+        Self {
+            visits: Some(Visits {
+                run,
+                hold,
+                connection,
+                list,
+            }),
+            ..self
+        }
     }
 
     /// The name of the tenancy package.
@@ -65,6 +103,62 @@ fn two_tenancies() -> ! {
         names.len(),
         names.join("`, `"),
     );
+}
+
+/// Runs `work` in the scope `current` through the tenancy package; with no package, enters the
+/// scope and runs it.
+pub fn run(current: Current, work: Work) -> Reaching {
+    match registered() {
+        None => Box::pin(async move {
+            enter(current, work).await;
+            Ok(Reach::Yes)
+        }),
+        Some(Ok(visits)) => (visits.run)(current, work),
+        Some(Err(name)) => Box::pin(without_visits(name)),
+    }
+}
+
+/// Call it last in a transaction that wrote the scope's tenant data, on the connection that wrote
+/// it, just before `COMMIT`: `Yes` means commit, and a delete of the tenant then removes what
+/// commits; anything else means roll back. It never waits for a row lock. Like any statement, it
+/// can wait for a schema change of the package's tables. It can give `Err` with the database's own
+/// error, for example a serialization failure in a transaction whose snapshot is older than the
+/// tenant's delete; roll back and treat it as `Gone`. `Yes` in central work and with no package.
+pub fn hold() -> Reaching {
+    match registered() {
+        None => Box::pin(ready(Ok(Reach::Yes))),
+        Some(Ok(visits)) => (visits.hold)(),
+        Some(Err(name)) => Box::pin(without_visits(name)),
+    }
+}
+
+/// The name of the connection to the scope's tenant's own database, if it has one; `None` in
+/// central work, with no package, and with one database for all tenants.
+#[must_use]
+pub fn connection() -> Option<String> {
+    let visits = registered()?.ok()?;
+    (visits.connection)()
+}
+
+/// Up to `limit` tenant IDs after `after`, in ascending order; empty past the last.
+pub fn list(after: Option<Id>, limit: u32) -> Listing {
+    match registered() {
+        None => Box::pin(ready(Ok(Vec::new()))),
+        Some(Ok(visits)) => (visits.list)(after, limit),
+        Some(Err(name)) => Box::pin(without_visits(name)),
+    }
+}
+
+fn registered() -> Option<Result<Visits, &'static str>> {
+    tenancy().map(|tenancy| tenancy.visits.ok_or(tenancy.name))
+}
+
+fn without_visits<T>(name: &'static str) -> Ready<Result<T, Box<dyn Error + Send + Sync>>> {
+    ready(Err(format!(
+        "The tenancy package `{name}` lets no background work reach its tenants: its `Tenancy` has \
+         no `visits`. Use a release of `{name}` that calls `Tenancy::visits`."
+    )
+    .into()))
 }
 
 /// Submits a [`Tenancy`] at link time.
