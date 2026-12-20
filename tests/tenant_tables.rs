@@ -1032,6 +1032,49 @@ async fn a_marked_entry_that_the_release_doesnt_name_is_deleted_before_the_tenan
     Ok(())
 }
 
+/// 17. A table is named by a release when the release deletes the same rows there: the same
+/// connection, table, column, and prefix. The mark is the table's own, from any of its entries. So
+/// an entry of `remarked` marked by another release warns of nothing in a release that names
+/// `remarked` unmarked, and its delete runs no savepoint. `remarked` still goes before the
+/// tenant's row.
+#[laravel::test]
+async fn a_table_that_the_release_names_with_another_mark_is_named_and_goes_first()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("tables_mark_changed");
+    let hand = migrated(&deployment).await?;
+    create_table(&hand, "remarked").await?;
+    enter(&hand, "", "remarked", "tenant_id", true).await?;
+    let names = release().tenant_table("remarked").tenant_table("notes");
+    let remarked = process(&deployment, names);
+    create(&remarked, &["acme"]).await?;
+    write(&hand, "acme", &["remarked", "notes"]).await?;
+
+    let (deleted, statements, savepoints) = delete_watched(&remarked, "acme").await?;
+    deleted?;
+
+    assert_eq!(
+        list(&hand).await?,
+        [
+            ":remarked.tenant_id locked first",
+            ":notes.tenant_id",
+            ":remarked.tenant_id"
+        ]
+    );
+    assert!(
+        warned_of("remarked").is_empty(),
+        "the release names `remarked`"
+    );
+    assert_eq!(savepoints, 0, "every table is one that the release names");
+    let remarked = at(&statements, deletes_from("remarked"));
+    assert!(
+        remarked < at(&statements, locks_the_row),
+        "an entry marks `remarked`"
+    );
+    assert_eq!(rows(&hand, "remarked", "acme").await?, 0);
+    assert_eq!(rows(&hand, "notes", "acme").await?, 0);
+    Ok(())
+}
+
 /// 11. An entry on a connection that the process doesn't have stops the delete before it changes
 /// anything, with `UnreachableTenantTable`. The tenant stays whole and up.
 #[laravel::test]

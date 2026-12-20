@@ -442,27 +442,34 @@ impl TenantRows {
     }
 }
 
-fn own_tables(locked_first: bool) -> Vec<TenantRows> {
+fn own_tables(marked: impl Fn(&TenantRows) -> bool) -> (Vec<TenantRows>, Vec<TenantRows>) {
     let config = laravel::config();
     let tables = config
         .get::<Tenancy>()
         .map_or(&[][..], |tenancy| &tenancy.rows);
-    let named_last_refers_to_the_ones_before = tables.iter().rev();
-    let tables =
-        named_last_refers_to_the_ones_before.filter(|table| table.locked_first == locked_first);
+    let named_last_refers_to_the_ones_before = tables.iter().rev().cloned();
 
-    tables.cloned().collect()
+    named_last_refers_to_the_ones_before.partition(|table| table.locked_first || marked(table))
+}
+
+fn own_tables_by_mark(seen: &Seen, application: &str) -> (Vec<TenantRows>, Vec<TenantRows>) {
+    own_tables(|table| seen.marks(connection_in_the_list(table, application), &table.table))
+}
+
+fn connection_in_the_list<'a>(table: &'a TenantRows, application: &str) -> &'a str {
+    match table.connection {
+        Some(name) if name != application => name,
+        _ => "",
+    }
 }
 
 pub(crate) fn entries() -> Vec<Entry> {
     let config = laravel::config();
     let application = config.database.default.as_str();
     let mut entries = Vec::new();
-    for table in own_tables(true).iter().chain(&own_tables(false)) {
-        let connection = match table.connection {
-            Some(name) if name != application => name,
-            _ => "",
-        };
+    let (marked, other) = own_tables(|_| false);
+    for table in marked.iter().chain(&other) {
+        let connection = connection_in_the_list(table, application);
         let entry = |column: &str, prefix: bool| Entry {
             connection: connection.to_owned(),
             table: table.table.clone(),
@@ -485,9 +492,12 @@ async fn delete_rows(
     central: &Connection,
     application: &str,
     id: &TenantId,
-    locked_first: bool,
+    (listed, tables): (&[Live], &[TenantRows]),
 ) -> laravel::Result<()> {
-    for table in &own_tables(locked_first) {
+    for listed in listed {
+        delete_listed(central, listed, id).await?;
+    }
+    for table in tables {
         delete_table(central, application, id, table).await?;
     }
 
@@ -856,10 +866,9 @@ async fn remove(id: &TenantId, release: &[Entry], seen: Seen) -> laravel::Result
                     return Ok(None);
                 };
                 let (marked, other) = seen.split();
-                for listed in &marked {
-                    delete_listed(&connection, listed, id).await?;
-                }
-                delete_rows(&connection, application.name(), id, true).await?;
+                let (own_marked, own_other) = own_tables_by_mark(&seen, application.name());
+                let first = (&marked[..], &own_marked[..]);
+                delete_rows(&connection, application.name(), id, first).await?;
                 if joins_a_transaction {
                     of_the_tenant("tenants")
                         .update(values! { down: true })
@@ -870,11 +879,12 @@ async fn remove(id: &TenantId, release: &[Entry], seen: Seen) -> laravel::Result
                 let mut pending = Vec::new();
                 if seen.has_a_live_entry() {
                     let listed = other.into_iter().map(Doomed::Listed);
-                    let own = own_tables(false).into_iter().map(Doomed::Own);
+                    let own = own_other.into_iter().map(Doomed::Own);
                     let doomed = listed.chain(own).collect();
                     (pending, _) = in_passes(&connection, application.name(), id, doomed).await?;
                 } else {
-                    delete_rows(&connection, application.name(), id, false).await?;
+                    let last = (&[][..], &own_other[..]);
+                    delete_rows(&connection, application.name(), id, last).await?;
                 }
                 let late = seen.late(&connection, release, id).await?;
                 pending.extend(late.into_iter().map(Doomed::Listed));

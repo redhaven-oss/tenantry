@@ -212,7 +212,7 @@ const AWAITS: &[(&str, &[&str])] = &[
             "dispatch",
         ],
     ),
-    ("registry::delete_rows", &["delete_table"]),
+    ("registry::delete_rows", &["delete_listed", "delete_table"]),
     (
         "registry::delete_table",
         &[
@@ -236,7 +236,6 @@ const AWAITS: &[(&str, &[&str])] = &[
             "statement",
             "get",
             "exists",
-            "delete_listed",
             "delete_rows",
             "update",
             "value",

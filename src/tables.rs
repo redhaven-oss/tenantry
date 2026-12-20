@@ -28,8 +28,8 @@ impl Entry {
             && self.prefix == other.prefix
     }
 
-    fn is_on_the_table_of(&self, other: &Self) -> bool {
-        self.connection == other.connection && self.table == other.table
+    fn is_named_by(&self, release: &[Self]) -> bool {
+        release.iter().any(|it| it.deletes_the_same_rows_as(self))
     }
 }
 
@@ -230,7 +230,10 @@ async fn warn_of_the_tables_of_other_releases(listed: &[(i64, Entry)], release: 
     let Ok(application) = db::default_connection() else {
         return;
     };
-    for (_, entry) in listed.iter().filter(|(_, entry)| !release.contains(entry)) {
+    for (_, entry) in listed
+        .iter()
+        .filter(|(_, entry)| !entry.is_named_by(release))
+    {
         let Some(Ok(connection)) = connection_of(entry, &application) else {
             continue;
         };
@@ -332,7 +335,7 @@ async fn live(
 ) -> laravel::Result<Vec<Live>> {
     let mut unnamed = Vec::new();
     for (_, entry) in listed {
-        if release.contains(&entry) {
+        if entry.is_named_by(release) {
             continue;
         }
         let Some(on) = connection_of(&entry, connection) else {
@@ -360,14 +363,16 @@ impl Seen {
         !self.live.is_empty()
     }
 
+    pub(crate) fn marks(&self, connection: &str, table: &str) -> bool {
+        let marks = |it: &&Entry| it.connection == connection && it.table == table;
+        self.marked.iter().any(|it| marks(&it))
+    }
+
     pub(crate) fn split(&self) -> (Vec<Live>, Vec<Live>) {
         let mut marked: Vec<Live> = Vec::new();
         let mut other: Vec<Live> = Vec::new();
         for live in &self.live {
-            let is_marked = self
-                .marked
-                .iter()
-                .any(|it| it.is_on_the_table_of(&live.entry));
+            let is_marked = self.marks(&live.entry.connection, &live.entry.table);
             let into = if is_marked { &mut marked } else { &mut other };
             if !into
                 .iter()
