@@ -31,8 +31,14 @@ fn fake_run(state: Current, work: Work) -> Reaching {
     })
 }
 
+/// Gives `Gone` in central work, where `hold` gives `Yes` without the package.
 fn fake_hold() -> Reaching {
-    let reach = reach_of(&current());
+    let state = current();
+    let reach = if state == Current::Central {
+        Ok(Reach::Gone)
+    } else {
+        reach_of(&state)
+    };
     Box::pin(async move { reach })
 }
 
@@ -122,7 +128,6 @@ async fn hold_gives_what_the_package_gives_in_the_scope() {
         (tenant("acme"), Reach::Yes),
         (tenant("busy"), Reach::Later),
         (tenant("gone"), Reach::Gone),
-        (Current::Central, Reach::Yes),
     ] {
         let reach = enter(state, async { hold().await }).await;
 
@@ -133,6 +138,17 @@ async fn hold_gives_what_the_package_gives_in_the_scope() {
     assert_eq!(
         refused.unwrap_err().to_string(),
         "the fake package refuses work outside",
+    );
+}
+
+#[tokio::test]
+async fn hold_gives_yes_in_central_work_without_the_package() {
+    let reach = enter(Current::Central, async { hold().await }).await;
+
+    assert_eq!(
+        reach.unwrap(),
+        Reach::Yes,
+        "the package's `hold` gives `Gone` there"
     );
 }
 

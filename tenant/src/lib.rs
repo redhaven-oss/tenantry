@@ -79,9 +79,12 @@
 //! `COMMIT`. [`connection`] names the connection to the tenant's own database, if it has one.
 //!
 //! A tenancy package lets it do so with [`Tenancy::visits`]. When its `Tenancy` has no `visits`,
-//! `run`, `hold` and `list` give `Err`, and `connection` gives `None`. With no tenancy package,
-//! `run` enters the scope and runs the work, `hold` gives `Yes`, `connection` gives `None`, and
-//! `list` gives no ID.
+//! `run` and `list` give `Err`, `hold` gives `Err` outside central work, and `connection` gives
+//! `None`. With no tenancy package, `run` enters the scope and runs the work, `hold` gives `Yes`,
+//! `connection` gives `None`, and `list` gives no ID.
+//!
+//! `hold` gives `Yes` in central work, and calls no tenancy package there. It calls the `hold` of
+//! the tenancy package only in a tenant's scope and outside every scope.
 //!
 //! A package marks a tenant table with [`TenantTable::locked_first`] when some of its transactions
 //! lock one row of the tenant in that table before they write any other row of the tenant.

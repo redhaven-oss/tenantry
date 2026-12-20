@@ -6,7 +6,7 @@ use std::sync::mpsc;
 
 use redhaven_tenant::__private::inventory;
 use redhaven_tenant::{
-    Current, Id, Tenancy, Work, connection, current, enter, hold, list, run, tenancy,
+    Current, Id, Reach, Tenancy, Work, connection, current, enter, hold, list, run, tenancy,
 };
 
 /// Stands in for a `const fn` builder method of `Tenancy` in a later 1.x release.
@@ -123,12 +123,19 @@ async fn without_visits_run_runs_no_work_and_gives_an_error() {
 }
 
 #[tokio::test]
-async fn without_visits_hold_gives_an_error_in_each_scope() {
-    for state in [tenant("acme"), Current::Central, Current::Outside] {
+async fn without_visits_hold_gives_an_error_in_a_tenant_and_outside() {
+    for state in [tenant("acme"), Current::Outside] {
         let refused = enter(state, async { hold().await }).await;
 
         assert_eq!(refused.unwrap_err().to_string(), WITHOUT_VISITS);
     }
+}
+
+#[tokio::test]
+async fn without_visits_hold_gives_yes_in_central_work() {
+    let reach = enter(Current::Central, async { hold().await }).await;
+
+    assert_eq!(reach.unwrap(), Reach::Yes);
 }
 
 #[tokio::test]

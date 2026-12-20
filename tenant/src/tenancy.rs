@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::future::{Ready, ready};
 
-use crate::current::{Current, enter};
+use crate::current::{Current, current, enter};
 use crate::id::Id;
 use crate::visit::{Listing, Reach, Reaching, Work};
 
@@ -127,6 +127,7 @@ pub fn run(current: Current, work: Work) -> Reaching {
 pub fn hold() -> Reaching {
     match registered() {
         None => Box::pin(ready(Ok(Reach::Yes))),
+        Some(_) if matches!(current(), Current::Central) => Box::pin(ready(Ok(Reach::Yes))),
         Some(Ok(visits)) => (visits.hold)(),
         Some(Err(name)) => Box::pin(without_visits(name)),
     }
