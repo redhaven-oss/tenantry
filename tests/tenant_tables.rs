@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use common::{Before, Deployment, table_migrations, tenant_id};
+use laravel::config::database::ConnectionConfig;
 #[expect(
     clippy::disallowed_types,
     reason = "a test drops the application's database by hand, as a person does"
@@ -35,6 +36,14 @@ pub struct Note {
     pub id: i64,
     pub tenant_id: String,
     pub body: String,
+}
+
+/// A tenant model on a connection of its own, which the processes of the tests don't have.
+#[redhaven_tenantry::tenant_model]
+#[model(connection = "reporting")]
+pub struct Report {
+    pub id: i64,
+    pub tenant_id: String,
 }
 
 /// A release that keeps tenants and names no tenant table. Each test adds its tables.
@@ -771,6 +780,56 @@ async fn after_another_error_at_boot_writes_wait_for_the_first_record() -> larav
     Ok(())
 }
 
+/// 5. The refusal covers each connection that a tenant table of the release names, and no other.
+#[laravel::test]
+async fn after_another_error_at_boot_only_the_connections_of_tenant_tables_refuse_writes()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("tables_elsewhere_refused");
+    migrated(&deployment).await?;
+    let unreadable = Before::hooking(|sql| {
+        if reads_the_list(sql) {
+            return Err(failed("the list is unreadable"));
+        }
+        Ok(())
+    });
+    let central = deployment.url(&deployment.central());
+    let process = deployment
+        .configure()
+        .with_migrations(table_migrations())
+        .with_config(move |config, _| {
+            for name in ["reporting", "elsewhere"] {
+                let connection = ConnectionConfig::new(central.clone());
+                config.database.add_connection(name, connection);
+            }
+        })
+        .with_providers(|providers| {
+            providers.add(unreadable);
+            providers.add(release().tenant_model::<Report>());
+        })
+        .create();
+
+    process
+        .scope(async || {
+            let on = async |name: &str| {
+                let parent = values! { tenant_id: "acme" };
+                db::connection(name)?
+                    .table("parents")
+                    .insert(parent)
+                    .await
+                    .map(drop)
+            };
+            let error = on("reporting")
+                .await
+                .expect_err("`reports` is on `reporting`");
+            assert!(
+                matches!(error.downcast_ref(), Some(Error::Unrecorded { .. })),
+                "{error:#}"
+            );
+            on("elsewhere").await
+        })
+        .await
+}
+
 fn in_testing() -> Application {
     common::configure()
         .with_migrations(table_migrations())
@@ -839,6 +898,20 @@ async fn an_entry_that_names_the_applications_connection_is_stored_with_no_name(
         .await?;
 
     assert_eq!(list(&hand).await?, [":notes.tenant_id", ":newt.tenant_id"]);
+    Ok(())
+}
+
+/// An entry on another connection is stored with the name of the connection, so that a delete in
+/// any process deletes there.
+#[laravel::test]
+async fn an_entry_on_another_connection_is_stored_with_its_name() -> laravel::Result<()> {
+    let deployment = Deployment::new("tables_other_connection");
+    let hand = migrated(&deployment).await?;
+    process(&deployment, release().tenant_model::<Report>())
+        .boot()
+        .await?;
+
+    assert_eq!(list(&hand).await?, ["reporting:reports.tenant_id"]);
     Ok(())
 }
 
@@ -915,7 +988,8 @@ async fn a_table_with_two_entries_that_differ_in_the_mark_is_deleted_before_the_
 }
 
 /// 17. The delete deletes each live entry marked `locked_first` that its release doesn't name
-/// right after it locks the gate, before it locks the tenant's row.
+/// right after it locks the gate, before it locks the tenant's row. An entry on another table
+/// that no entry marks goes after the row.
 #[laravel::test]
 async fn a_marked_entry_that_the_release_doesnt_name_is_deleted_before_the_tenants_row()
 -> laravel::Result<()> {
@@ -924,14 +998,24 @@ async fn a_marked_entry_that_the_release_doesnt_name_is_deleted_before_the_tenan
     let notes = process(&deployment, release().tenant_table("notes"));
     create(&notes, &["acme", "globex"]).await?;
     enter(&hand, "", "newt", "tenant_id", true).await?;
+    enter(&hand, "", "parents", "tenant_id", false).await?;
     write(&hand, "acme", &["notes", "newt"]).await?;
     write(&hand, "globex", &["newt"]).await?;
+    let parent = hand.scope(async || {
+        let row = values! { tenant_id: "acme" };
+        db::table("parents").insert(row).await.map(drop)
+    });
+    parent.await?;
 
     let (deleted, statements, _) = delete_watched(&notes, "acme").await?;
     deleted?;
 
     let newt = at(&statements, deletes_from("newt"));
-    assert!(at(&statements, locks_the_gate) < newt && newt < at(&statements, locks_the_row));
+    let row = at(&statements, locks_the_row);
+    assert!(at(&statements, locks_the_gate) < newt && newt < row);
+    let parents = at(&statements, deletes_from("parents"));
+    assert!(row < parents, "no entry marks `parents`");
+    assert_eq!(rows(&hand, "parents", "acme").await?, 0);
     assert_eq!(rows(&hand, "newt", "acme").await?, 0);
     assert_eq!(rows(&hand, "newt", "globex").await?, 1);
     Ok(())
@@ -1278,6 +1362,39 @@ async fn the_table_of_an_entry_that_refers_to_a_table_of_the_release_goes_first(
     Ok(())
 }
 
+/// 19. A chain of three tables of entries, each of which refers to the one before, goes in three
+/// passes, in the reverse of the list's order.
+#[laravel::test]
+async fn a_chain_of_three_tables_goes_in_three_passes() -> laravel::Result<()> {
+    let deployment = Deployment::new("tables_chain");
+    let hand = migrated(&deployment).await?;
+    let names = release().tenant_table("parents");
+    parent_and_child_of_acme(&deployment, &hand, names).await?;
+    hand.scope(async || {
+        let child = db::table("children").filter(col("tenant_id").eq("acme"));
+        let child = child.value::<i64>("id").await?;
+        let grandchild = values! { tenant_id: "acme", child_id: child };
+        db::table("grandchildren")
+            .insert(grandchild)
+            .await
+            .map(drop)
+    })
+    .await?;
+    for table in ["children", "grandchildren"] {
+        enter(&hand, "", table, "tenant_id", false).await?;
+    }
+    let older = process(&deployment, release());
+
+    let (deleted, _, savepoints) = delete_watched(&older, "acme").await?;
+    deleted?;
+
+    for table in ["parents", "children", "grandchildren"] {
+        assert_eq!(rows(&hand, table, "acme").await?, 0, "{table}");
+    }
+    assert_eq!(savepoints, 6, "three tables, then two, then one");
+    Ok(())
+}
+
 /// 20. A cycle of foreign keys across a table of the release and the table of an entry can't be
 /// deleted in any order. The delete fails with the foreign key error, and every row stays.
 #[laravel::test]
@@ -1298,8 +1415,10 @@ async fn a_cycle_across_a_table_of_the_release_and_an_entry_fails_and_keeps_ever
     })
     .await?;
 
-    let error = delete(&hens, "acme")
+    let bounded = tokio::time::timeout(Duration::from_secs(20), delete(&hens, "acme"));
+    let error = bounded
         .await
+        .expect("a pass that deletes no table is the last pass")
         .expect_err("no order deletes a cycle");
 
     assert!(is_a_foreign_key_error(&error), "{error:#}");
@@ -1307,6 +1426,35 @@ async fn a_cycle_across_a_table_of_the_release_and_an_entry_fails_and_keeps_ever
     assert_eq!(rows(&hand, "eggs", "acme").await?, 1);
     let kept = hens.scope(async || tenants::find(tenant_id("acme")).await);
     assert!(kept.await?.is_some(), "the tenant's row stays");
+    Ok(())
+}
+
+/// An error in a pass that isn't a foreign key's fails the run at once, and the tenant keeps its
+/// rows. A later pass would run the statement again, in a transaction that the error can have
+/// ended, as a deadlock ends it on MySQL and MariaDB.
+#[laravel::test]
+async fn an_error_in_a_pass_that_isnt_a_foreign_keys_fails_the_run() -> laravel::Result<()> {
+    let deployment = Deployment::new("tables_pass_error");
+    let hand = migrated(&deployment).await?;
+    let newer = process(&deployment, release().tenant_table("newt"));
+    create(&newer, &["acme"]).await?;
+    write(&hand, "acme", &["newt"]).await?;
+    let failed_once = AtomicBool::new(false);
+    let full = Before::hooking(move |sql| {
+        if deletes_from("newt")(sql) && !failed_once.swap(true, Ordering::AcqRel) {
+            return Err(failed("the disk of the server is full"));
+        }
+        Ok(())
+    });
+    let older = process_with(&deployment, release(), full, None);
+
+    let error = delete(&older, "acme").await.unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("the disk of the server is full"),
+        "{error:#}"
+    );
+    assert_eq!(rows(&hand, "newt", "acme").await?, 1);
     Ok(())
 }
 
@@ -1403,7 +1551,8 @@ async fn the_run_after_a_foreign_key_of_a_new_entry_starts_at_the_first_read() -
 }
 
 /// 23. An ID beyond the range of an entry's integer column skips the column, where PostgreSQL
-/// would fail the delete: `3000000000` against an `integer`.
+/// would fail the delete: `3000000000` against an `integer`. On SQLite each integer column holds
+/// 64 bits, so the ID takes the column there.
 #[laravel::test]
 async fn an_id_beyond_the_range_of_an_integer_column_skips_it() -> laravel::Result<()> {
     let deployment = Deployment::new("tables_range");
@@ -1413,11 +1562,22 @@ async fn an_id_beyond_the_range_of_an_integer_column_skips_it() -> laravel::Resu
     enter(&hand, "", "counts", "tenant_id", false).await?;
     write(&hand, "3000000000", &["notes"]).await?;
     count(&hand, 7).await?;
+    let sqlite = deployment.server.is_none();
+    if sqlite {
+        count(&hand, 3_000_000_000).await?;
+    }
 
     delete(&notes, "3000000000").await?;
 
     assert_eq!(rows(&hand, "notes", "3000000000").await?, 0);
     assert_eq!(counted(&hand, 7).await?, 1);
+    if sqlite {
+        assert_eq!(
+            counted(&hand, 3_000_000_000).await?,
+            0,
+            "SQLite holds the ID"
+        );
+    }
     Ok(())
 }
 
@@ -1433,8 +1593,11 @@ async fn a_text_id_never_reaches_an_integer_column() -> laravel::Result<()> {
     count(&hand, 0).await?;
     count(&hand, 7).await?;
 
-    delete(&notes, "acme").await?;
+    let (deleted, statements, _) = delete_watched(&notes, "acme").await?;
+    deleted?;
     assert_eq!(counted(&hand, 0).await?, 1);
+    let reached = statements.iter().any(|sql| deletes_from("counts")(sql));
+    assert!(!reached, "no delete of `counts` names a text ID");
     delete(&notes, "7").await?;
     assert_eq!(
         counted(&hand, 7).await?,

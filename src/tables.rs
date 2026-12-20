@@ -83,36 +83,40 @@ fn testing() -> bool {
 const RUNS_ON_A_DUPLICATE: u32 = 3;
 
 async fn record(release: &[Entry]) -> laravel::Result<Vec<(i64, Entry)>> {
-    let connection = db::default_connection()?;
-    let mut run = 1;
-    loop {
-        let recorded = connection
-            .transaction(async |_| {
-                let listed = read(&connection, false).await?;
-                let missing: Vec<_> = release
-                    .iter()
-                    .filter(|entry| !listed.iter().any(|(_, listed)| listed == *entry))
-                    .map(|entry| {
-                        values! {
-                            connection_name: entry.connection.as_str(),
-                            table_name: entry.table.as_str(),
-                            column_name: entry.column.as_str(),
-                            prefix: entry.prefix,
-                            locked_first: entry.locked_first,
-                        }
-                    })
-                    .collect();
-                if !missing.is_empty() {
-                    connection.table("tenant_tables").insert(missing).await?;
-                }
-                Ok(listed)
-            })
-            .await;
-        match recorded {
-            Err(error) if run < RUNS_ON_A_DUPLICATE && db::is_unique_violation(&error) => run += 1,
+    for _ in 1..RUNS_ON_A_DUPLICATE {
+        match record_once(release).await {
+            Err(error) if db::is_unique_violation(&error) => {}
             recorded => return recorded,
         }
     }
+
+    record_once(release).await
+}
+
+async fn record_once(release: &[Entry]) -> laravel::Result<Vec<(i64, Entry)>> {
+    let connection = db::default_connection()?;
+    connection
+        .transaction(async |_| {
+            let listed = read(&connection, false).await?;
+            let missing: Vec<_> = release
+                .iter()
+                .filter(|entry| !listed.iter().any(|(_, listed)| listed == *entry))
+                .map(|entry| {
+                    values! {
+                        connection_name: entry.connection.as_str(),
+                        table_name: entry.table.as_str(),
+                        column_name: entry.column.as_str(),
+                        prefix: entry.prefix,
+                        locked_first: entry.locked_first,
+                    }
+                })
+                .collect();
+            if !missing.is_empty() {
+                connection.table("tenant_tables").insert(missing).await?;
+            }
+            Ok(listed)
+        })
+        .await
 }
 
 tokio::task_local! {
@@ -168,13 +172,9 @@ struct Refusal {
 
 impl Refusal {
     fn of(release: &[Entry]) -> Self {
-        let application = &laravel::config().database.default;
-        let mut connections = vec![application.clone()];
-        for entry in release {
-            if !connections.contains(&entry.connection) && !entry.connection.is_empty() {
-                connections.push(entry.connection.clone());
-            }
-        }
+        let application = laravel::config().database.default.clone();
+        let named = release.iter().map(|entry| entry.connection.clone());
+        let connections = std::iter::once(application).chain(named).collect();
 
         Self {
             refusing: AtomicBool::new(false),

@@ -42,6 +42,14 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         .await?;
 
     tx.schema()
+        .create("grandchildren", |table| {
+            table.id();
+            table.string("tenant_id").index();
+            table.foreign_id("child_id").references("children");
+        })
+        .await?;
+
+    tx.schema()
         .create("hens", |table| {
             table.id();
             table.string("tenant_id").index();
