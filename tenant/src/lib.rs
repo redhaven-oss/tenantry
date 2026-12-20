@@ -6,8 +6,10 @@
 //! The work is in one of three states, a [`Current`]: in a tenant, in central, or outside both.
 //! Central is work for the platform, and for no tenant. Outside is work in neither.
 //!
-//! - The tenancy package calls [`enter`] and [`tenancy!`].
+//! - The tenancy package calls [`enter`] and [`tenancy!`], and may set [`Tenancy::visits`].
 //! - A package with tenant data calls [`current`], [`tenancy()`] and [`tenant_table!`].
+//! - A package that runs work in the background calls [`list`], [`run`], [`hold`] and
+//!   [`connection`].
 //!
 //! An application calls none of them. It uses the functions of its tenancy package.
 //!
@@ -69,6 +71,51 @@
 //! }
 //! ```
 //!
+//! # Background work reaches tenants
+//!
+//! A package that runs work in the background for each tenant reaches the tenants through the
+//! tenancy package. It pages through their IDs with [`list`], and runs work in a tenant's scope
+//! with [`run`]. A transaction of that work that wrote tenant data calls [`hold`] last, just before
+//! `COMMIT`. [`connection`] names the connection to the tenant's own database, if it has one.
+//!
+//! A tenancy package lets it do so with [`Tenancy::visits`]. When its `Tenancy` has no `visits`,
+//! `run` and `list` give `Err`, `hold` gives `Err` outside central work, and `connection` gives
+//! `None`. With no tenancy package, `run` enters the scope and runs the work, `hold` gives `Yes`,
+//! `connection` gives `None`, and `list` gives no ID.
+//!
+//! `hold` gives `Yes` in central work, and calls no tenancy package there. It calls the `hold` of
+//! the tenancy package only in a tenant's scope and outside every scope.
+//!
+//! A package marks a tenant table with [`TenantTable::locked_first`] when some of its transactions
+//! lock one row of the tenant in that table before they write any other row of the tenant.
+//!
+//! ```standalone_crate
+//! use redhaven_tenant::{Current, Reach, Work};
+//!
+//! /// The tenants that the work reached. `Later`, `Gone`, and a variant it doesn't know aren't.
+//! async fn visit_each_tenant() -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+//!     let mut reached = 0;
+//!     let mut after = None;
+//!     loop {
+//!         let page = redhaven_tenant::list(after, 100).await?;
+//!         let Some(last) = page.last().cloned() else {
+//!             return Ok(reached);
+//!         };
+//!         for id in page {
+//!             let work: Work = Box::pin(async {});
+//!             if redhaven_tenant::run(Current::Tenant(id), work).await? == Reach::Yes {
+//!                 reached += 1;
+//!             }
+//!         }
+//!         after = Some(last);
+//!     }
+//! }
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() {
+//! #     assert_eq!(visit_each_tenant().await.unwrap(), 0);
+//! # }
+//! ```
+//!
 //! # A tenant's ID
 //!
 //! A tenant's ID is text of 1 to 63 characters, never empty. [`Id`] checks nothing, so the tenancy
@@ -105,11 +152,13 @@ mod current;
 mod id;
 mod tenancy;
 mod tenant_table;
+mod visit;
 
 pub use self::current::{Current, current, enter};
 pub use self::id::Id;
-pub use self::tenancy::{Tenancy, tenancy};
+pub use self::tenancy::{Tenancy, connection, hold, list, run, tenancy};
 pub use self::tenant_table::{TenantTable, tenant_tables};
+pub use self::visit::{Listing, Reach, Reaching, Work};
 
 #[doc(hidden)]
 pub mod __private {

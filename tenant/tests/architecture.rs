@@ -9,7 +9,7 @@ use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
 
 /// The modules of `src/`, from the bottom layer up. A module uses only the modules below it.
-const LAYERS: [&str; 4] = ["id", "current", "tenancy", "tenant_table"];
+const LAYERS: [&str; 5] = ["id", "current", "visit", "tenancy", "tenant_table"];
 
 /// The dependencies of the library, with the only modules that use each one, and what the others
 /// do instead.
@@ -31,9 +31,10 @@ const SURFACES: [(&str, &[&str], &str); 2] = [
 
 /// The public API, complete, as `src/` writes it. It holds for every 1.x release, and there is no
 /// 2.0.
-const PUBLIC_API: [&str; 25] = [
+const PUBLIC_API: [&str; 39] = [
     "#[derive(Clone, Debug, PartialEq, Eq)] #[non_exhaustive] pub enum Current",
     "#[derive(Clone, Debug, PartialEq, Eq, Hash)] pub struct Id",
+    "#[derive(Clone, Copy, Debug, PartialEq, Eq)] #[non_exhaustive] pub enum Reach",
     "#[doc(hidden)] pub mod __private",
     "#[doc(hidden)] pub mod __private { pub use inventory }",
     "#[macro_export] macro_rules! tenancy ($tenancy:expr)",
@@ -41,20 +42,36 @@ const PUBLIC_API: [&str; 25] = [
     "Current::Central",
     "Current::Outside",
     "Current::Tenant(Id)",
+    "Reach::Gone",
+    "Reach::Later",
+    "Reach::Yes",
     "impl AsRef<str> for Id",
     "impl From<&str> for Id",
     "impl From<Arc<str>> for Id",
     "impl Id { pub fn as_str(&self) -> &str }",
     "impl Tenancy { pub const fn new(name: &'static str) -> Self }",
+    "impl Tenancy { pub const fn visits(self, run: fn(Current, Work) -> Reaching, hold: fn() -> \
+     Reaching, connection: fn() -> Option<String>, list: fn(Option<Id>, u32) -> Listing) -> Self }",
     "impl Tenancy { pub fn name(&self) -> &'static str }",
     "impl TenantTable { pub const fn new(table: &'static str, column: &'static str) -> Self }",
+    "impl TenantTable { pub const fn locked_first(self) -> Self }",
     "impl TenantTable { pub fn column(&self) -> &'static str }",
+    "impl TenantTable { pub fn is_locked_first(&self) -> bool }",
     "impl TenantTable { pub fn table(&self) -> &'static str }",
     "impl fmt::Display for Id",
     "pub fn enter<F: Future>(state: Current, work: F) -> impl Future<Output = F::Output>",
     "pub fn current() -> Current",
     "pub fn tenancy() -> Option<&'static Tenancy>",
     "pub fn tenant_tables() -> impl Iterator<Item = &'static TenantTable>",
+    "pub fn run(current: Current, work: Work) -> Reaching",
+    "pub fn hold() -> Reaching",
+    "pub fn connection() -> Option<String>",
+    "pub fn list(after: Option<Id>, limit: u32) -> Listing",
+    "pub type Work = Pin<Box<dyn Future<Output = ()> + Send + 'static>>",
+    "pub type Reaching = Pin<Box<dyn Future<Output = Result<Reach, Box<dyn Error + Send + Sync>>> + \
+     Send + 'static>>",
+    "pub type Listing = Pin<Box<dyn Future<Output = Result<Vec<Id>, Box<dyn Error + Send + Sync>>> + \
+     Send + 'static>>",
     "pub struct Tenancy",
     "pub struct TenantTable",
 ];
@@ -460,7 +477,12 @@ fn api_of(items: &[Item]) -> Vec<String> {
                 lines.push(format!("pub static {}: {}", item.ident, text(&item.ty)));
             }
             Item::Type(item) if is_public(&item.vis) => {
-                lines.push(format!("pub type {}", item.ident));
+                lines.push(format!(
+                    "pub type {}{} = {}",
+                    item.ident,
+                    text(&item.generics),
+                    text(&*item.ty),
+                ));
             }
             Item::Trait(item) if is_public(&item.vis) => {
                 lines.push(format!("pub trait {}", item.ident));
