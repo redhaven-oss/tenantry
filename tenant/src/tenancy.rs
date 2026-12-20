@@ -107,6 +107,10 @@ fn two_tenancies() -> ! {
 
 /// Runs `work` in the scope `current` through the tenancy package; with no package, enters the
 /// scope and runs it.
+///
+/// # Panics
+///
+/// When two tenancy packages are linked. A program has one. The message names each, in order.
 pub fn run(current: Current, work: Work) -> Reaching {
     match registered() {
         None => Box::pin(async move {
@@ -124,6 +128,10 @@ pub fn run(current: Current, work: Work) -> Reaching {
 /// can wait for a schema change of the package's tables. It can give `Err` with the database's own
 /// error, for example a serialization failure in a transaction whose snapshot is older than the
 /// tenant's delete; roll back and treat it as `Gone`. `Yes` in central work and with no package.
+///
+/// # Panics
+///
+/// When two tenancy packages are linked. A program has one. The message names each, in order.
 pub fn hold() -> Reaching {
     match registered() {
         None => Box::pin(ready(Ok(Reach::Yes))),
@@ -135,6 +143,10 @@ pub fn hold() -> Reaching {
 
 /// The name of the connection to the scope's tenant's own database, if it has one; `None` in
 /// central work, with no package, and with one database for all tenants.
+///
+/// # Panics
+///
+/// When two tenancy packages are linked. A program has one. The message names each, in order.
 #[must_use]
 pub fn connection() -> Option<String> {
     let visits = registered()?.ok()?;
@@ -142,6 +154,10 @@ pub fn connection() -> Option<String> {
 }
 
 /// Up to `limit` tenant IDs after `after`, in ascending order; empty past the last.
+///
+/// # Panics
+///
+/// When two tenancy packages are linked. A program has one. The message names each, in order.
 pub fn list(after: Option<Id>, limit: u32) -> Listing {
     match registered() {
         None => Box::pin(ready(Ok(Vec::new()))),
