@@ -2339,9 +2339,9 @@ async fn work_of_a_tenant_that_migrate_gave_a_generation_writes_nothing_after_it
 /// One command enters `acme`, and keeps the generation that it read. Another process deletes
 /// `acme`, and creates it again, or only deletes it. The command's next hold gives `Gone`, and the
 /// next entry of `acme` in the command reads the gate again: it gets the new tenant's generation,
-/// and its hold gives `Yes`, or no generation, for an ID without a tenant. A create of another
-/// test of this binary makes each entry read the gate again too, so the test tries twice to see
-/// a `Gone`.
+/// and its hold gives `Yes`, or no generation, for an ID without a tenant. A hold of another test
+/// of this binary that gives `Gone` makes each entry read the gate again too. So the test reads
+/// the gate just before each change, and tries up to 50 times to see a `Gone`.
 #[laravel::test]
 async fn an_entry_after_a_hold_that_gave_gone_reads_the_gate_again() -> laravel::Result<()> {
     let deployment = Deployment::new("remembered");
@@ -2369,8 +2369,10 @@ async fn an_entry_after_a_hold_that_gave_gone_reads_the_gate_again() -> laravel:
             Ok(())
         };
         let mut gone = false;
-        for second in ["01jzzzzzzzzzzzzzzzzzzzzzza", "01jzzzzzzzzzzzzzzzzzzzzzzb"] {
-            in_another_process(Some(second)).await?;
+        for attempt in 0..50 {
+            let second = format!("01jzzzzzzzzzzzzzzzzzzzzz{attempt:02}");
+            keyed().await?;
+            in_another_process(Some(&second)).await?;
             if writer(Writes::Item, None, None).await?.0 != Reach::Gone {
                 continue;
             }
@@ -2380,7 +2382,10 @@ async fn an_entry_after_a_hold_that_gave_gone_reads_the_gate_again() -> laravel:
             assert_ne!(first, format!("tenant:acme:{second}:x"));
             break;
         }
-        assert!(gone, "each entry read the gate again before its hold");
+        assert!(
+            gone,
+            "each of 50 entries read the gate again before its hold"
+        );
 
         in_another_process(None).await?;
         writer(Writes::Item, None, None).await?;
