@@ -460,7 +460,12 @@ fn api_of(items: &[Item]) -> Vec<String> {
                 lines.push(format!("pub static {}: {}", item.ident, text(&item.ty)));
             }
             Item::Type(item) if is_public(&item.vis) => {
-                lines.push(format!("pub type {}", item.ident));
+                lines.push(format!(
+                    "pub type {}{} = {}",
+                    item.ident,
+                    text(&item.generics),
+                    text(&*item.ty),
+                ));
             }
             Item::Trait(item) if is_public(&item.vis) => {
                 lines.push(format!("pub trait {}", item.ident));
