@@ -431,7 +431,7 @@ async fn work_whose_generation_cant_be_read_fails_and_doesnt_run(
     let ran = AtomicBool::new(false);
     let error = greeting_of_acme(&ran).await.unwrap_err();
 
-    assert!(format!("{error:#}").contains("tenants"), "{error:#}");
+    assert!(format!("{error:#}").contains("tenant_gates"), "{error:#}");
     assert!(!ran.load(Ordering::SeqCst), "the work ran");
     let reported = REPORTED.lock().unwrap().clone();
     assert!(reported.is_empty(), "{reported:?}");
@@ -439,10 +439,10 @@ async fn work_whose_generation_cant_be_read_fails_and_doesnt_run(
 }
 
 /// An upgrade that hasn't run `migrate` has the `tenants` table of 0.7, without the `generation`
-/// column. Each work of a tenant fails until `migrate` adds it. The next run reads the generation
-/// again.
+/// column and without `tenant_gates`. Each work of a tenant fails until `migrate` adds them. The
+/// next run reads the generation again, from the gate.
 #[laravel::test(app = without_the_tenants_table)]
-async fn work_fails_until_migrate_adds_the_generation(_app: Application) -> laravel::Result<()> {
+async fn work_fails_until_migrate_adds_the_gates(_app: Application) -> laravel::Result<()> {
     let connection = acme_in_the_tenants_table_of_0_7().await?;
     let ran = AtomicBool::new(false);
 
@@ -450,12 +450,10 @@ async fn work_fails_until_migrate_adds_the_generation(_app: Application) -> lara
     assert!(format!("{error:#}").contains("generation"), "{error:#}");
     assert!(!ran.load(Ordering::SeqCst), "the work ran");
 
-    let migrated = connection.schema().alter("tenants", |table| {
-        table.string("generation").length(26).nullable();
-    });
-    migrated.await?;
-    let generation = values! { generation: "01jf3k5f0v8xg1m7c9q2r4t6yw" };
-    central(|| db::table("tenants").update(generation)).await?;
+    migrate_the_tables_of_0_7(&connection).await?;
+    let generation = || values! { generation: "01jf3k5f0v8xg1m7c9q2r4t6yw" };
+    central(|| db::table("tenants").update(generation())).await?;
+    central(|| db::table("tenant_gates").update(generation())).await?;
     assert_eq!(
         greeting_of_acme(&ran).await?,
         "tenant:acme:01jf3k5f0v8xg1m7c9q2r4t6yw:greeting"

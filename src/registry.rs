@@ -1052,7 +1052,9 @@ async fn set_down(id: &TenantId, down: bool) -> laravel::Result<()> {
 /// Inside `work`, [`id`](crate::id) returns the tenant's ID and [`scope`](crate::scope) filters on it. With a
 /// [tenant database](crate::TenantryServiceProvider::tenant_database), the tenant's database is
 /// also the default connection of `work`. With the `tenants` table, it reads the tenant's
-/// generation for [`key`](crate::key), once in each request, job, or command.
+/// generation for [`key`](crate::key) from the tenant's gate in `tenant_gates`, once in each
+/// request, job, or command. An ID without a gate names no tenant, and its work gets no
+/// generation.
 ///
 /// `work` is a closure, because a query picks its connection when it is built. The closure runs
 /// as the tenant, so what it builds belongs to the tenant.
@@ -1121,7 +1123,7 @@ static STALE_READS: AtomicU64 = AtomicU64::new(0);
 
 async fn read_generation((id, _): (TenantId, u64)) -> laravel::Result<Option<Generation>> {
     let read = central(|| {
-        db::table("tenants")
+        db::table("tenant_gates")
             .filter(col("id").eq(id.as_str()))
             .value::<String>("generation")
     });

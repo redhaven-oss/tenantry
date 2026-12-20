@@ -11,7 +11,7 @@ use common::{Deployment, Ticket, tenant_id, ticket_migrations};
 use laravel::db::{self, Driver, col, values};
 use laravel::testing::prelude::*;
 use redhaven_tenant::TenantTable;
-use redhaven_tenantry::{Error, TenantryServiceProvider, by, central, tenants};
+use redhaven_tenantry::{Error, TenantryServiceProvider, by, central, key, run, tenants};
 use serde_json::json;
 
 redhaven_tenant::tenant_table!(TenantTable::new("orders", "tenant_id").locked_first());
@@ -138,6 +138,30 @@ async fn a_stray_delete_of_a_tenant_with_a_gate_fails_with_a_foreign_key_error(
         Driver::MySql | Driver::MariaDb => assert_eq!(server.mysql_errno, Some(1451)),
         Driver::Sqlite => assert_eq!(server.code.as_deref(), Some("787")),
     }
+    Ok(())
+}
+
+/// Entry reads the generation from the gate. A row of `tenants` without a gate, as only a change
+/// by hand leaves, names no tenant there, so its work gets no generation in its keys.
+#[laravel::test(app = in_one_database)]
+async fn an_entry_of_an_id_without_a_gate_row_finds_no_tenant(
+    _app: Application,
+) -> laravel::Result<()> {
+    tenants::create().id(tenant_id("acme")).await?;
+    let by_hand =
+        values! { id: "globex", data: &json!({}), generation: "01jf3k5f0v8xg1m7c9q2r4t6yw" };
+    central(|| db::table("tenants").insert(by_hand)).await?;
+    let greeting = || async { Ok(key("greeting")) };
+
+    assert_eq!(
+        run(tenant_id("globex"), greeting).await?,
+        "tenant:globex:greeting"
+    );
+    let acme = gates().await?[0].1.clone().expect("acme's generation");
+    assert_eq!(
+        run(tenant_id("acme"), greeting).await?,
+        format!("tenant:acme:{acme}:greeting")
+    );
     Ok(())
 }
 
