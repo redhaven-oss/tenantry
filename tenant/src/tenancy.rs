@@ -46,13 +46,13 @@ impl Tenancy {
         list: fn(Option<Id>, u32) -> Listing,
     ) -> Self {
         Self {
+            name: self.name,
             visits: Some(Visits {
                 run,
                 hold,
                 connection,
                 list,
             }),
-            ..self
         }
     }
 

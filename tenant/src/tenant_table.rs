@@ -33,8 +33,9 @@ impl TenantTable {
     #[must_use]
     pub const fn locked_first(self) -> Self {
         Self {
+            table: self.table,
+            column: self.column,
             locked_first: true,
-            ..self
         }
     }
 
