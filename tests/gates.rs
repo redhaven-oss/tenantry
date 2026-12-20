@@ -256,6 +256,9 @@ fn deployed_at(deployment: &Deployment, level: Level) -> Application {
                 *app = app.clone().initialize(*statement);
             }
         })
+        .with_errors(|errors, _| {
+            errors.report_all(|error| REPORTED.lock().unwrap().push(format!("{error:#}")));
+        })
         .with_providers(|providers| {
             providers.add(provider);
         })
@@ -1893,6 +1896,65 @@ async fn a_writer_that_waits_for_a_marked_row_that_a_delete_deletes_updates_noth
                 }
             }
             assert_eq!(rows_of_acme_and_globex().await?, [0, 6], "{level:?}");
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// A hold while a delete holds the gate gives `Later`, and reports nothing: the tenant's gate is
+/// there, so the hold doesn't take the tenant for one without a gate.
+#[laravel::test]
+async fn a_hold_while_a_delete_holds_the_gate_reports_nothing() -> laravel::Result<()> {
+    at_each_level(
+        [
+            Deployment::new("quiet_df"),
+            Deployment::new("quiet_rc"),
+            Deployment::new("quiet_rr"),
+            Deployment::new("quiet_si"),
+        ],
+        async |deployment, level| {
+            if deployment.server.is_none() {
+                return Ok(());
+            }
+            let initech = tenant_id("initech");
+            tenants::create().id(&initech).await?;
+            let item = values! { tenant_id: "initech", body: "initech" };
+            central(|| db::table("items").insert(item)).await?;
+            let work = other_work()?;
+            let mut held = work.begin().await?;
+            let item = "SELECT id FROM items WHERE tenant_id = 'initech' FOR UPDATE";
+            central(|| held.query(item).select()).await?;
+            let deleting = at(deletes_the_items);
+            let during = async {
+                let waited = waits_at(&deleting).await;
+                let reach = match waited {
+                    Ok(()) => {
+                        let hold_last = || async {
+                            let mut transaction = db::begin().await?;
+                            let reach = transaction.scope(async |_| Ok(hold().await)).await;
+                            transaction.rollback().await?;
+                            reach
+                        };
+                        run(&initech, hold_last).await
+                    }
+                    Err(error) => Err(error),
+                };
+                held.commit().await?;
+                reach
+            };
+
+            let (deleted, reach) = tokio::join!(tenants::delete(&initech), during);
+            work.close().await;
+
+            deleted?;
+            assert_eq!(reach?, Ok(Reach::Later), "{level:?}");
+            let reported = REPORTED.lock().unwrap().clone();
+            let of_initech: Vec<_> = reported
+                .iter()
+                .filter(|e| e.contains("`initech`"))
+                .collect();
+            assert!(of_initech.is_empty(), "{of_initech:?} at {level:?}");
             Ok(())
         },
     )
