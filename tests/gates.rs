@@ -1819,3 +1819,82 @@ async fn run_opens_the_connection_to_the_database_of_the_tenant() -> laravel::Re
         .run(deployed_with_databases(&deployment), test)
         .await
 }
+
+fn updates_the_orders(sql: &str) -> bool {
+    sql.starts_with("update") && sql.contains("orders")
+}
+
+/// A writer that updates the tenant's order waits for the order's lock while a delete holds it,
+/// right after its gate. When the delete commits, the update finds no row, so the writer wrote
+/// nothing, and has nothing to hold. PostgreSQL at REPEATABLE READ, and MariaDB with snapshot
+/// isolation, can fail the update instead. No row of `acme` stays.
+#[laravel::test]
+async fn a_writer_that_waits_for_a_marked_row_that_a_delete_deletes_updates_nothing()
+-> laravel::Result<()> {
+    at_each_level(
+        [
+            Deployment::new("marked_wait_df"),
+            Deployment::new("marked_wait_rc"),
+            Deployment::new("marked_wait_rr"),
+            Deployment::new("marked_wait_si"),
+        ],
+        async |deployment, level| {
+            if deployment.server.is_none() {
+                return Ok(());
+            }
+            acme_and_globex().await?;
+            let work = other_work()?;
+            let item = hold_the_item_of_acme(&work).await?;
+            let (deleting, updating) = (at(deletes_the_items), at(updates_the_orders));
+            let update = async {
+                waits_at(&deleting).await?;
+                run(tenant_id("acme"), || async {
+                    let mut transaction = db::begin().await?;
+                    let updated = transaction
+                        .scope(async |_| {
+                            let sql =
+                                "UPDATE orders SET total = total + 1 WHERE tenant_id = 'acme'";
+                            db::default_connection()?.query(sql).statement().await
+                        })
+                        .await;
+                    transaction.rollback().await?;
+                    Ok::<_, laravel::Error>(updated)
+                })
+                .await
+            };
+            let release = async {
+                let waited = waits_at(&updating).await;
+                item.commit().await?;
+                waited
+            };
+
+            let (deleted, updated, released) =
+                tokio::join!(tenants::delete(tenant_id("acme")), update, release);
+            work.close().await;
+
+            released?;
+            deleted?;
+            match updated? {
+                Ok(updated) => assert_eq!(updated.rows_affected(), 0, "{level:?}"),
+                Err(error) => {
+                    let server = error
+                        .downcast_ref::<db::DatabaseError>()
+                        .and_then(db::DatabaseError::as_server_error);
+                    let serialization = server.is_some_and(|server| {
+                        server.kind == db::ErrorKind::SerializationFailure
+                            || server.mysql_errno == Some(1020)
+                    });
+                    let snapshot = matches!(
+                        (engine(deployment), level),
+                        (Some("postgres"), Level::RepeatableRead)
+                            | (Some("mariadb"), Level::Snapshot)
+                    );
+                    assert!(serialization && snapshot, "{error:#} at {level:?}");
+                }
+            }
+            assert_eq!(rows_of_acme_and_globex().await?, [0, 6], "{level:?}");
+            Ok(())
+        },
+    )
+    .await
+}
