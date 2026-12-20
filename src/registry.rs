@@ -571,10 +571,7 @@ fn reads_the_values_of(index: &db::Row, column: &str) -> laravel::Result<Option<
 }
 
 fn plain(name: &str) -> bool {
-    let part = |part: &str| {
-        part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-            && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    };
+    let part = |part: &str| part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
 
     name.split('.').count() <= 2 && name.split('.').all(part)
 }

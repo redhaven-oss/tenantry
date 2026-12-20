@@ -1582,16 +1582,18 @@ async fn the_binary_log_takes_statements() -> laravel::Result<bool> {
     Ok(central(|| application.query(takes).scalar::<i64>()).await? == Some(1))
 }
 
-/// Counts the runs of the delete's transaction: each run reads the tenant's generation first.
+/// Counts the runs of the delete's transaction: each run reads the tenant's generation first. It
+/// counts the read as it starts, so a run whose read fails counts too.
 fn runs_of_the_delete() -> Arc<AtomicUsize> {
     let runs = Arc::new(AtomicUsize::new(0));
-    db::listen({
+    db::manager().before_executing({
         let runs = Arc::clone(&runs);
         move |query| {
             let sql = query.sql.to_lowercase();
             if sql.starts_with("select") && sql.contains("generation") && sql.contains("tenants") {
                 runs.fetch_add(1, Ordering::SeqCst);
             }
+            Ok(())
         }
     });
 
@@ -1776,8 +1778,10 @@ async fn a_delete_in_a_transaction_runs_once() -> laravel::Result<()> {
 
 /// Each table of notes of `tests/migrations/tickets`, and the index that the delete of a tenant
 /// names for it: one whose first part is the whole tenant column, and that the server reads, a
-/// B-tree or a hash. `PRIMARY` comes first, then the order of the names.
-const NOTES_WITH_AN_INDEX_OF_EACH_SHAPE: [(&str, Option<&str>); 8] = [
+/// B-tree or a hash. `PRIMARY` comes first, then the order of the names. A table whose name holds
+/// a character other than a letter, a digit, or `_`, such as a backtick, gets the builder's
+/// statement, which quotes each name as the framework does.
+const NOTES_WITH_AN_INDEX_OF_EACH_SHAPE: [(&str, Option<&str>); 9] = [
     ("notes_by_subject", None),
     ("notes_hidden", None),
     ("notes_hidden_beside", Some("tenant")),
@@ -1786,6 +1790,7 @@ const NOTES_WITH_AN_INDEX_OF_EACH_SHAPE: [(&str, Option<&str>); 8] = [
     ("notes_expression", Some("tenant")),
     ("notes_primary", Some("PRIMARY")),
     ("notes_hashed", Some("tenant")),
+    ("notes`quoted", None),
 ];
 
 /// On MySQL and MariaDB, the delete names an index of a tenant table only when the server reads
@@ -1806,7 +1811,9 @@ async fn a_delete_names_only_an_index_that_reads_the_tenant_rows_alone() -> lara
         let acme = tenant_id("acme");
         tenants::create().id(&acme).await?;
         tenants::create().id(tenant_id("acmes")).await?;
+        let quoted = |table: &str| format!("`{}`", table.replace('`', "``"));
         for (table, _) in NOTES_WITH_AN_INDEX_OF_EACH_SHAPE {
+            let table = quoted(table);
             let notes = format!(
                 "INSERT INTO {table} (tenant_id, subject) VALUES ('acme', 'one'), ('acme', \
                  'two'), ('acmes', 'three'), ('beta', 'four')"
@@ -1827,7 +1834,7 @@ async fn a_delete_names_only_an_index_that_reads_the_tenant_rows_alone() -> lara
 
         let deletes = deletes.lock().unwrap().clone();
         for (table, index) in NOTES_WITH_AN_INDEX_OF_EACH_SHAPE {
-            let of_the_table = format!("`{table}`");
+            let of_the_table = quoted(table);
             let sql = deletes
                 .iter()
                 .find(|sql| sql.contains(&of_the_table))
@@ -1849,7 +1856,10 @@ async fn a_delete_names_only_an_index_that_reads_the_tenant_rows_alone() -> lara
                     "{table}: {plan}"
                 );
             }
-            let left = format!("SELECT COUNT(*) FROM {table} WHERE tenant_id LIKE 'acme%'");
+            let left = format!(
+                "SELECT COUNT(*) FROM {} WHERE tenant_id LIKE 'acme%'",
+                quoted(table)
+            );
             let left = central(|| application.query(AssertSqlSafe(left)).scalar::<i64>());
             assert_eq!(left.await?, Some(1), "{table}");
         }
@@ -2009,8 +2019,11 @@ async fn the_delete_of_a_large_tenant_waits_for_no_delete_of_another() -> larave
 
 /// A transaction from `begin`, outside its `scope`, writes a ticket of `acme` and keeps it. The
 /// delete doesn't join that transaction: it runs apart from it, as other work does. So it waits for
-/// the transaction's locks, and gives up. The tenant stays, down, and a second delete does the
-/// rest after the transaction ends.
+/// the transaction's locks, and gives up. The end of a wait for a lock doesn't make the delete run
+/// again, since the lock stays. On PostgreSQL, the delete's transaction waits at the lock of the
+/// tenant's row. On MySQL and MariaDB, the ticket's foreign key holds that row, so the delete
+/// waits before its transaction, as it takes the tenant down. The tenant stays, and a second
+/// delete does the rest after the transaction ends.
 #[laravel::test]
 async fn a_delete_beside_a_begun_transaction_runs_apart_from_it() -> laravel::Result<()> {
     let deployment = Deployment::new("begun_apart");
@@ -2023,11 +2036,17 @@ async fn a_delete_beside_a_begun_transaction_runs_apart_from_it() -> laravel::Re
         let mut begun = db::default_connection()?.begin().await?;
         let ticket = "INSERT INTO tickets (tenant_id, subject) VALUES ('acme', 'kept')";
         central(|| begun.query(ticket).statement()).await?;
+        let runs = runs_of_the_delete();
 
         let apart = tenants::delete(&acme).await;
 
         let error = apart.expect_err("the delete joined the transaction of `begin`");
         assert!(waited_for_a_lock(&error), "{error:#}");
+        let runs = runs.load(Ordering::SeqCst);
+        assert!(
+            runs <= 1,
+            "the delete ran {runs} times: a second run meets the same lock"
+        );
         assert!(tenants::find(&acme).await?.is_some(), "the tenant stays");
         begun.rollback().await?;
         tenants::delete(&acme).await?;
