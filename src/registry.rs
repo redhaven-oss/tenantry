@@ -330,6 +330,8 @@ async fn write(tenant: &Tenant, generation: &str) -> laravel::Result<()> {
             let row =
                 values! { id: tenant.id.as_str(), data: &tenant.data, generation: generation };
             db::table("tenants").insert(row).await?;
+            let gate = values! { id: tenant.id.as_str(), generation: generation };
+            db::table("tenant_gates").insert(gate).await?;
             let domains = tenant.domains.iter();
             let domains: Vec<_> = domains
                 .map(|domain| values! { domain: domain, tenant_id: tenant.id.as_str() })
@@ -649,6 +651,8 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
                 for table in ["domains", "tenant_impersonations"] {
                     delete_by_the_tenant_column(&connection, table, "tenant_id", id).await?;
                 }
+                let gate = connection.table("tenant_gates");
+                gate.filter(col("id").eq(id.as_str())).delete().await?;
                 let removed = row().delete().await?;
                 Ok((removed > 0).then_some(generation))
             })

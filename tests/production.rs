@@ -2221,13 +2221,15 @@ async fn each_statement_of_a_delete_runs_on_one_connection() -> laravel::Result<
             "tickets",
             "domains",
             "tenant_impersonations",
+            "tenant_gates",
             "tenants",
         ];
         assert_eq!(tables, lock_then_one_pass.map(|table| (own, table)));
         for (_, sql, joined) in &of_the_transaction {
             assert!(joined, "outside the transaction: {sql}");
             let by_the_index = sql.contains("force index (");
-            let indexed = !sql.contains("generation") && !sql.contains(" `tenants` ");
+            let by_the_key = ["generation", " `tenants` ", " `tenant_gates` "];
+            let indexed = !by_the_key.iter().any(|by_the_key| sql.contains(by_the_key));
             assert_eq!(by_the_index, mysql && indexed, "{sql}");
         }
         if own == "app" {

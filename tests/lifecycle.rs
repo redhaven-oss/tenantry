@@ -202,6 +202,7 @@ const AWAITS: &[(&str, &[&str])] = &[
             "delete_rows",
             "delete_by_the_tenant_column",
             "delete",
+            "delete",
             "close",
         ],
     ),
@@ -219,6 +220,7 @@ const AWAITS: &[(&str, &[&str])] = &[
         "registry::write",
         &[
             "central(transaction(Ok))",
+            "insert",
             "insert",
             "insert",
             "central(free)",
@@ -298,8 +300,9 @@ enum Step {
     ReadMigrations,
     /// `migrator::migrate`: runs the migrations that were pending at the read.
     RunMigrations,
-    /// `registry::write`: writes the row, which the key refuses for an ID in use. The row gets the
-    /// create's generation. In one database, a create starts here.
+    /// `registry::write`: writes the row, which the key refuses for an ID in use, and the tenant's
+    /// gate, in one transaction. The row and the gate get the create's generation. In one
+    /// database, a create starts here.
     Write,
     /// `registry::run_as`: reads the tenant's generation, for `key`, and checks whether the process
     /// has the tenant's connection. The work keeps the generation that it read.
@@ -315,7 +318,7 @@ enum Step {
     /// with them.
     Drop,
     /// `registry::remove`: removes the tenant's rows of each tenant table that its connection has,
-    /// with `registry::delete_rows`, then the row, in one transaction. A tenant table that its
+    /// with `registry::delete_rows`, then the gate and the row, in one transaction. A tenant table that its
     /// connection doesn't have holds no rows there, and the step skips it: with a database for
     /// each tenant, such a table is in the tenant's database, and goes with the `Drop` step. A
     /// tenant table on another connection loses its rows in a statement of its own, so the model

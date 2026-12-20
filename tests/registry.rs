@@ -464,10 +464,10 @@ async fn work_fails_until_migrate_adds_the_generation(_app: Application) -> lara
     Ok(())
 }
 
-/// On the `tenants` table of 0.7, a delete fails before it removes the tenant's row, and the
-/// tenant stays down. After `migrate` adds the generation, a second delete removes the tenant.
+/// On the tables of 0.7, a delete fails before it removes the tenant's row, and the tenant stays
+/// down. After `migrate` adds the generation and the gates, a second delete removes the tenant.
 #[laravel::test(app = without_the_tenants_table)]
-async fn a_delete_fails_until_migrate_adds_the_generation(
+async fn a_delete_fails_until_migrate_adds_the_generation_and_the_gates(
     _app: Application,
 ) -> laravel::Result<()> {
     let connection = acme_in_the_tenants_table_of_0_7().await?;
@@ -477,12 +477,26 @@ async fn a_delete_fails_until_migrate_adds_the_generation(
     let acme = tenants::find(tenant_id("acme")).await?;
     assert!(acme.is_some_and(|acme| acme.down), "acme isn't down");
 
+    migrate_the_tables_of_0_7(&connection).await?;
+    tenants::delete(tenant_id("acme")).await?;
+    assert!(tenants::find(tenant_id("acme")).await?.is_none());
+    Ok(())
+}
+
+/// Adds what `migrate` adds to the tables of 0.7: the `generation` column, and the gate of each
+/// tenant, without a generation.
+async fn migrate_the_tables_of_0_7(connection: &db::Connection) -> laravel::Result<()> {
     let migrated = connection.schema().alter("tenants", |table| {
         table.string("generation").length(26).nullable();
     });
     migrated.await?;
-    tenants::delete(tenant_id("acme")).await?;
-    assert!(tenants::find(tenant_id("acme")).await?.is_none());
+    let gates = connection.schema().create("tenant_gates", |table| {
+        table.string("id").primary();
+        table.string("generation").length(26).nullable();
+    });
+    gates.await?;
+    let backfill = "INSERT INTO tenant_gates (id, generation) SELECT id, generation FROM tenants";
+    central(|| connection.query(backfill).statement()).await?;
     Ok(())
 }
 
