@@ -11,6 +11,7 @@ use laravel::db::{self, Condition, Connection, DatabaseError, Driver, ErrorKind,
 use laravel::event::Event;
 use laravel::queue::{Next, middleware};
 use laravel::{storage, str};
+use redhaven_tenant::{Current, Id, Listing, Reach, Reaching, Work};
 use serde_json::Value;
 
 use crate::guard::TenantTable;
@@ -1219,4 +1220,234 @@ pub(crate) async fn prepare(tenant: &Tenant) -> laravel::Result<usize> {
     };
 
     database::prepare(tenant, generation, still_known).await
+}
+
+redhaven_tenant::tenancy!(
+    redhaven_tenant::Tenancy::new(env!("CARGO_PKG_NAME")).visits(visit, hold, connection, list)
+);
+
+fn keeps_tenants() -> bool {
+    laravel::config()
+        .get::<Tenancy>()
+        .is_some_and(Tenancy::keeps_tenants)
+}
+
+fn visit(current: Current, work: Work) -> Reaching {
+    Box::pin(async move {
+        match current {
+            Current::Central => {
+                central(|| work).await;
+                Ok(Reach::Yes)
+            }
+            Current::Tenant(id) => Ok(visit_tenant(id, work).await?),
+            _ => Err(Error::NoTenant.into()),
+        }
+    })
+}
+
+async fn visit_tenant(id: Id, work: Work) -> laravel::Result<Reach> {
+    let Ok(id) = TenantId::new(id.as_str()) else {
+        return Ok(Reach::Gone);
+    };
+    if !keeps_tenants() {
+        tenant::within(id, None, None, || work).await;
+        return Ok(Reach::Yes);
+    }
+    if tenant::connection(&id).is_none() {
+        let generation = read_gate(&id).await?.flatten();
+        tenant::within(id, None, generation.map(Generation::from), || work).await;
+        return Ok(Reach::Yes);
+    }
+    let row = find(&id).await?;
+    let gate = read_gate(&id).await?;
+    let (Some(row), Some(generation)) = (row, gate) else {
+        return Ok(Reach::Gone);
+    };
+    let row = Arc::new(row);
+    database::register(&row).await?;
+    let generation = generation.map(Generation::from);
+    tenant::within(id, Some(row), generation, || work).await;
+
+    Ok(Reach::Yes)
+}
+
+#[derive(db::FromRow)]
+struct Gate {
+    generation: Option<String>,
+}
+
+async fn read_gate(id: &TenantId) -> laravel::Result<Option<Option<String>>> {
+    let gate = central(|| {
+        db::table("tenant_gates")
+            .select(["generation"])
+            .filter(col("id").eq(id.as_str()))
+            .get::<Gate>()
+    });
+
+    Ok(gate.await?.pop().map(|gate| gate.generation))
+}
+
+fn hold() -> Reaching {
+    let scope = Scope::current();
+    let keeps_tenants = keeps_tenants();
+
+    Box::pin(async move {
+        if !keeps_tenants {
+            return Ok(Reach::Yes);
+        }
+        if !db::in_transaction()? {
+            return Err(Error::HoldOutsideATransaction.into());
+        }
+        let Some(Scope::Tenant(id, _, generation)) = scope else {
+            return Err(Error::NoTenant.into());
+        };
+        let held = match tenant::central_connection() {
+            Some(_) => central(|| read_gate(&id)).await.map(|gate| match gate {
+                Some(gate) => Gated::Read(gate),
+                None => Gated::Absent,
+            }),
+            None => gate_of_this_transaction(&id).await,
+        };
+        let reach = match held? {
+            Gated::Read(gate) if gate.as_deref() != generation.as_deref() => Reach::Gone,
+            Gated::Read(_) => Reach::Yes,
+            Gated::Busy => Reach::Later,
+            Gated::Absent => without_a_gate(&id, generation.is_some()).await?,
+        };
+
+        Ok(reach)
+    })
+}
+
+enum Gated {
+    Read(Option<String>),
+    Busy,
+    Absent,
+}
+
+const SHARE_THE_GATE_UNLESS_A_DELETE_HOLDS_IT_OR_WAITS_FOR_IT: &str = "SELECT generation, \
+    pg_try_advisory_xact_lock_shared(hashtextextended($1, 1936028277)) FROM tenant_gates WHERE id \
+    = $2 FOR KEY SHARE SKIP LOCKED";
+
+const WHETHER_A_DELETE_HOLDS_THE_GATE: &str =
+    "SELECT EXISTS (SELECT 1 FROM tenant_gates WHERE id = $1)";
+
+async fn gate_of_this_transaction(id: &TenantId) -> laravel::Result<Gated> {
+    let connection = db::default_connection()?;
+    let (share, share_or_fail) = match connection.driver() {
+        Driver::Postgres => return gate_on_postgres(&connection, id).await,
+        Driver::MySql => (
+            "SELECT generation FROM tenant_gates WHERE id = ? FOR SHARE SKIP LOCKED",
+            "SELECT generation FROM tenant_gates WHERE id = ? FOR SHARE NOWAIT",
+        ),
+        Driver::MariaDb => (
+            "SELECT generation FROM tenant_gates WHERE id = ? LOCK IN SHARE MODE SKIP LOCKED",
+            "SELECT generation FROM tenant_gates WHERE id = ? LOCK IN SHARE MODE NOWAIT",
+        ),
+        Driver::Sqlite => {
+            let read = "SELECT generation FROM tenant_gates WHERE id = ?";
+            let gate = connection
+                .query(read)
+                .bind(id.as_str())
+                .select_one()
+                .await?;
+            return gate.map_or(Ok(Gated::Absent), |gate| Ok(Gated::Read(gate.try_get(0)?)));
+        }
+    };
+    let gate = connection.query(share).bind(id.as_str()).select_one();
+    if let Some(gate) = gate.await? {
+        return Ok(Gated::Read(gate.try_get(0)?));
+    }
+    let locked = connection
+        .query(share_or_fail)
+        .bind(id.as_str())
+        .select_one();
+    match locked.await {
+        Err(error) if is_locked(&error) => Ok(Gated::Busy),
+        Err(error) => Err(error),
+        Ok(Some(_)) => Ok(Gated::Busy),
+        Ok(None) => Ok(Gated::Absent),
+    }
+}
+
+fn is_locked(error: &laravel::Error) -> bool {
+    let lock_wait_ends_at_once = [3572, 1205];
+    let server = error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error);
+
+    server.is_some_and(|server| {
+        server
+            .mysql_errno
+            .is_some_and(|errno| lock_wait_ends_at_once.contains(&errno))
+    })
+}
+
+async fn gate_on_postgres(connection: &Connection, id: &TenantId) -> laravel::Result<Gated> {
+    let gate = connection
+        .query(SHARE_THE_GATE_UNLESS_A_DELETE_HOLDS_IT_OR_WAITS_FOR_IT)
+        .bind(id.as_str())
+        .bind(id.as_str())
+        .select_one();
+    if let Some(gate) = gate.await? {
+        let shared: bool = gate.try_get(1)?;
+        return Ok(match gate.try_get(0)? {
+            generation if shared => Gated::Read(generation),
+            _ => Gated::Busy,
+        });
+    }
+    let held = connection.query(WHETHER_A_DELETE_HOLDS_THE_GATE);
+    let held = held.bind(id.as_str()).scalar::<bool>().await?;
+
+    Ok(if held == Some(true) {
+        Gated::Busy
+    } else {
+        Gated::Absent
+    })
+}
+
+async fn without_a_gate(id: &TenantId, entered_a_tenant: bool) -> laravel::Result<Reach> {
+    let row = || {
+        db::table("tenants")
+            .filter(col("id").eq(id.as_str()))
+            .exists()
+    };
+    if central(row).await? {
+        laravel::report(Error::NoGate { id: id.clone() });
+        return Ok(Reach::Later);
+    }
+
+    Ok(if entered_a_tenant {
+        Reach::Gone
+    } else {
+        Reach::Yes
+    })
+}
+
+fn connection() -> Option<String> {
+    match Scope::current() {
+        Some(Scope::Tenant(id, ..)) => tenant::connection(&id),
+        _ => None,
+    }
+}
+
+fn list(after: Option<Id>, limit: u32) -> Listing {
+    let keeps_tenants = keeps_tenants();
+
+    Box::pin(async move {
+        if !keeps_tenants {
+            return Err(Error::NoTenantsTable.into());
+        }
+        let ids = central(|| {
+            let ids = db::table("tenants").select(["id"]).order_by("id");
+            let ids = match &after {
+                Some(after) => ids.filter(col("id").gt(after.as_str())),
+                None => ids,
+            };
+            ids.limit(u64::from(limit)).pluck::<String>("id")
+        });
+        let ids = ids.await?;
+
+        Ok(ids.iter().map(|id| Id::from(id.as_str())).collect())
+    })
 }

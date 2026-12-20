@@ -29,9 +29,9 @@ const SURFACES: [(&str, &[&str], &str); 11] = [
     (
         "redhaven_tenant",
         &["registry", "tenant"],
-        "`src/tenant.rs` enters the scope of `redhaven-tenant` and submits Tenantry's `Tenancy`, \
-         and `src/registry.rs` reads the tenant tables of packages for `tenants::delete`. Add what \
-         you need to one of them.",
+        "`src/tenant.rs` enters the scope of `redhaven-tenant`, and `src/registry.rs` submits \
+         Tenantry's `Tenancy` with its visits and reads the tenant tables of packages for \
+         `tenants::delete`. Add what you need to one of them.",
     ),
     (
         "sqlparser",

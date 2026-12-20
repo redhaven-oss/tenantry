@@ -610,6 +610,28 @@ pub enum Error {
          lock on their tenant's database; do that work after the migrations"
     )]
     MigratesInMigration,
+    /// `redhaven_tenant::hold` ran outside a transaction. It belongs last in the transaction that
+    /// wrote the tenant's rows, on the connection that wrote them.
+    #[error(
+        "`redhaven_tenant::hold` ran outside a transaction; call it last in the transaction that wrote the \
+         tenant's rows, just before its commit, on the connection that wrote them"
+    )]
+    HoldOutsideATransaction,
+    /// A tenant has a row in `tenants` and no gate in `tenant_gates`. The migration that creates
+    /// the table gives each tenant its gate, so only a change by hand leaves such a tenant.
+    /// `redhaven_tenant::hold` reports it and gives `Later`, and [`tenants::delete`] returns it.
+    #[error("the tenant `{id}` has no row in `tenant_gates`; run `laravel migrate`")]
+    NoGate {
+        /// The ID of the tenant without a gate.
+        id: TenantId,
+    },
+    /// `redhaven_tenant::list` ran in an application without the `tenants` table, so Tenantry
+    /// knows no tenant to list.
+    #[error(
+        "the application has no `tenants` table, so Tenantry can't list its tenants; give the provider a \
+         resolver with `TenantryServiceProvider::identify`, or a tenant database"
+    )]
+    NoTenantsTable,
     /// [`tenants::up`] found a tenant database without each tenant migration, such as the
     /// database of a [delete](tenants::delete) that failed after its drop. The tenant stays down.
     #[error(

@@ -7,10 +7,15 @@
 
 mod common;
 
-use common::{Deployment, Ticket, tenant_id, ticket_migrations};
+use common::{
+    Deployment, Note, Ticket, statements, tenant_id, tenant_migrations, ticket_migrations,
+};
 use laravel::db::{self, Driver, col, values};
+use laravel::model::create;
 use laravel::testing::prelude::*;
-use redhaven_tenant::TenantTable;
+use std::sync::{Arc, Mutex};
+
+use redhaven_tenant::{Current, Id, Reach, TenantTable, Work};
 use redhaven_tenantry::{Error, TenantryServiceProvider, by, central, key, run, tenants};
 use serde_json::json;
 
@@ -29,11 +34,67 @@ fn in_one_database() -> Application {
     common::configure()
         .with_migrations(ticket_migrations())
         .with_migrations(gate_migrations())
+        .with_errors(|errors, _| {
+            errors.report_all(|error| REPORTED.lock().unwrap().push(format!("{error:#}")));
+        })
         .with_providers(|providers| {
             providers.add(provider);
         })
         .refresh_database()
         .create()
+}
+
+/// Each error that an application of this binary reported. The tests run at the same moment, so
+/// each test reads the errors of its own tenants.
+static REPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// An application whose tenants each have a database of their own.
+fn with_databases() -> Application {
+    common::with_provider(TenantryServiceProvider::new().tenant_database(tenant_migrations()))
+}
+
+/// An application without the `tenants` table: it names a tenant table, and has neither a
+/// resolver nor a database for each tenant.
+fn without_the_tenants_table() -> Application {
+    common::with_provider(TenantryServiceProvider::new().tenant_table("orders"))
+}
+
+/// What `redhaven_tenant::hold` gives last in a transaction, or the text of its error.
+async fn hold_last() -> laravel::Result<Result<Reach, String>> {
+    db::transaction(async |_| Ok(hold().await)).await
+}
+
+async fn hold() -> Result<Reach, String> {
+    redhaven_tenant::hold()
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Runs `work` with `redhaven_tenant::run` in `current`, and returns what it gave and what the
+/// work saw: the tenant's ID, or `central`, and the key of `greeting`.
+async fn visit(
+    current: Current,
+) -> laravel::Result<(Result<Reach, String>, Option<(String, String)>)> {
+    let seen = Arc::new(Mutex::new(None));
+    let work: Work = Box::pin({
+        let seen = Arc::clone(&seen);
+        async move {
+            let scope = match redhaven_tenant::current() {
+                Current::Tenant(id) => id.to_string(),
+                Current::Central => "central".to_owned(),
+                _ => "outside".to_owned(),
+            };
+            *seen.lock().unwrap() = Some((scope, key("greeting")));
+        }
+    });
+    let reached = redhaven_tenant::run(current, work).await;
+
+    let seen = seen.lock().unwrap().clone();
+    Ok((reached.map_err(|error| error.to_string()), seen))
+}
+
+fn in_tenant(id: &str) -> Current {
+    Current::Tenant(Id::from(id))
 }
 
 /// The generation of each gate, by the tenant's ID.
@@ -215,4 +276,302 @@ async fn after_migrate_every_tenant_has_a_gate_with_its_generation() -> laravel:
     };
 
     deployment.run(deployed(&deployment), test).await
+}
+
+#[laravel::test(app = in_one_database)]
+async fn hold_gives_yes_in_the_tenant_that_the_work_entered(
+    _app: Application,
+) -> laravel::Result<()> {
+    tenants::create().id(tenant_id("acme")).await?;
+
+    assert_eq!(run(tenant_id("acme"), hold_last).await?, Ok(Reach::Yes));
+    Ok(())
+}
+
+/// The work entered the tenant before the delete, and holds after it.
+#[laravel::test(app = in_one_database)]
+async fn hold_gives_gone_for_a_tenant_deleted_since_the_work_entered(
+    _app: Application,
+) -> laravel::Result<()> {
+    tenants::create().id(tenant_id("acme")).await?;
+
+    let held = run(tenant_id("acme"), || async {
+        tenants::delete(tenant_id("acme")).await?;
+        hold_last().await
+    });
+
+    assert_eq!(held.await?, Ok(Reach::Gone));
+    Ok(())
+}
+
+/// A tenant created again with the same ID has a new generation in its gate. Work that entered
+/// the tenant before holds on the gate of another tenant.
+#[laravel::test(app = in_one_database)]
+async fn hold_gives_gone_for_a_tenant_created_again_since_the_work_entered(
+    _app: Application,
+) -> laravel::Result<()> {
+    tenants::create().id(tenant_id("acme")).await?;
+    let first = gates().await?;
+
+    let held = run(tenant_id("acme"), || async {
+        tenants::delete(tenant_id("acme")).await?;
+        tenants::create().id(tenant_id("acme")).await?;
+        hold_last().await
+    });
+
+    assert_eq!(held.await?, Ok(Reach::Gone));
+    let again = gates().await?;
+    assert_ne!(first[0].1, again[0].1, "the same generation");
+    assert_eq!(run(tenant_id("acme"), hold_last).await?, Ok(Reach::Yes));
+    Ok(())
+}
+
+/// In one database, work as an ID that names no tenant still runs, and writes. No delete can
+/// remove what it writes before a create, so it commits.
+#[laravel::test(app = in_one_database)]
+async fn hold_gives_yes_for_an_id_that_names_no_tenant(_app: Application) -> laravel::Result<()> {
+    assert_eq!(run(tenant_id("globex"), hold_last).await?, Ok(Reach::Yes));
+    Ok(())
+}
+
+/// Work that entered an ID with no tenant, before a create of that ID, holds on the gate of a
+/// tenant that it didn't enter.
+#[laravel::test(app = in_one_database)]
+async fn hold_gives_gone_for_a_tenant_created_since_the_work_entered_its_id(
+    _app: Application,
+) -> laravel::Result<()> {
+    let held = run(tenant_id("acme"), || async {
+        tenants::create().id(tenant_id("acme")).await?;
+        hold_last().await
+    });
+
+    assert_eq!(held.await?, Ok(Reach::Gone));
+    Ok(())
+}
+
+/// Only a change by hand leaves a row of `tenants` without a gate. `hold` never gives `Yes` then,
+/// and reports the fix.
+#[laravel::test(app = in_one_database)]
+async fn hold_gives_later_and_reports_a_committed_tenant_without_a_gate(
+    _app: Application,
+) -> laravel::Result<()> {
+    let by_hand = values! { id: "ungated", data: &json!({}) };
+    central(|| db::table("tenants").insert(by_hand)).await?;
+
+    assert_eq!(
+        run(tenant_id("ungated"), hold_last).await?,
+        Ok(Reach::Later)
+    );
+    let reported = REPORTED.lock().unwrap().clone();
+    let of_ungated: Vec<_> = reported
+        .iter()
+        .filter(|error| error.contains("`ungated`"))
+        .collect();
+    assert_eq!(
+        of_ungated,
+        ["the tenant `ungated` has no row in `tenant_gates`; run `laravel migrate`"]
+    );
+    Ok(())
+}
+
+#[laravel::test(app = in_one_database)]
+async fn hold_gives_an_error_outside_a_transaction(_app: Application) -> laravel::Result<()> {
+    tenants::create().id(tenant_id("acme")).await?;
+
+    let held = run(tenant_id("acme"), || async { Ok(hold().await) }).await?;
+
+    let error = held.unwrap_err();
+    assert!(error.contains("outside a transaction"), "{error}");
+    Ok(())
+}
+
+#[laravel::test(app = in_one_database)]
+async fn hold_gives_an_error_outside_each_scope(_app: Application) -> laravel::Result<()> {
+    let error = hold_last().await?.unwrap_err();
+
+    assert!(error.contains("no tenant is active"), "{error}");
+    Ok(())
+}
+
+/// The seam gives `Yes` in central work, and calls no tenancy package there.
+#[laravel::test(app = in_one_database)]
+async fn hold_gives_yes_in_central_work(_app: Application) -> laravel::Result<()> {
+    assert_eq!(central(hold_last).await?, Ok(Reach::Yes));
+    Ok(())
+}
+
+/// Without the `tenants` table, no delete of a tenant runs, so each transaction may commit.
+#[laravel::test(app = without_the_tenants_table)]
+async fn hold_gives_yes_without_sql_where_there_is_no_tenants_table(
+    _app: Application,
+) -> laravel::Result<()> {
+    let held = run(tenant_id("acme"), || async {
+        let statements = statements();
+        let held = hold().await;
+        Ok((held, statements.lock().unwrap().clone()))
+    });
+
+    let (held, sent) = held.await?;
+    assert_eq!(held, Ok(Reach::Yes));
+    assert!(sent.is_empty(), "{sent:?}");
+    Ok(())
+}
+
+#[laravel::test(app = in_one_database)]
+async fn run_enters_a_tenant_with_the_generation_of_its_gate(
+    _app: Application,
+) -> laravel::Result<()> {
+    tenants::create().id(tenant_id("acme")).await?;
+    let generation = gates().await?[0].1.clone().unwrap();
+
+    let (reached, seen) = visit(in_tenant("acme")).await?;
+
+    assert_eq!(reached, Ok(Reach::Yes));
+    let greeting = format!("tenant:acme:{generation}:greeting");
+    assert_eq!(seen, Some(("acme".to_owned(), greeting)));
+    Ok(())
+}
+
+/// In one database, work as a tenant needs no row, so work as an ID without a gate runs.
+#[laravel::test(app = in_one_database)]
+async fn run_runs_work_as_an_id_without_a_gate_in_one_database(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (reached, seen) = visit(in_tenant("globex")).await?;
+
+    assert_eq!(reached, Ok(Reach::Yes));
+    let greeting = "tenant:globex:greeting".to_owned();
+    assert_eq!(seen, Some(("globex".to_owned(), greeting)));
+    Ok(())
+}
+
+#[laravel::test(app = in_one_database)]
+async fn run_runs_central_work_in_central(_app: Application) -> laravel::Result<()> {
+    let (reached, seen) = visit(Current::Central).await?;
+
+    assert_eq!(reached, Ok(Reach::Yes));
+    assert_eq!(seen, Some(("central".to_owned(), "greeting".to_owned())));
+    Ok(())
+}
+
+#[laravel::test(app = in_one_database)]
+async fn run_refuses_work_outside_each_scope(_app: Application) -> laravel::Result<()> {
+    let (reached, seen) = visit(Current::Outside).await?;
+
+    let error = reached.unwrap_err();
+    assert!(error.contains("no tenant is active"), "{error}");
+    assert_eq!(seen, None);
+    Ok(())
+}
+
+/// Text that isn't a tenant's ID of Tenantry names no tenant.
+#[laravel::test(app = in_one_database)]
+async fn run_gives_gone_for_an_id_that_tenantry_never_gives(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (reached, seen) = visit(in_tenant("Acme")).await?;
+
+    assert_eq!(reached, Ok(Reach::Gone));
+    assert_eq!(seen, None);
+    Ok(())
+}
+
+#[laravel::test(app = without_the_tenants_table)]
+async fn run_runs_work_as_a_tenant_without_the_tenants_table(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (reached, seen) = visit(in_tenant("acme")).await?;
+
+    assert_eq!(reached, Ok(Reach::Yes));
+    let greeting = "tenant:acme:greeting".to_owned();
+    assert_eq!(seen, Some(("acme".to_owned(), greeting)));
+    Ok(())
+}
+
+/// With a database for each tenant, the work runs on the tenant's database, which `run` opens.
+/// An ID without a tenant has no database, so its work doesn't run.
+#[laravel::test(app = with_databases)]
+async fn run_runs_work_on_the_database_of_the_tenant(_app: Application) -> laravel::Result<()> {
+    tenants::create().id(tenant_id("acme")).await?;
+    redhaven_tenantry::run(tenant_id("acme"), || create!(Note { body: "one" })).await?;
+    let notes = Arc::new(Mutex::new(None));
+    let work: Work = Box::pin({
+        let notes = Arc::clone(&notes);
+        async move {
+            *notes.lock().unwrap() = Some(Note::query().count().await.unwrap());
+            let connection = redhaven_tenant::connection();
+            assert_eq!(connection.as_deref(), Some("tenant_acme"));
+        }
+    });
+
+    let reached = redhaven_tenant::run(in_tenant("acme"), work).await;
+
+    assert_eq!(reached.unwrap(), Reach::Yes);
+    assert_eq!(*notes.lock().unwrap(), Some(1));
+    let (reached, seen) = visit(in_tenant("globex")).await?;
+    assert_eq!(reached, Ok(Reach::Gone));
+    assert_eq!(seen, None);
+    Ok(())
+}
+
+#[laravel::test(app = in_one_database)]
+async fn connection_is_none_in_one_database(_app: Application) -> laravel::Result<()> {
+    let connection = run(tenant_id("acme"), || async {
+        Ok(redhaven_tenant::connection())
+    });
+
+    assert_eq!(connection.await?, None);
+    Ok(())
+}
+
+#[laravel::test(app = with_databases)]
+async fn connection_is_none_outside_a_tenant(_app: Application) -> laravel::Result<()> {
+    assert_eq!(redhaven_tenant::connection(), None);
+    let in_central = central(|| async { redhaven_tenant::connection() });
+    assert_eq!(in_central.await, None);
+    Ok(())
+}
+
+async fn listed(after: Option<&str>, limit: u32) -> Result<Vec<String>, String> {
+    let page = redhaven_tenant::list(after.map(Id::from), limit).await;
+    page.map(|ids| ids.iter().map(ToString::to_string).collect())
+        .map_err(|error| error.to_string())
+}
+
+#[laravel::test(app = in_one_database)]
+async fn list_pages_through_the_ids_of_the_tenants_in_order(
+    _app: Application,
+) -> laravel::Result<()> {
+    for id in ["initech", "acme", "globex"] {
+        tenants::create().id(tenant_id(id)).await?;
+    }
+
+    assert_eq!(
+        listed(None, 2).await,
+        Ok(vec!["acme".into(), "globex".into()])
+    );
+    assert_eq!(listed(Some("globex"), 2).await, Ok(vec!["initech".into()]));
+    assert_eq!(listed(Some("b"), 1).await, Ok(vec!["globex".into()]));
+    assert_eq!(listed(Some("initech"), 2).await, Ok(vec![]));
+    let in_a_tenant = run(tenant_id("acme"), || async { Ok(listed(None, 5).await) });
+    assert_eq!(in_a_tenant.await?.map(|ids| ids.len()), Ok(3));
+    Ok(())
+}
+
+#[laravel::test(app = with_databases)]
+async fn list_reads_the_central_database_in_a_tenant(_app: Application) -> laravel::Result<()> {
+    tenants::create().id(tenant_id("acme")).await?;
+
+    let in_a_tenant = run(tenant_id("acme"), || async { Ok(listed(None, 5).await) });
+
+    assert_eq!(in_a_tenant.await?, Ok(vec!["acme".to_owned()]));
+    Ok(())
+}
+
+#[laravel::test(app = without_the_tenants_table)]
+async fn list_gives_an_error_without_the_tenants_table(_app: Application) -> laravel::Result<()> {
+    let error = listed(None, 5).await.unwrap_err();
+
+    assert!(error.contains("no `tenants` table"), "{error}");
+    Ok(())
 }

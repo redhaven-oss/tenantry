@@ -16,8 +16,6 @@ use serde_json::Value;
 
 use crate::{Error, Tenancy};
 
-redhaven_tenant::tenancy!(redhaven_tenant::Tenancy::new(env!("CARGO_PKG_NAME")));
-
 pub(crate) fn stop_on_a_second_tenancy_package() {
     let _linked = redhaven_tenant::tenancy();
 }
