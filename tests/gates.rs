@@ -2407,3 +2407,60 @@ async fn hold_gives_each_error_of_its_reads_that_isnt_a_lock_of_other_work() -> 
 
     deployment.run(deployed(&deployment), test).await
 }
+
+/// A tenant's row without a gate, which only a change by hand leaves, makes a delete refuse before
+/// it changes anything: it deletes no file, keeps the tenant up, and returns the error that names
+/// the fix.
+#[laravel::test(app = with_databases)]
+async fn a_delete_of_a_tenant_without_a_gate_deletes_no_file(
+    _app: Application,
+) -> laravel::Result<()> {
+    let local = laravel::storage::fake("local")?;
+    laravel::storage::fake("public")?;
+    tenants::create().id(tenant_id("acme")).await?;
+    run(tenant_id("acme"), || async {
+        local
+            .put(&redhaven_tenantry::path("photos/old.png"), "acme")
+            .await
+    })
+    .await?;
+    let gate = db::table("tenant_gates").filter(col("id").eq("acme"));
+    central(|| gate.delete()).await?;
+
+    let error = tenants::delete(tenant_id("acme")).await.unwrap_err();
+
+    assert!(
+        matches!(error.downcast_ref(), Some(Error::NoGate { .. })),
+        "{error:#}"
+    );
+    local.assert_exists("tenants/acme/photos/old.png").await;
+    let acme = tenants::find(tenant_id("acme")).await?.expect("acme stays");
+    assert!(!acme.down);
+    Ok(())
+}
+
+/// With a database for each tenant, a delete of a tenant without a gate drops no database: the
+/// tenant's rows there stay.
+#[laravel::test]
+async fn a_delete_of_a_tenant_without_a_gate_drops_no_database() -> laravel::Result<()> {
+    let deployment = Deployment::new("ungated_drop");
+    let test = async |_| {
+        tenants::create().id(tenant_id("acme")).await?;
+        run(tenant_id("acme"), || create!(Note { body: "kept" })).await?;
+        let gate = db::table("tenant_gates").filter(col("id").eq("acme"));
+        central(|| gate.delete()).await?;
+
+        let error = tenants::delete(tenant_id("acme")).await.unwrap_err();
+
+        assert!(
+            matches!(error.downcast_ref(), Some(Error::NoGate { .. })),
+            "{error:#}"
+        );
+        assert_eq!(run(tenant_id("acme"), || Note::query().count()).await?, 1);
+        Ok(())
+    };
+
+    deployment
+        .run(deployed_with_databases(&deployment), test)
+        .await
+}

@@ -645,7 +645,11 @@ fn joins_a_transaction(application: &Connection) -> bool {
     application.in_transaction() || a_test_keeps_the_connection_in_its_transaction
 }
 
-async fn at_read_committed_on_postgres(id: &TenantId) -> laravel::Result<bool> {
+async fn refuses_or_joins(id: &TenantId) -> laravel::Result<bool> {
+    let of_the_tenant = |table| db::table(table).filter(col("id").eq(id.as_str()));
+    if !of_the_tenant("tenant_gates").exists().await? && of_the_tenant("tenants").exists().await? {
+        return Err(Error::NoGate { id: id.clone() }.into());
+    }
     let application = db::default_connection()?;
     let joins = joins_a_transaction(&application);
     if application.driver() != Driver::Postgres || !joins {
@@ -894,7 +898,7 @@ pub async fn delete(id: impl Into<TenantId>) -> laravel::Result<()> {
     let unlocked = database::Unlocked::here()?;
     let id = id.into();
     let tenant = known(id.clone()).await?;
-    let joins_a_transaction = central(|| at_read_committed_on_postgres(&id)).await?;
+    let joins_a_transaction = central(|| refuses_or_joins(&id)).await?;
 
     let removed = async {
         delete_files(&id).await?;

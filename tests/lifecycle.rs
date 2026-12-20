@@ -61,9 +61,10 @@ const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
         "One migration and its row in the `RunMigrations` step, inside the locks of the database.",
     ),
     (
-        "registry::at_read_committed_on_postgres",
-        "On PostgreSQL, reads the level of the transaction that the delete joins, before the delete \
-         changes anything, and changes nothing.",
+        "registry::refuses_or_joins",
+        "Before the delete changes anything, reads whether the tenant has a gate, and on \
+         PostgreSQL the level of the transaction that the delete joins, and changes nothing. A \
+         tenant without a gate is outside the model.",
     ),
     (
         "registry::again_while_sqlite_is_busy",
@@ -184,7 +185,7 @@ const AWAITS: &[(&str, &[&str])] = &[
         "registry::delete",
         &[
             "known",
-            "central(at_read_committed_on_postgres)",
+            "central(refuses_or_joins)",
             "delete_files",
             "central(remove)",
             "again_while_sqlite_is_busy(set_down)",
