@@ -59,21 +59,29 @@ impl From<Listed> for (i64, Entry) {
 const THE_LIST: &str = "SELECT id, connection_name, table_name, column_name, prefix, locked_first \
     FROM tenant_tables ORDER BY id";
 
-const THE_LATEST_LIST_ON_INNODB: &str = "SELECT id, connection_name, table_name, column_name, \
-    prefix, locked_first FROM tenant_tables ORDER BY id LOCK IN SHARE MODE";
-
-async fn read(connection: &Connection, latest: bool) -> laravel::Result<Vec<(i64, Entry)>> {
-    let list = match connection.driver() {
-        Driver::MySql | Driver::MariaDb if latest => THE_LATEST_LIST_ON_INNODB,
-        _ => THE_LIST,
-    };
+async fn read(connection: &Connection) -> laravel::Result<Vec<(i64, Entry)>> {
     let listed = connection
-        .query(list)
+        .query(THE_LIST)
         .use_write_connection()
         .select_as::<Listed>()
         .await?;
 
     Ok(listed.into_iter().map(Into::into).collect())
+}
+
+async fn the_latest(connection: &Connection) -> laravel::Result<Vec<(i64, Entry)>> {
+    let the_delete_holds_the_write_lock = connection.driver() == Driver::Sqlite;
+    if the_delete_holds_the_write_lock {
+        return read(connection).await;
+    }
+    let mut config = connection.configuration().clone();
+    config.read = None;
+    config.max_connections = 1;
+    let of_its_own = db::manager().connect(config)?;
+    let listed = read(&of_its_own).await;
+    of_its_own.close().await;
+
+    listed
 }
 
 fn testing() -> bool {
@@ -97,7 +105,7 @@ async fn record_once(release: &[Entry]) -> laravel::Result<Vec<(i64, Entry)>> {
     let connection = db::default_connection()?;
     connection
         .transaction(async |_| {
-            let listed = read(&connection, false).await?;
+            let listed = read(&connection).await?;
             let missing: Vec<_> = release
                 .iter()
                 .filter(|entry| !listed.iter().any(|(_, listed)| listed == *entry))
@@ -438,7 +446,7 @@ pub(crate) async fn seen(release: &[Entry], id: &TenantId) -> laravel::Result<Se
         return Ok(Seen::default());
     }
     let application = db::default_connection()?;
-    let listed = read(&application, false).await?;
+    let listed = read(&application).await?;
     let marked = listed.iter().map(|(_, entry)| entry).chain(release);
     let marked = marked.filter(|entry| entry.locked_first).cloned().collect();
     let named = listed
@@ -522,7 +530,7 @@ impl Seen {
         if !self.read {
             return Ok(Vec::new());
         }
-        let listed = read(connection, true).await?;
+        let listed = the_latest(connection).await?;
         let not_handled = listed.into_iter().filter(|(at, _)| !self.ids.contains(at));
         let live = live(connection, release, not_handled.collect(), id).await?;
 

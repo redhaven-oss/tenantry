@@ -1051,14 +1051,16 @@ async fn remove(id: &TenantId, release: &[Entry], seen: Seen) -> laravel::Result
 /// wrote on another connection stay, and the application deletes them itself.
 ///
 /// Each process records the tenant tables of its release in the central table `tenant_tables` at
-/// boot. The delete reads that list before it changes anything, and again after the tenant tables,
-/// in its transaction. So it also deletes the tenant's rows of each table that another release
-/// named, while the table has the entry's column: a table of the release after, during a deploy,
-/// or of the release before a rollback. An entry whose table or column is gone is skipped. Such a
-/// table goes with the tables that the provider names, after the tables that a package marks as
-/// locked first when an entry marks it. While the list has such a table, each table goes in a
-/// savepoint, and a table that a foreign key keeps goes in a later pass. An entry on an integer
-/// column takes only an ID in the column's range, and a text ID never reaches it.
+/// boot. The delete reads that list before it changes anything, and again after the tenant tables.
+/// The second read runs on a connection of its own, outside the transaction, so it sees each entry
+/// committed since, and takes no lock. So the delete also deletes the tenant's rows of each table
+/// that another release named, while the table has the entry's column: a table of the release
+/// after, during a deploy, or of the release before a rollback. An entry whose table or column is
+/// missing at the first read is looked at again at the second. Such a table goes with the tables
+/// that the provider names, after the tables that a package marks as locked first when an entry
+/// marks it. While the list has such a table, each table goes in a savepoint, and a table that a
+/// foreign key keeps goes in a later pass. A number column takes only an ID that is a whole number
+/// in the column's range, with no leading zero, and so a text ID never reaches it.
 ///
 /// In the `testing` environment, the database stays, because tests share it. The directory
 /// doesn't stay, so a test that deletes a tenant needs a `storage::fake` of each disk.

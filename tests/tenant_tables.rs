@@ -1968,7 +1968,8 @@ async fn a_row_of_a_table_first_recorded_during_the_delete_goes_at_each_level()
 
 /// 26. A delete that joins a transaction that read before an entry's record still finds the entry
 /// at the late read. On MySQL and MariaDB, that transaction's plain reads see the list as it was at
-/// the first read, at REPEATABLE READ. The late read locks, and so sees the latest commit.
+/// the first read, at REPEATABLE READ. The late read runs on a connection of its own, outside the
+/// transaction, and so sees the latest commit.
 #[laravel::test]
 async fn a_delete_in_a_transaction_that_read_before_finds_an_entry_recorded_since()
 -> laravel::Result<()> {
@@ -2008,6 +2009,43 @@ async fn a_delete_in_a_transaction_that_read_before_finds_an_entry_recorded_sinc
         0,
         "the late read saw the list as it was at the transaction's first read"
     );
+    Ok(())
+}
+
+/// 26. A record waits for no delete. Here a delete runs in a caller's transaction, at the
+/// server's default level: REPEATABLE READ on MySQL and MariaDB. While that transaction is open, a
+/// process of a new release boots and records its new entry at once.
+#[laravel::test]
+async fn a_record_waits_for_no_delete_in_a_callers_transaction() -> laravel::Result<()> {
+    let deployment = Deployment::new("tables_record_beside");
+    if deployment.server.is_none() {
+        return Ok(());
+    }
+    let hand = migrated(&deployment).await?;
+    let notes = process(&deployment, release().tenant_table("notes"));
+    create(&notes, &["acme"]).await?;
+    write(&hand, "acme", &["notes"]).await?;
+    let names = release().tenant_table("notes").tenant_table("newt");
+    let writer = process(&deployment, names);
+
+    let deleted = Box::pin(notes.scope(async || {
+        db::transaction(async |_| {
+            db::table("tenants").count().await?;
+            tenants::delete(tenant_id("acme")).await?;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the new process boots in a task of its own, outside the scope of `notes`"
+            )]
+            let boot = tokio::spawn(async move { writer.boot().await.map(|()| writer) });
+            let booted = tokio::time::timeout(Duration::from_secs(10), boot).await;
+            let booted = booted.map_err(|_| failed("the record waited for the delete"))?;
+            booted.expect("a boot that ends")?;
+            list(&hand).await
+        })
+        .await
+    }));
+
+    assert_eq!(deleted.await?, [":notes.tenant_id", ":newt.tenant_id"]);
     Ok(())
 }
 
