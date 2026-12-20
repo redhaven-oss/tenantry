@@ -83,6 +83,24 @@ const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
          doesn't run. The model has no such error.",
     ),
     (
+        "registry::delete_listed",
+        "One delete of the tenant's rows of one table that the list in `tenant_tables` names and \
+         the release doesn't, in the `Remove` step. The model's process names each tenant table, \
+         so the list names no other.",
+    ),
+    (
+        "registry::in_passes",
+        "The deletes of the tenant tables in savepoints, in the `Remove` step, while the list in \
+         `tenant_tables` names a live table that the release doesn't. The model's process names \
+         each tenant table, so it never runs there.",
+    ),
+    (
+        "tables::seen",
+        "One read of the list in `tenant_tables`, and of the columns of each entry that the \
+         release doesn't name, before the `Down` step and before each run of the `Remove` step. \
+         It changes nothing.",
+    ),
+    (
         "registry::delete_by_the_tenant_column",
         "One delete of the tenant's rows of one table, in the `Remove` step. It reads the table's \
          indexes first. When the server finds no index of the name that it gives, it deletes the \
@@ -186,6 +204,7 @@ const AWAITS: &[(&str, &[&str])] = &[
         &[
             "known",
             "central(refuses_or_joins)",
+            "central(seen)",
             "delete_files",
             "central(remove)",
             "again_while_sqlite_is_busy(set_down)",
@@ -193,8 +212,9 @@ const AWAITS: &[(&str, &[&str])] = &[
             "dispatch",
         ],
     ),
+    ("registry::delete_rows", &["delete_table"]),
     (
-        "registry::delete_rows",
+        "registry::delete_table",
         &[
             "has_table",
             "integer_column",
@@ -210,15 +230,20 @@ const AWAITS: &[(&str, &[&str])] = &[
     (
         "registry::remove",
         &[
+            "seen",
             "transaction",
             "statement",
             "statement",
             "get",
             "exists",
+            "delete_listed",
             "delete_rows",
             "update",
             "value",
+            "in_passes",
             "delete_rows",
+            "late",
+            "in_passes",
             "delete_by_the_tenant_column",
             "delete",
             "delete",
@@ -339,7 +364,9 @@ enum Step {
     /// with them.
     Drop,
     /// `registry::remove`: removes the tenant's rows of each tenant table that its connection has,
-    /// with `registry::delete_rows`, then the gate and the row, in one transaction. A tenant table
+    /// with `registry::delete_rows` and `registry::delete_table`, then the gate and the row, in one
+    /// transaction. The model's process names each tenant table, so the list in `tenant_tables`
+    /// adds no table, and its reads change nothing. A tenant table
     /// that its connection doesn't have holds no rows there, and the step skips it: with a database
     /// for each tenant, such a table is in the tenant's database, and goes with the `Drop` step. A
     /// tenant table on another connection loses its rows in a statement of its own, so the model

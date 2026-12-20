@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use crate::guard::TenantTable;
 use crate::host::{self, Host};
+use crate::tables::{self, Entry, Live, Seen};
 use crate::tenant::{self, Generation, Scope, Tenant};
 use crate::{Error, Tenancy, TenantId, central, database};
 
@@ -441,12 +442,7 @@ impl TenantRows {
     }
 }
 
-async fn delete_rows(
-    central: &Connection,
-    application: &str,
-    id: &TenantId,
-    locked_first: bool,
-) -> laravel::Result<()> {
+fn own_tables(locked_first: bool) -> Vec<TenantRows> {
     let config = laravel::config();
     let tables = config
         .get::<Tenancy>()
@@ -454,30 +450,141 @@ async fn delete_rows(
     let named_last_refers_to_the_ones_before = tables.iter().rev();
     let tables =
         named_last_refers_to_the_ones_before.filter(|table| table.locked_first == locked_first);
-    for table in tables {
+
+    tables.cloned().collect()
+}
+
+pub(crate) fn entries() -> Vec<Entry> {
+    let config = laravel::config();
+    let application = config.database.default.as_str();
+    let mut entries = Vec::new();
+    for table in own_tables(true).iter().chain(&own_tables(false)) {
         let connection = match table.connection {
-            Some(name) if name != application => db::connection(name)?,
-            _ => central.clone(),
+            Some(name) if name != application => name,
+            _ => "",
         };
-        let in_the_tenants_database_alone =
-            !connection.schema().has_table(table.table.as_str()).await?;
-        if in_the_tenants_database_alone {
-            continue;
+        let entry = |column: &str, prefix: bool| Entry {
+            connection: connection.to_owned(),
+            table: table.table.clone(),
+            column: column.to_owned(),
+            prefix,
+            locked_first: table.locked_first,
+        };
+        if table.join_keys.is_empty() {
+            entries.push(entry(&table.column, false));
         }
-        let joined = !table.join_keys.is_empty();
-        let takes = match table.takes {
-            Some(takes) => takes(id),
-            None => joined || id.is_a::<i64>() || !integer_column(&connection, table).await?,
-        };
-        if takes && joined {
-            let rows = connection.table(table.table.as_str());
-            rows.filter(table.rows_of(id)).delete().await?;
-        } else if takes {
-            delete_by_the_tenant_column(&connection, &table.table, &table.column, id).await?;
+        for key in &table.join_keys {
+            entries.push(entry(key, true));
         }
     }
 
+    entries
+}
+
+async fn delete_rows(
+    central: &Connection,
+    application: &str,
+    id: &TenantId,
+    locked_first: bool,
+) -> laravel::Result<()> {
+    for table in &own_tables(locked_first) {
+        delete_table(central, application, id, table).await?;
+    }
+
     Ok(())
+}
+
+async fn delete_table(
+    central: &Connection,
+    application: &str,
+    id: &TenantId,
+    table: &TenantRows,
+) -> laravel::Result<()> {
+    let connection = match table.connection {
+        Some(name) if name != application => db::connection(name)?,
+        _ => central.clone(),
+    };
+    let in_the_tenants_database_alone =
+        !connection.schema().has_table(table.table.as_str()).await?;
+    if in_the_tenants_database_alone {
+        return Ok(());
+    }
+    let joined = !table.join_keys.is_empty();
+    let takes = match table.takes {
+        Some(takes) => takes(id),
+        None => joined || id.is_a::<i64>() || !integer_column(&connection, table).await?,
+    };
+    if takes && joined {
+        let rows = connection.table(table.table.as_str());
+        rows.filter(table.rows_of(id)).delete().await?;
+    } else if takes {
+        delete_by_the_tenant_column(&connection, &table.table, &table.column, id).await?;
+    }
+
+    Ok(())
+}
+
+async fn delete_listed(central: &Connection, listed: &Live, id: &TenantId) -> laravel::Result<()> {
+    let entry = &listed.entry;
+    let connection = match entry.connection.as_str() {
+        "" => central.clone(),
+        name => db::connection(name)?,
+    };
+    if !listed.takes(connection.driver(), id) {
+        return Ok(());
+    }
+    if entry.prefix {
+        let rows = connection.table(entry.table.as_str());
+        let by_the_prefix = col(entry.column.as_str()).starts_with(format!("{id}."));
+        return rows.filter(by_the_prefix).delete().await.map(drop);
+    }
+
+    delete_by_the_tenant_column(&connection, &entry.table, &entry.column, id).await
+}
+
+enum Doomed {
+    Own(TenantRows),
+    Listed(Live),
+}
+
+async fn in_passes(
+    central: &Connection,
+    application: &str,
+    id: &TenantId,
+    mut pending: Vec<Doomed>,
+) -> laravel::Result<(Vec<Doomed>, Option<laravel::Error>)> {
+    let mut last = None;
+    loop {
+        let mut refused = Vec::new();
+        let tables = pending.len();
+        for doomed in pending {
+            let deleted = central
+                .transaction(async |_| match &doomed {
+                    Doomed::Own(table) => delete_table(central, application, id, table).await,
+                    Doomed::Listed(listed) => delete_listed(central, listed, id).await,
+                })
+                .await;
+            match deleted {
+                Err(error) if is_a_foreign_key_error(&error) => {
+                    refused.push(doomed);
+                    last = Some(error);
+                }
+                deleted => deleted?,
+            }
+        }
+        if refused.is_empty() || refused.len() == tables {
+            return Ok((refused, last));
+        }
+        pending = refused;
+    }
+}
+
+fn is_a_foreign_key_error(error: &laravel::Error) -> bool {
+    let server = error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error);
+
+    server.is_some_and(|server| server.kind == ErrorKind::ForeignKeyViolation)
 }
 
 async fn integer_column(connection: &Connection, table: &TenantRows) -> laravel::Result<bool> {
@@ -709,7 +816,7 @@ fn is_busy(error: &laravel::Error) -> bool {
     server.is_some_and(|server| server.kind == ErrorKind::Busy)
 }
 
-async fn remove(id: &TenantId) -> laravel::Result<bool> {
+async fn remove(id: &TenantId, release: &[Entry], seen: Seen) -> laravel::Result<bool> {
     let application = db::default_connection()?;
     let joins_a_transaction = joins_a_transaction(&application);
     let (own, attempts) = if joins_a_transaction {
@@ -720,7 +827,15 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
     let connection = own.clone().unwrap_or_else(|| application.clone());
     let postgres = connection.driver() == Driver::Postgres;
     let mut attempt = 1;
+    let mut first = Some(seen);
     let removed = loop {
+        let seen = match first.take() {
+            Some(seen) => Ok(seen),
+            None => tables::seen(release, id).await,
+        };
+        let Ok(seen) = seen else {
+            break seen.map(|_| None);
+        };
         let removed = connection
             .transaction(async |_| {
                 let of_the_tenant =
@@ -740,6 +855,10 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
                     }
                     return Ok(None);
                 };
+                let (marked, other) = seen.split();
+                for listed in &marked {
+                    delete_listed(&connection, listed, id).await?;
+                }
                 delete_rows(&connection, application.name(), id, true).await?;
                 if joins_a_transaction {
                     of_the_tenant("tenants")
@@ -748,7 +867,23 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
                 }
                 let row = of_the_tenant("tenants").lock_for_update();
                 row.value::<String>("id").await?;
-                delete_rows(&connection, application.name(), id, false).await?;
+                let mut pending = Vec::new();
+                if seen.has_a_live_entry() {
+                    let listed = other.into_iter().map(Doomed::Listed);
+                    let own = own_tables(false).into_iter().map(Doomed::Own);
+                    let doomed = listed.chain(own).collect();
+                    (pending, _) = in_passes(&connection, application.name(), id, doomed).await?;
+                } else {
+                    delete_rows(&connection, application.name(), id, false).await?;
+                }
+                let late = seen.late(&connection, release, id).await?;
+                pending.extend(late.into_iter().map(Doomed::Listed));
+                if !pending.is_empty() {
+                    let passes = in_passes(&connection, application.name(), id, pending);
+                    if let (_, Some(error)) = passes.await? {
+                        return Err(error);
+                    }
+                }
                 for table in ["domains", "tenant_impersonations"] {
                     delete_by_the_tenant_column(&connection, table, "tenant_id", id).await?;
                 }
@@ -911,6 +1046,16 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 /// The rows of a package's table go on the application's connection only. Rows that a package
 /// wrote on another connection stay, and the application deletes them itself.
 ///
+/// Each process records the tenant tables of its release in the central table `tenant_tables` at
+/// boot. The delete reads that list before it changes anything, and again after the tenant tables,
+/// in its transaction. So it also deletes the tenant's rows of each table that another release
+/// named, while the table has the entry's column: a table of the release after, during a deploy,
+/// or of the release before a rollback. An entry whose table or column is gone is skipped. Such a
+/// table goes with the tables that the provider names, after the tables that a package marks as
+/// locked first when an entry marks it. While the list has such a table, each table goes in a
+/// savepoint, and a table that a foreign key keeps goes in a later pass. An entry on an integer
+/// column takes only an ID in the column's range, and a text ID never reaches it.
+///
 /// In the `testing` environment, the database stays, because tests share it. The directory
 /// doesn't stay, so a test that deletes a tenant needs a `storage::fake` of each disk.
 ///
@@ -920,9 +1065,11 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 ///
 /// # Errors
 ///
-/// Returns [`Error::NoGate`] when the tenant has no gate, and on PostgreSQL
-/// [`Error::DeleteNeedsReadCommitted`] when it joins a transaction at another level than READ
-/// COMMITTED. Neither changes anything. Returns an error when the tenant doesn't exist, when the
+/// Returns [`Error::UnreachableTenantTable`] when the list names a tenant table on a connection
+/// that this process doesn't have. It changes nothing then, unless the read at the end of the
+/// transaction found it, and then the tenant stays down. Returns [`Error::NoGate`] when the tenant
+/// has no gate, and on PostgreSQL [`Error::DeleteNeedsReadCommitted`] when it joins a transaction
+/// at another level than READ COMMITTED. Neither changes anything. Returns an error when the tenant doesn't exist, when the
 /// database can't be dropped, when a disk can't delete the directory, when the server refuses the
 /// connection of its own, such as at its connection limit, or when the last run of the transaction
 /// fails. The tenant stays then, down, unless the delete joined a transaction, and a second
@@ -935,10 +1082,12 @@ pub async fn delete(id: impl Into<TenantId>) -> laravel::Result<()> {
     let id = id.into();
     let tenant = known(id.clone()).await?;
     let joins_a_transaction = central(|| refuses_or_joins(&id)).await?;
+    let release = entries();
+    let seen = central(|| tables::seen(&release, &id)).await?;
 
     let removed = async {
         delete_files(&id).await?;
-        central(|| remove(&id)).await
+        central(|| remove(&id, &release, seen)).await
     };
     let down = async {
         if joins_a_transaction {

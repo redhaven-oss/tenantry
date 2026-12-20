@@ -71,6 +71,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
+# The warn line of a tenant table that the release doesn't name.
+tracing = "0.1"
 
 # An application's own `laravel-rust` selects the database driver. The framework doesn't compile
 # without one, so a build of this crate alone selects one here. `.github/workflows/release.yml`

@@ -65,6 +65,69 @@ pub fn configure() -> ApplicationBuilder {
 laravel::db::migrations!(pub fn app_migrations = "tests/migrations/app");
 redhaven_tenantry::tenant_migrations!(pub fn tenant_migrations = "tests/migrations/tenant");
 laravel::db::migrations!(pub fn ticket_migrations = "tests/migrations/tickets");
+laravel::db::migrations!(pub fn table_migrations = "tests/migrations/tenant_tables");
+
+/// What a statement hook gives: `Ok` lets the statement run.
+pub type Hook = Arc<dyn Fn(&str) -> laravel::Result<()> + Send + Sync>;
+
+/// A provider that boots before Tenantry's, so it sees each statement of Tenantry's boot. It
+/// keeps the SQL of each statement that the application tried, and of each that ran, in lower
+/// case, and gives each statement that the application tries to `hook` first.
+#[derive(Clone)]
+pub struct Before {
+    pub tried: Arc<Mutex<Vec<String>>>,
+    pub ran: Arc<Mutex<Vec<String>>>,
+    pub hook: Hook,
+}
+
+impl Before {
+    pub fn watching() -> Self {
+        Self::hooking(|_| Ok(()))
+    }
+
+    pub fn hooking(hook: impl Fn(&str) -> laravel::Result<()> + Send + Sync + 'static) -> Self {
+        Self {
+            tried: Arc::default(),
+            ran: Arc::default(),
+            hook: Arc::new(hook),
+        }
+    }
+
+    /// How many statements that `at` picks the application tried.
+    pub fn tried(&self, at: impl Fn(&str) -> bool) -> usize {
+        self.tried
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|sql| at(sql))
+            .count()
+    }
+
+    /// How many statements that `at` picks ran.
+    pub fn ran(&self, at: impl Fn(&str) -> bool) -> usize {
+        self.ran
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|sql| at(sql))
+            .count()
+    }
+}
+
+impl laravel::foundation::ServiceProvider for Before {
+    async fn boot(&self, app: &laravel::container::Container) -> laravel::Result<()> {
+        let manager = app.resolve::<db::DatabaseManager>().await?;
+        let (tried, hook) = (Arc::clone(&self.tried), Arc::clone(&self.hook));
+        manager.before_executing(move |query| {
+            let sql = query.sql.to_ascii_lowercase();
+            tried.lock().unwrap().push(sql.clone());
+            hook(&sql)
+        });
+        let ran = Arc::clone(&self.ran);
+        manager.listen(move |query| ran.lock().unwrap().push(query.sql.to_ascii_lowercase()));
+        Ok(())
+    }
+}
 
 /// A tenant model whose tenant column is text, with a foreign key to `tenants.id` that refuses the
 /// delete of a tenant that has tickets. It names the application's connection, as a tenant model
@@ -186,15 +249,19 @@ impl Deployment {
             })
     }
 
-    /// Runs `test` in `app`, on new databases.
+    /// Runs `test` in `app`, on new databases. The databases are new before `app` boots, because
+    /// its boot records its tenant tables in the central database.
     pub async fn run<T>(
         &self,
         app: Application,
         test: impl AsyncFnOnce(Application) -> laravel::Result<T>,
     ) -> laravel::Result<T> {
+        self.configure()
+            .create()
+            .scope(async || self.reset().await)
+            .await?;
         app.clone()
             .scope(async || {
-                self.reset().await?;
                 app.command("migrate --force").await.assert_successful();
                 test(app).await
             })
