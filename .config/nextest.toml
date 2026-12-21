@@ -2,3 +2,9 @@
 # as caught. A test that fails and then passes counts as flaky.
 [profile.default]
 retries = 2
+
+# The herd test holds 90 connections at once. Beside other tests, PostgreSQL's 100 run out, and
+# the herd and the tests beside it fail for no mutant. So it runs alone.
+[[profile.default.overrides]]
+filter = 'test(=ninety_processes_that_record_the_same_entries_at_once_all_commit)'
+threads-required = 'num-test-threads'

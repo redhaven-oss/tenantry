@@ -46,12 +46,14 @@ mod key;
 mod migrator;
 mod model;
 mod registry;
+mod tables;
 mod tenant;
 
 use std::num::NonZeroU32;
 use std::panic::Location;
 use std::sync::Arc;
 
+use laravel::config::app::Environment;
 use laravel::config::database::ConnectionConfig;
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
@@ -442,6 +444,15 @@ impl ServiceProvider for TenantryServiceProvider {
                 .await?
                 .before_executing(move |query| guard::check(&guard, query));
         }
+        let config = laravel::config();
+        let keeps_tenants = config.get::<Tenancy>().is_some_and(Tenancy::keeps_tenants);
+        if keeps_tenants {
+            let entries = registry::entries();
+            tables::check_the_names(&entries)?;
+            if config.app.env != Environment::Testing {
+                tables::record_at_boot(entries).await;
+            }
+        }
 
         Ok(())
     }
@@ -473,7 +484,10 @@ fn keep_central(config: &mut Config) {
 }
 
 /// Why tenancy stopped some work.
+///
+/// A minor release can add a variant, so a `match` on an `Error` needs a `_` arm.
 #[derive(Debug, thiserror::Error, Status)]
+#[non_exhaustive]
 pub enum Error {
     /// [`id`] ran outside [`run`].
     #[error("no tenant is active; run this work in `redhaven_tenantry::run`")]
@@ -646,6 +660,56 @@ pub enum Error {
     NoGate {
         /// The ID of the tenant without a gate.
         id: TenantId,
+    },
+    /// [`tenants::delete`] read a tenant table in `tenant_tables` on a connection that this
+    /// process doesn't have. A release of the application named the table there, so the tenant
+    /// can have rows there, and this process can't reach them. The delete refuses, so it leaves no
+    /// row. When the first read of the list finds the entry, the tenant stays whole. When the read
+    /// at the end of the transaction finds it, the run fails, and the tenant stays down.
+    #[error(
+        "the tenant `{id}` stays: a release of this application named the tenant table `{table}` on the \
+         connection `{connection}`, which this process doesn't have; delete the tenant from a process that has \
+         the connection, or configure it here"
+    )]
+    #[status(409)]
+    UnreachableTenantTable {
+        /// The ID of the tenant that stays.
+        id: TenantId,
+        /// The name of the connection that this process doesn't have.
+        connection: String,
+        /// The tenant table on that connection.
+        table: String,
+    },
+    /// The process hasn't yet recorded the tenant tables of its release in `tenant_tables`. Each
+    /// process records them at boot, and a delete of a tenant in any process reads them there. So
+    /// until the record commits, the process refuses each statement that isn't a read, on each
+    /// connection of its tenant tables. It tries again each second. A statement of a missing list
+    /// or database, before the first `migrate`, isn't refused.
+    #[error(
+        "Tenantry hasn't yet recorded this release's tenant tables in `tenant_tables`, so it doesn't write \
+         until it has: {cause}; it tries again each second"
+    )]
+    #[status(503)]
+    Unrecorded {
+        /// The error of the last record.
+        cause: String,
+    },
+    /// A tenant table of the release has a name longer than its column in `tenant_tables` holds:
+    /// 64 characters for the name of a connection or a column, 255 for a table. The process would
+    /// fail to record it at each boot, so it refuses to boot.
+    #[error(
+        "the {what} `{name}` of a tenant table has {length} characters, and `tenant_tables` holds at \
+         most {limit}; give the {what} a name of at most {limit} characters"
+    )]
+    LongName {
+        /// What the name names: `connection`, `table`, or `column`.
+        what: &'static str,
+        /// The name.
+        name: String,
+        /// The name's length, in characters.
+        length: usize,
+        /// The longest name that `tenant_tables` holds.
+        limit: usize,
     },
     /// MySQL or MariaDB has `innodb_rollback_on_timeout` ON. `redhaven_tenant_contract::hold` reads the
     /// gate with `NOWAIT`, and a lock that other work holds then rolls back the whole transaction

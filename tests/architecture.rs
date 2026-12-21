@@ -9,7 +9,7 @@ use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
 
 /// The modules of `src/`, from the bottom layer up. A module uses only the modules below it.
-const LAYERS: [&str; 12] = [
+const LAYERS: [&str; 13] = [
     "tenant",
     "key",
     "model",
@@ -18,6 +18,7 @@ const LAYERS: [&str; 12] = [
     "guard",
     "migrator",
     "database",
+    "tables",
     "registry",
     "identify",
     "impersonation",

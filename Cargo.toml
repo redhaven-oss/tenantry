@@ -21,7 +21,7 @@ default-members = [
 exclude = ["examples/showcase"]
 
 [workspace.package]
-version = "0.13.1"
+version = "0.14.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -65,10 +65,10 @@ exclude = [
 
 [dependencies]
 laravel-rust = { version = "0.4", default-features = false, features = ["database"] }
-redhaven-tenantry-database-url = { version = "0.13.1", path = "crates/database-url" }
-redhaven-tenantry-guard = { version = "0.13.1", path = "crates/guard" }
-redhaven-tenantry-host = { version = "0.13.1", path = "crates/host" }
-redhaven-tenantry-macros = { version = "0.13.1", path = "crates/macros" }
+redhaven-tenantry-database-url = { version = "0.14.0", path = "crates/database-url" }
+redhaven-tenantry-guard = { version = "0.14.0", path = "crates/guard" }
+redhaven-tenantry-host = { version = "0.14.0", path = "crates/host" }
+redhaven-tenantry-macros = { version = "0.14.0", path = "crates/macros" }
 # Which tenant the running work is for, shared with the packages that hold tenant data.
 redhaven-tenant-contract = { version = "1.0.1", path = "contract" }
 form_urlencoded = "1"
@@ -77,6 +77,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
+# The warn line of a tenant table that the release doesn't name.
+tracing = "0.1"
 
 # An application's own `laravel-rust` selects the database driver. The framework doesn't compile
 # without one, so a build of this crate alone selects one here. `.github/workflows/release.yml`
