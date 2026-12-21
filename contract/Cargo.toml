@@ -3,7 +3,7 @@ name = "redhaven-tenant-contract"
 # 1.x forever, and a version of its own: not the shared version of the workspace. A 2.0 would be a
 # second copy of the crate in a build, so `tests/manifest.rs` fails on any other major version. A
 # release of Tenantry publishes this crate only when crates.io doesn't have this version yet.
-version = "1.0.0"
+version = "1.0.1"
 edition.workspace = true
 rust-version.workspace = true
 description = "Which tenant the running work is for: the agreement between a tenancy package and the packages that hold tenant data."
@@ -15,8 +15,8 @@ categories = ["web-programming"]
 # would write one, a package with tenant data would read "outside" from the other, and every tenant
 # would share one partition with no error. Cargo builds one package of each `links` value, and
 # fails on a second. Cargo takes `links` only from a package with a build script. The value never
-# changes: it is the value of `redhaven-tenant` 1.1.0 and earlier, the crate's old name, so Cargo
-# refuses one of those beside this crate. `tests/manifest.rs` checks both.
+# changes: it is the value of the crate's old name, `redhaven-tenant`, so Cargo refuses a build
+# with both names. `tests/manifest.rs` checks both.
 links = "redhaven_tenant"
 build = "build.rs"
 # A user of the crate doesn't need its bans.

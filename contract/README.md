@@ -21,6 +21,6 @@ An application calls none of them. It uses the functions of its tenancy package.
 
 A program has one copy of this crate. Two copies would each hold their own scope: the tenancy package would write one, and the other package would read "outside" from the other, with no error. So the crate is 1.x forever, and has no 2.0. Its `links` key makes Cargo refuse a second copy. A 1.x release only adds to the public API.
 
-The crate was `redhaven-tenant` until its 1.1.0. `redhaven-tenant` 1.2.0 and later re-export this crate, so a program with both names still has one copy. Its `links` value stays `redhaven_tenant`, so Cargo refuses `redhaven-tenant` 1.1.0 or earlier beside this crate. Run `cargo update -p redhaven-tenant` to move such a build to the re-export.
+The crate was `redhaven-tenant` until its 1.1.0, and that name is retired. Its `links` value stays `redhaven_tenant`, so Cargo refuses a build with both names. Depend on `redhaven-tenant-contract` in place of `redhaven-tenant`.
 
 The crate lives in the repository of [Tenantry](https://github.com/redhaven-oss/tenantry), and keeps a version of its own.

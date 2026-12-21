@@ -25,7 +25,7 @@ Tenantry 0.14 needs `laravel-rust` 0.4. With another version in your application
 
 Tenantry brings its own crates with it, such as `redhaven-tenantry-guard` and `redhaven-tenantry-macros`. Don't add them to your `Cargo.toml`.
 
-It brings [`redhaven-tenant-contract`](contract) too, which this repository also holds. That crate is public, while Tenantry's own crates are internal. It is the agreement between a tenancy package, such as Tenantry, and the packages that hold tenant data, so that neither depends on the other. A package with tenant data adds it, and your application doesn't need to. It has three rules. A build has one copy of it, and its `links` key makes Cargo refuse a second. It is 1.x forever, and a release only adds to its public API. It depends on `tokio` and `inventory` alone. It keeps a version of its own. It was `redhaven-tenant` until 1.1.0, and `redhaven-tenant` 1.2.0 re-exports it.
+It brings [`redhaven-tenant-contract`](contract) too, which this repository also holds. That crate is public, while Tenantry's own crates are internal. It is the agreement between a tenancy package, such as Tenantry, and the packages that hold tenant data, so that neither depends on the other. A package with tenant data adds it, and your application doesn't need to. It has three rules. A build has one copy of it, and its `links` key makes Cargo refuse a second. It is 1.x forever, and a release only adds to its public API. It depends on `tokio` and `inventory` alone. It keeps a version of its own. It was `redhaven-tenant` until 1.1.0.
 
 Register the provider in `src/app.rs`, and call the methods for the parts that you want:
 

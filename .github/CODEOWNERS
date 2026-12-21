@@ -22,10 +22,6 @@
 /contract/src/lib.rs            @therecluse26
 /contract/tests/architecture.rs @therecluse26
 /contract/tests/manifest.rs     @therecluse26
-# `redhaven-tenant`, its old name, which re-exports it.
-/tenant/Cargo.toml              @therecluse26
-/tenant/src/lib.rs              @therecluse26
-/tenant/tests/re_export.rs      @therecluse26
 
 # The checks, CI, and how mutants run.
 /scripts/                     @therecluse26
