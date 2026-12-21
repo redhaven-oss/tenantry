@@ -2946,7 +2946,16 @@ dependencies = [
 
 [[package]]
 name = "redhaven-tenant"
-version = "1.1.0"
+version = "1.2.0"
+dependencies = [
+ "redhaven-tenant-contract",
+ "syn 2.0.119",
+ "tokio",
+]
+
+[[package]]
+name = "redhaven-tenant-contract"
+version = "1.0.0"
 dependencies = [
  "allocation-counter",
  "inventory",
@@ -2958,7 +2967,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-tenantry"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "form_urlencoded",
  "inventory",
@@ -2966,7 +2975,7 @@ dependencies = [
  "laravel-rust-database",
  "proc-macro2",
  "proptest",
- "redhaven-tenant",
+ "redhaven-tenant-contract",
  "redhaven-tenantry-database-url",
  "redhaven-tenantry-guard",
  "redhaven-tenantry-host",
@@ -2983,11 +2992,11 @@ dependencies = [
 
 [[package]]
 name = "redhaven-tenantry-database-url"
-version = "0.13.0"
+version = "0.13.1"
 
 [[package]]
 name = "redhaven-tenantry-guard"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "proptest",
  "sqlparser",
@@ -2995,14 +3004,14 @@ dependencies = [
 
 [[package]]
 name = "redhaven-tenantry-host"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "redhaven-tenantry-macros"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "proc-macro2",
  "quote",

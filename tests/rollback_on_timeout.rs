@@ -36,7 +36,11 @@ async fn the_first_hold_of_a_process_reads_whether_the_server_rolls_back_on_a_lo
         });
 
         let held = run(tenant_id("acme"), || {
-            db::transaction(async |_| Ok(redhaven_tenant::hold().await.map_err(|e| e.to_string())))
+            db::transaction(async |_| {
+                Ok(redhaven_tenant_contract::hold()
+                    .await
+                    .map_err(|e| e.to_string()))
+            })
         });
 
         let error = held.await?.unwrap_err();

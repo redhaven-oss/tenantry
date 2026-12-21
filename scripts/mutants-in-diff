@@ -25,7 +25,7 @@ done
 
 out="${RUNNER_TEMP:-target}/mutants"
 base=${MUTANTS_BASE:-$(git merge-base "origin/${GITHUB_BASE_REF:-main}" HEAD)}
-diff=$(git diff "$base" -- src crates tenant/src)
+diff=$(git diff "$base" -- src crates contract/src tenant/src)
 if [ ! -f "$out/changed.diff" ] || [ "$diff" != "$(cat "$out/changed.diff")" ]; then
   rm -rf "$out"
   mkdir -p "$out"
@@ -89,8 +89,8 @@ mutants=(cargo mutants --in-diff "$out/changed.diff" --iterate --output "$out" "
 
 # First, the tests of the mutant's own crate. A crate of `crates/` builds and tests in a second,
 # where the whole workspace relinks each test binary of `redhaven-tenantry`. A mutant of `src/` gets
-# every test that can reach it here. A mutant of `tenant/src/` gets the tests of `redhaven-tenant`,
-# which hold its rules.
+# every test that can reach it here. A mutant of `contract/src/` gets the tests of
+# `redhaven-tenant-contract`, which hold its rules.
 missed() { cat "$out/mutants.out/missed.txt" 2>/dev/null || true; }
 status=0
 "${mutants[@]}" --workspace --test-workspace false || status=$?

@@ -83,8 +83,8 @@ fn each_module_uses_only_the_modules_below_it() {
     for module in source.modules.keys().filter(|module| *module != "lib") {
         if !LAYERS.contains(&module.as_str()) {
             broken.push(format!(
-                "tenant/src/{module}.rs has no layer. Add `{module}` to `LAYERS` in \
-                 tenant/tests/architecture.rs, above every module that it uses."
+                "contract/src/{module}.rs has no layer. Add `{module}` to `LAYERS` in \
+                 contract/tests/architecture.rs, above every module that it uses."
             ));
         }
     }
@@ -103,7 +103,7 @@ fn each_module_uses_only_the_modules_below_it() {
                 )
             };
             broken.push(format!(
-                "tenant/src/{from}.rs:{line} uses `{to}`, which is above it. {fix}"
+                "contract/src/{from}.rs:{line} uses `{to}`, which is above it. {fix}"
             ));
         }
     }
@@ -122,7 +122,7 @@ fn only_its_owners_use_each_dependency() {
                 let on_surface = path == surface || path.starts_with(&format!("{surface}::"));
                 if on_surface && !owners.contains(&module.as_str()) {
                     broken.push(format!(
-                        "tenant/src/{module}.rs:{line} uses `{surface}`. {why}"
+                        "contract/src/{module}.rs:{line} uses `{surface}`. {why}"
                     ));
                 }
             }
@@ -136,7 +136,7 @@ fn only_its_owners_use_each_dependency() {
     for dependency in unowned {
         broken.push(format!(
             "`{dependency}` in [dependencies] has no owner. Add it to `SURFACES` in \
-             tenant/tests/architecture.rs, with the only modules of tenant/src/ that use it."
+             contract/tests/architecture.rs, with the only modules of contract/src/ that use it."
         ));
     }
 
@@ -153,7 +153,7 @@ fn src_uses_no_item_that_a_dependency_hides() {
                 |segment: &String| segment.starts_with("__") || segment.ends_with("Internals");
             if path.iter().any(hidden) {
                 broken.push(format!(
-                    "tenant/src/{module}.rs:{line} uses `{}`. A name that starts with `__` or ends \
+                    "contract/src/{module}.rs:{line} uses `{}`. A name that starts with `__` or ends \
                      in `Internals` is outside the public API of its crate, so a release can \
                      change it. Build what you need from the crate's public API.",
                     path.join("::"),
@@ -225,7 +225,7 @@ fn the_public_api_is_the_agreement() {
     let gone: Vec<_> = listed.difference(&found).map(String::as_str).collect();
     if !gone.is_empty() {
         broken.push(format!(
-            "In `PUBLIC_API` of tenant/tests/architecture.rs, and not in tenant/src/:\n    {}\nPut \
+            "In `PUBLIC_API` of contract/tests/architecture.rs, and not in contract/src/:\n    {}\nPut \
              each one back as it was. A change or a removal breaks a caller, and the fix would be \
              a 2.0.",
             gone.join("\n    "),
@@ -234,10 +234,10 @@ fn the_public_api_is_the_agreement() {
     let new: Vec<_> = found.difference(&listed).map(String::as_str).collect();
     if !new.is_empty() {
         broken.push(format!(
-            "In tenant/src/, and not in `PUBLIC_API` of tenant/tests/architecture.rs:\n    {}\nA \
+            "In contract/src/, and not in `PUBLIC_API` of contract/tests/architecture.rs:\n    {}\nA \
              public item stays in every 1.x release. Make it private. Add it to `PUBLIC_API` only \
              when a tenancy package and a package with tenant data both need it, with a new minor \
-             version in tenant/Cargo.toml.",
+             version in contract/Cargo.toml.",
             new.join("\n    "),
         ));
     }
@@ -263,7 +263,7 @@ fn the_public_api_names_no_type_of_another_crate() {
             foreign
                 .found
                 .into_iter()
-                .map(|(line, path)| format!("tenant/src/{module}.rs:{line} `{path}`")),
+                .map(|(line, path)| format!("contract/src/{module}.rs:{line} `{path}`")),
         );
     }
     found.dedup();
@@ -283,7 +283,11 @@ fn the_public_api_can_grow_in_1_x() {
     let mut broken = Vec::new();
     for (module, text) in files() {
         let file = syn::parse_file(&text).expect("a file of src/ parses");
-        growth(&file.items, &format!("tenant/src/{module}.rs"), &mut broken);
+        growth(
+            &file.items,
+            &format!("contract/src/{module}.rs"),
+            &mut broken,
+        );
     }
 
     assert!(
@@ -786,7 +790,7 @@ fn files() -> Vec<(String, String)> {
 fn library_files() -> Vec<(String, String)> {
     files()
         .into_iter()
-        .map(|(module, text)| (format!("tenant/src/{module}.rs"), text))
+        .map(|(module, text)| (format!("contract/src/{module}.rs"), text))
         .collect()
 }
 

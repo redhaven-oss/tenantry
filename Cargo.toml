@@ -1,9 +1,17 @@
 [workspace]
-# The crates of `crates/` are internal. `tenant` is `redhaven-tenant`: public, with a version of its
-# own.
-members = ["crates/database-url", "crates/guard", "crates/host", "crates/macros", "tenant"]
+# The crates of `crates/` are internal. `contract` is `redhaven-tenant-contract`: public, with a
+# version of its own. `tenant` is `redhaven-tenant`, its old name, which re-exports it.
+members = [
+  "contract",
+  "crates/database-url",
+  "crates/guard",
+  "crates/host",
+  "crates/macros",
+  "tenant",
+]
 default-members = [
   ".",
+  "contract",
   "crates/database-url",
   "crates/guard",
   "crates/host",
@@ -15,7 +23,7 @@ default-members = [
 exclude = ["examples/showcase"]
 
 [workspace.package]
-version = "0.13.0"
+version = "0.13.1"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -59,12 +67,12 @@ exclude = [
 
 [dependencies]
 laravel-rust = { version = "0.4", default-features = false, features = ["database"] }
-redhaven-tenantry-database-url = { version = "0.13.0", path = "crates/database-url" }
-redhaven-tenantry-guard = { version = "0.13.0", path = "crates/guard" }
-redhaven-tenantry-host = { version = "0.13.0", path = "crates/host" }
-redhaven-tenantry-macros = { version = "0.13.0", path = "crates/macros" }
+redhaven-tenantry-database-url = { version = "0.13.1", path = "crates/database-url" }
+redhaven-tenantry-guard = { version = "0.13.1", path = "crates/guard" }
+redhaven-tenantry-host = { version = "0.13.1", path = "crates/host" }
+redhaven-tenantry-macros = { version = "0.13.1", path = "crates/macros" }
 # Which tenant the running work is for, shared with the packages that hold tenant data.
-redhaven-tenant = { version = "1.1.0", path = "tenant" }
+redhaven-tenant-contract = { version = "1.0.0", path = "contract" }
 form_urlencoded = "1"
 inventory = "0.3"
 serde = { version = "1", features = ["derive"] }

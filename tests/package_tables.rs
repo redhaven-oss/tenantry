@@ -1,4 +1,4 @@
-//! The tenant tables that packages submit to `redhaven-tenant`. Each submit is in the whole test
+//! The tenant tables that packages submit to `redhaven-tenant-contract`. Each submit is in the whole test
 //! binary, so they are in a file of their own.
 
 mod common;
@@ -7,14 +7,14 @@ use common::{assert_stopped, statements, tenant_id};
 use laravel::db::{self, col, values};
 use laravel::testing::prelude::*;
 use laravel::{event, storage};
-use redhaven_tenant::TenantTable;
+use redhaven_tenant_contract::TenantTable;
 use redhaven_tenantry::{Error, TenantDeleted, TenantryServiceProvider, by, central, run, tenants};
 
-redhaven_tenant::tenant_table!(TenantTable::new("package_rows", "tenant_id"));
-redhaven_tenant::tenant_table!(TenantTable::new("package_rows", "tenant_id"));
-redhaven_tenant::tenant_table!(TenantTable::new("package_events", "owner_id"));
-redhaven_tenant::tenant_table!(TenantTable::new("package_missing", "tenant_id"));
-redhaven_tenant::tenant_table!(TenantTable::new("shared_rows", "package_column"));
+redhaven_tenant_contract::tenant_table!(TenantTable::new("package_rows", "tenant_id"));
+redhaven_tenant_contract::tenant_table!(TenantTable::new("package_rows", "tenant_id"));
+redhaven_tenant_contract::tenant_table!(TenantTable::new("package_events", "owner_id"));
+redhaven_tenant_contract::tenant_table!(TenantTable::new("package_missing", "tenant_id"));
+redhaven_tenant_contract::tenant_table!(TenantTable::new("shared_rows", "package_column"));
 
 laravel::db::migrations!(fn package_migrations = "tests/migrations/packages");
 

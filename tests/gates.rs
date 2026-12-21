@@ -1,6 +1,6 @@
 //! The gate of each tenant: its row of `tenant_gates`, beside its row of `tenants`. Only a create
 //! and a delete write it. Work that enters a tenant reads its generation there, and a transaction
-//! that wrote a tenant's rows asks it last, with `redhaven_tenant::hold`, whether it may commit.
+//! that wrote a tenant's rows asks it last, with `redhaven_tenant_contract::hold`, whether it may commit.
 //!
 //! A package of this binary submits `orders` twice, once marked as locked first. So each delete of
 //! this binary deletes the rows of `orders` right after it locks the gate.
@@ -20,12 +20,12 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
-use redhaven_tenant::{Current, Id, Reach, TenantTable, Work};
+use redhaven_tenant_contract::{Current, Id, Reach, TenantTable, Work};
 use redhaven_tenantry::{Error, TenantryServiceProvider, by, central, key, run, tenants};
 use serde_json::json;
 
-redhaven_tenant::tenant_table!(TenantTable::new("orders", "tenant_id").locked_first());
-redhaven_tenant::tenant_table!(TenantTable::new("orders", "tenant_id"));
+redhaven_tenant_contract::tenant_table!(TenantTable::new("orders", "tenant_id").locked_first());
+redhaven_tenant_contract::tenant_table!(TenantTable::new("orders", "tenant_id"));
 
 laravel::db::migrations!(fn gate_migrations = "tests/migrations/gates");
 
@@ -64,18 +64,18 @@ fn without_the_tenants_table() -> Application {
     common::with_provider(TenantryServiceProvider::new().tenant_table("orders"))
 }
 
-/// What `redhaven_tenant::hold` gives last in a transaction, or the text of its error.
+/// What `redhaven_tenant_contract::hold` gives last in a transaction, or the text of its error.
 async fn hold_last() -> laravel::Result<Result<Reach, String>> {
     db::transaction(async |_| Ok(hold().await)).await
 }
 
 async fn hold() -> Result<Reach, String> {
-    redhaven_tenant::hold()
+    redhaven_tenant_contract::hold()
         .await
         .map_err(|error| error.to_string())
 }
 
-/// Runs `work` with `redhaven_tenant::run` in `current`, and returns what it gave and what the
+/// Runs `work` with `redhaven_tenant_contract::run` in `current`, and returns what it gave and what the
 /// work saw: the tenant's ID, or `central`, and the key of `greeting`.
 async fn visit(
     current: Current,
@@ -84,7 +84,7 @@ async fn visit(
     let work: Work = Box::pin({
         let seen = Arc::clone(&seen);
         async move {
-            let scope = match redhaven_tenant::current() {
+            let scope = match redhaven_tenant_contract::current() {
                 Current::Tenant(id) => id.to_string(),
                 Current::Central => "central".to_owned(),
                 _ => "outside".to_owned(),
@@ -92,7 +92,7 @@ async fn visit(
             *seen.lock().unwrap() = Some((scope, key("greeting")));
         }
     });
-    let reached = redhaven_tenant::run(current, work).await;
+    let reached = redhaven_tenant_contract::run(current, work).await;
 
     let seen = seen.lock().unwrap().clone();
     Ok((reached.map_err(|error| error.to_string()), seen))
@@ -905,12 +905,12 @@ async fn run_runs_work_on_the_database_of_the_tenant(_app: Application) -> larav
         let notes = Arc::clone(&notes);
         async move {
             *notes.lock().unwrap() = Some(Note::query().count().await.unwrap());
-            let connection = redhaven_tenant::connection();
+            let connection = redhaven_tenant_contract::connection();
             assert_eq!(connection.as_deref(), Some("tenant_acme"));
         }
     });
 
-    let reached = redhaven_tenant::run(in_tenant("acme"), work).await;
+    let reached = redhaven_tenant_contract::run(in_tenant("acme"), work).await;
 
     assert_eq!(reached.unwrap(), Reach::Yes);
     assert_eq!(*notes.lock().unwrap(), Some(1));
@@ -923,7 +923,7 @@ async fn run_runs_work_on_the_database_of_the_tenant(_app: Application) -> larav
 #[laravel::test(app = in_one_database)]
 async fn connection_is_none_in_one_database(_app: Application) -> laravel::Result<()> {
     let connection = run(tenant_id("acme"), || async {
-        Ok(redhaven_tenant::connection())
+        Ok(redhaven_tenant_contract::connection())
     });
 
     assert_eq!(connection.await?, None);
@@ -932,14 +932,14 @@ async fn connection_is_none_in_one_database(_app: Application) -> laravel::Resul
 
 #[laravel::test(app = with_databases)]
 async fn connection_is_none_outside_a_tenant(_app: Application) -> laravel::Result<()> {
-    assert_eq!(redhaven_tenant::connection(), None);
-    let in_central = central(|| async { redhaven_tenant::connection() });
+    assert_eq!(redhaven_tenant_contract::connection(), None);
+    let in_central = central(|| async { redhaven_tenant_contract::connection() });
     assert_eq!(in_central.await, None);
     Ok(())
 }
 
 async fn listed(after: Option<&str>, limit: u32) -> Result<Vec<String>, String> {
-    let page = redhaven_tenant::list(after.map(Id::from), limit).await;
+    let page = redhaven_tenant_contract::list(after.map(Id::from), limit).await;
     page.map(|ids| ids.iter().map(ToString::to_string).collect())
         .map_err(|error| error.to_string())
 }
@@ -2101,7 +2101,7 @@ async fn run_opens_the_connection_to_the_database_of_the_tenant() -> laravel::Re
             }
         });
 
-        let reached = redhaven_tenant::run(in_tenant("acme"), work).await;
+        let reached = redhaven_tenant_contract::run(in_tenant("acme"), work).await;
 
         assert_eq!(reached.unwrap(), Reach::Yes);
         assert_eq!(*notes.lock().unwrap(), Some(1));

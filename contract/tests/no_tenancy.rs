@@ -2,7 +2,7 @@
 
 use std::sync::mpsc;
 
-use redhaven_tenant::{
+use redhaven_tenant_contract::{
     Current, Id, Reach, connection, current, enter, hold, list, run, tenancy, tenant_tables,
 };
 

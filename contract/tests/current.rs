@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use redhaven_tenant::{Current, Id, current, enter};
+use redhaven_tenant_contract::{Current, Id, current, enter};
 use tokio::sync::Barrier;
 
 fn tenant(id: &str) -> Current {

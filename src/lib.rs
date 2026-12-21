@@ -153,7 +153,7 @@ impl TenantryServiceProvider {
     /// connection. It reads the type of the tenant column from the database, and skips a table
     /// that the connection doesn't have.
     ///
-    /// A package names its own tenant tables through the crate `redhaven-tenant`. The guard doesn't
+    /// A package names its own tenant tables through the crate `redhaven-tenant-contract`. The guard doesn't
     /// check them, and [`tenants::delete`] deletes their rows after the rows of the provider's
     /// tables. A table that the provider names keeps the provider's column.
     ///
@@ -610,10 +610,10 @@ pub enum Error {
          lock on their tenant's database; do that work after the migrations"
     )]
     MigratesInMigration,
-    /// `redhaven_tenant::hold` ran outside a transaction. It belongs last in the transaction that
+    /// `redhaven_tenant_contract::hold` ran outside a transaction. It belongs last in the transaction that
     /// wrote the tenant's rows, on the connection that wrote them.
     #[error(
-        "`redhaven_tenant::hold` ran outside a transaction; call it last in the transaction that wrote the \
+        "`redhaven_tenant_contract::hold` ran outside a transaction; call it last in the transaction that wrote the \
          tenant's rows, just before its commit, on the connection that wrote them"
     )]
     HoldOutsideATransaction,
@@ -636,7 +636,7 @@ pub enum Error {
     /// A tenant has a row in `tenants` and no gate in `tenant_gates`. [`tenants::create`] writes
     /// both, and the migration that creates the table gives each tenant its gate. So only code
     /// that inserts a `tenants` row by hand, such as a seeder or a fixture, leaves such a tenant.
-    /// `redhaven_tenant::hold` reports it and gives `Later`, and [`tenants::delete`] returns it
+    /// `redhaven_tenant_contract::hold` reports it and gives `Later`, and [`tenants::delete`] returns it
     /// before it changes anything.
     #[error(
         "the tenant `{id}` has no row in `tenant_gates`; code that inserts a `tenants` row by hand, such as a \
@@ -647,7 +647,7 @@ pub enum Error {
         /// The ID of the tenant without a gate.
         id: TenantId,
     },
-    /// MySQL or MariaDB has `innodb_rollback_on_timeout` ON. `redhaven_tenant::hold` reads the
+    /// MySQL or MariaDB has `innodb_rollback_on_timeout` ON. `redhaven_tenant_contract::hold` reads the
     /// gate with `NOWAIT`, and a lock that other work holds then rolls back the whole transaction
     /// of the hold, the writes of the application's own before it too. So with one database for
     /// all tenants, the hold refuses each transaction on such a server.
@@ -656,7 +656,7 @@ pub enum Error {
          because a lock error would roll back the whole transaction"
     )]
     RollsBackOnTimeout,
-    /// `redhaven_tenant::list` ran in an application without the `tenants` table, so Tenantry
+    /// `redhaven_tenant_contract::list` ran in an application without the `tenants` table, so Tenantry
     /// knows no tenant to list.
     #[error(
         "the application has no `tenants` table, so Tenantry can't list its tenants; give the provider a \

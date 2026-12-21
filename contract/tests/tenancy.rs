@@ -4,8 +4,8 @@
 
 use std::sync::mpsc;
 
-use redhaven_tenant::__private::inventory;
-use redhaven_tenant::{
+use redhaven_tenant_contract::__private::inventory;
+use redhaven_tenant_contract::{
     Current, Id, Reach, Tenancy, Work, connection, current, enter, hold, list, run, tenancy,
 };
 

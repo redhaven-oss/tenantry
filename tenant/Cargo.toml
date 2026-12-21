@@ -1,44 +1,27 @@
 [package]
 name = "redhaven-tenant"
-# 1.x forever, and a version of its own: not the shared version of the workspace. A 2.0 would be a
-# second copy of the crate in a build, so `tests/manifest.rs` fails on any other major version. A
-# release of Tenantry publishes this crate only when crates.io doesn't have this version yet.
-version = "1.1.0"
+# The old name of `redhaven-tenant-contract`. From 1.2.0 it re-exports that crate, so a program
+# that has both names has one copy of the scope. 1.x forever, as that crate is.
+version = "1.2.0"
 edition.workspace = true
 rust-version.workspace = true
-description = "Which tenant the running work is for: the agreement between a tenancy package and the packages that hold tenant data."
+description = "The old name of redhaven-tenant-contract, which it re-exports. Depend on redhaven-tenant-contract."
 license.workspace = true
 repository.workspace = true
 keywords = ["tenancy", "multi-tenant", "saas", "tenant"]
 categories = ["web-programming"]
-# One copy of the crate in a build. Two copies would each hold their own scope: the tenancy package
-# would write one, a package with tenant data would read "outside" from the other, and every tenant
-# would share one partition with no error. Cargo builds one package of each `links` value, and
-# fails on a second. Cargo takes `links` only from a package with a build script. The value never
-# changes. `tests/manifest.rs` checks both.
-links = "redhaven_tenant"
-build = "build.rs"
+# No `links`: `redhaven-tenant-contract` has the value that this crate had until 1.1.0. Two
+# packages of one value fail a build.
 # A user of the crate doesn't need its bans.
 exclude = ["clippy.toml"]
 
-# These two alone. `tests/manifest.rs` fails on a third.
 [dependencies]
-inventory = "0.3"
-# `rt` alone gives the task-local.
-tokio = { version = "1", default-features = false, features = ["rt"] }
+redhaven-tenant-contract = { version = "1.0.0", path = "../contract" }
 
 [dev-dependencies]
-# `tests/allocations.rs` counts what `tenancy()` allocates. Its allocator holds the `unsafe`.
-allocation-counter = "0.8"
-proc-macro2 = { version = "1", features = ["span-locations"] }
-syn = { version = "2", features = ["full", "visit"] }
-# The tests run scopes on the runtime, spawn tasks, and start tasks at the same moment.
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
-# `tests/manifest.rs` reads `Cargo.toml`.
-toml = "1"
+# `tests/re_export.rs` reads `src/lib.rs`.
+syn = { version = "2", features = ["full"] }
+tokio = { version = "1", features = ["macros", "rt"] }
 
-# Each target: the library, the build script, and the tests. These are the lints of the workspace.
-# The rules for the library alone are at the top of `src/lib.rs`, and `tests/architecture.rs` of the
-# workspace checks that they are those of `redhaven-tenantry`.
 [lints]
 workspace = true

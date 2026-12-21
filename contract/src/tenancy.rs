@@ -185,7 +185,7 @@ fn without_visits<T>(name: &'static str) -> Ready<Result<T, Box<dyn Error + Send
 /// Only a tenancy package calls it, once, outside each function. Its argument is a constant.
 ///
 /// ```
-/// redhaven_tenant::tenancy!(redhaven_tenant::Tenancy::new("my-tenancy"));
+/// redhaven_tenant_contract::tenancy!(redhaven_tenant_contract::Tenancy::new("my-tenancy"));
 /// ```
 #[macro_export]
 macro_rules! tenancy {

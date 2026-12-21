@@ -27,9 +27,9 @@ const LAYERS: [&str; 12] = [
 /// The framework's surfaces, and the only modules that use each one.
 const SURFACES: [(&str, &[&str], &str); 11] = [
     (
-        "redhaven_tenant",
+        "redhaven_tenant_contract",
         &["registry", "tenant"],
-        "`src/tenant.rs` enters the scope of `redhaven-tenant`, and `src/registry.rs` submits \
+        "`src/tenant.rs` enters the scope of `redhaven-tenant-contract`, and `src/registry.rs` submits \
          Tenantry's `Tenancy` with its visits and reads the tenant tables of packages for \
          `tenants::delete`. Add what you need to one of them.",
     ),
@@ -99,7 +99,7 @@ const BEFORE_A_TABLE: [&str; 6] = ["from", "into", "update", "join", "table", "e
 const CENTRAL: [&str; 4] = ["identify", "impersonation", "registry", "tenant"];
 
 /// The one function of `src/tenant.rs` that enters a scope: Tenantry's own, and the scope of
-/// `redhaven-tenant` with it.
+/// `redhaven-tenant-contract` with it.
 const ENTERS_THE_SCOPES: &str = "in_scope";
 
 /// The one function of `src/tenant.rs` that reads Tenantry's own scope.
@@ -290,7 +290,7 @@ fn only_one_function_enters_the_scopes() {
             }
             broken.push(format!(
                 "src/{module}.rs:{line} {} outside `tenant::{ENTERS_THE_SCOPES}`. Tenantry's \
-                 scope and the scope of `redhaven-tenant` hold the same tenant, or central, on \
+                 scope and the scope of `redhaven-tenant-contract` hold the same tenant, or central, on \
                  each path, so one function enters both, from one `Scope`. Call \
                  `{ENTERS_THE_SCOPES}` with the `Scope` instead.",
                 entry.what(),
@@ -310,12 +310,12 @@ fn only_one_function_enters_the_scopes() {
                     "{at} names `SCOPE` in another way than `SCOPE.scope` in \
                      `tenant::{ENTERS_THE_SCOPES}` and `SCOPE.try_with` in \
                      `tenant::{READS_THE_SCOPE}`, such as `LocalKey::scope(&SCOPE, ..)`. That \
-                     enters Tenantry's scope without the scope of `redhaven-tenant`. Enter a scope \
+                     enters Tenantry's scope without the scope of `redhaven-tenant-contract`. Enter a scope \
                      with `{ENTERS_THE_SCOPES}`, and read it with `{READS_THE_SCOPE}()`."
                 )),
                 ScopeName::Renamed(renamed) => broken.push(format!(
                     "{at} renames: `{renamed}`. Under another name, an entry of a scope hides \
-                     from this rule. Write `redhaven_tenant::enter` and `SCOPE` as they are, in \
+                     from this rule. Write `redhaven_tenant_contract::enter` and `SCOPE` as they are, in \
                      `tenant::{ENTERS_THE_SCOPES}` alone, and delete the rename."
                 )),
             }
@@ -324,7 +324,7 @@ fn only_one_function_enters_the_scopes() {
     assert_eq!(
         entered,
         BTreeSet::from([ScopeEntry::Shared, ScopeEntry::Own]),
-        "`tenant::{ENTERS_THE_SCOPES}` doesn't both name `redhaven_tenant::enter` and call \
+        "`tenant::{ENTERS_THE_SCOPES}` doesn't both name `redhaven_tenant_contract::enter` and call \
          `SCOPE.scope`. If another function of src/tenant.rs enters the two scopes now, name it in \
          `ENTERS_THE_SCOPES` of tests/architecture.rs."
     );
@@ -538,14 +538,19 @@ fn each_crate_has_the_lints_of_the_library() {
     };
     let library = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"))
         .expect("src/lib.rs is readable");
-    // `redhaven-tenant` is public, so it is outside crates/, whose crates are internal, and
-    // `crates()` doesn't read it. Its own tests hold its other rules.
-    let shared = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tenant/src/lib.rs"))
+    // `redhaven-tenant-contract` and its old name are public, so they are outside crates/, whose
+    // crates are internal, and `crates()` doesn't read them. Its own tests hold its other rules.
+    let shared = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/contract/src/lib.rs"))
+        .expect("contract/src/lib.rs is readable");
+    let old_name = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tenant/src/lib.rs"))
         .expect("tenant/src/lib.rs is readable");
     let differ: Vec<_> = crates()
         .into_iter()
         .map(|krate| (format!("crates/{}/src/lib.rs", krate.folder), krate.lib))
-        .chain([("tenant/src/lib.rs".to_owned(), shared)])
+        .chain([
+            ("contract/src/lib.rs".to_owned(), shared),
+            ("tenant/src/lib.rs".to_owned(), old_name),
+        ])
         .filter(|(_, lib)| lints(lib) != lints(&library))
         .map(|(file, _)| file)
         .collect();
@@ -559,17 +564,17 @@ fn each_crate_has_the_lints_of_the_library() {
 }
 
 #[test]
-fn tenantry_asks_for_the_version_of_redhaven_tenant_in_tenant() {
+fn tenantry_asks_for_the_version_of_redhaven_tenant_contract_in_contract() {
     let quoted = |text: &str| text.split('"').nth(1).map(str::to_owned);
     let root = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("Cargo.toml is readable");
     let asked = root
         .lines()
-        .find_map(|line| line.strip_prefix("redhaven-tenant = "))
+        .find_map(|line| line.strip_prefix("redhaven-tenant-contract = "))
         .and_then(|requirement| requirement.split_once("version = "))
         .and_then(|(_, version)| quoted(version));
-    let shared = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tenant/Cargo.toml"))
-        .expect("tenant/Cargo.toml is readable");
+    let shared = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/contract/Cargo.toml"))
+        .expect("contract/Cargo.toml is readable");
     let version = shared
         .lines()
         .take_while(|line| !line.starts_with("[dependencies]"))
@@ -578,14 +583,14 @@ fn tenantry_asks_for_the_version_of_redhaven_tenant_in_tenant() {
 
     assert!(
         asked.is_some() && asked == version,
-        "\n`redhaven-tenant` in [dependencies] of Cargo.toml asks for {asked:?}, and \
-         tenant/Cargo.toml is {version:?}. Write `redhaven-tenant = {{ version = \"{}\", path = \
-         \"tenant\" }}`. Tenantry builds against the crate in tenant/, so it can use an item of \
+        "\n`redhaven-tenant-contract` in [dependencies] of Cargo.toml asks for {asked:?}, and \
+         contract/Cargo.toml is {version:?}. Write `redhaven-tenant-contract = {{ version = \"{}\", path = \
+         \"contract\" }}`. Tenantry builds against the crate in contract/, so it can use an item of \
          that version. If it asks for an older one, a user whose lock file holds the older version \
          can't build Tenantry.\n",
         version
             .as_deref()
-            .unwrap_or("the version of tenant/Cargo.toml"),
+            .unwrap_or("the version of contract/Cargo.toml"),
     );
 }
 
@@ -1404,7 +1409,7 @@ fn is_a_pin(path: &syn::Path) -> bool {
 /// A way of code to enter a scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ScopeEntry {
-    /// `redhaven_tenant::enter`, or a glob `use` of `redhaven_tenant`, which brings it in.
+    /// `redhaven_tenant_contract::enter`, or a glob `use` of `redhaven_tenant_contract`, which brings it in.
     Shared,
     /// `SCOPE.scope` or `SCOPE.sync_scope`: Tenantry's own scope.
     Own,
@@ -1414,7 +1419,7 @@ impl ScopeEntry {
     fn what(self) -> &'static str {
         match self {
             Self::Shared => {
-                "names `redhaven_tenant::enter`, which enters the scope of `redhaven-tenant`,"
+                "names `redhaven_tenant_contract::enter`, which enters the scope of `redhaven-tenant-contract`,"
             }
             Self::Own => "calls `SCOPE.scope`, which enters Tenantry's own scope,",
         }
@@ -1428,7 +1433,7 @@ enum ScopeName {
     Read,
     /// Any other `SCOPE`, such as `LocalKey::scope(&SCOPE, ..)`, which enters it by another name.
     Key,
-    /// A `use` or an `extern crate` that renames `redhaven_tenant`, an item of it, or `SCOPE`.
+    /// A `use` or an `extern crate` that renames `redhaven_tenant_contract`, an item of it, or `SCOPE`.
     Renamed(String),
 }
 
@@ -1455,9 +1460,9 @@ impl ScopeEntries {
     }
 
     fn add_path(&mut self, segments: &[String], line: usize) {
-        let named = segments
-            .windows(2)
-            .any(|pair| pair[0] == "redhaven_tenant" && (pair[1] == "enter" || pair[1] == "*"));
+        let named = segments.windows(2).any(|pair| {
+            pair[0] == "redhaven_tenant_contract" && (pair[1] == "enter" || pair[1] == "*")
+        });
         if named {
             self.add(ScopeEntry::Shared, line);
         }
@@ -1479,7 +1484,7 @@ impl ScopeEntries {
                 path.push(tree.ident.to_string());
                 if path
                     .iter()
-                    .any(|segment| segment == "redhaven_tenant" || segment == "SCOPE")
+                    .any(|segment| segment == "redhaven_tenant_contract" || segment == "SCOPE")
                 {
                     let renamed = format!("{} as {}", path.join("::"), tree.rename);
                     self.name(ScopeName::Renamed(renamed), line);
@@ -1500,7 +1505,7 @@ impl ScopeEntries {
             let next = |offset: usize| tokens.get(at + offset);
             match token {
                 TokenTree::Group(group) => self.add_tokens(group.stream()),
-                TokenTree::Ident(first) if first == "redhaven_tenant" => {
+                TokenTree::Ident(first) if first == "redhaven_tenant_contract" => {
                     if let (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b))) =
                         (next(1), next(2))
                         && a.as_char() == ':'
@@ -1570,7 +1575,7 @@ impl Visit<'_> for ScopeEntries {
 
     fn visit_item_extern_crate(&mut self, item: &syn::ItemExternCrate) {
         if let Some((_, rename)) = &item.rename
-            && item.ident == "redhaven_tenant"
+            && item.ident == "redhaven_tenant_contract"
         {
             let renamed = format!("{} as {rename}", item.ident);
             self.name(ScopeName::Renamed(renamed), item.span().start().line);
