@@ -95,11 +95,14 @@ fn by_hand(deployment: &Deployment) -> Application {
 }
 
 /// Makes the databases of `deployment` new, and migrates them from a process that names no tenant
-/// table.
+/// table. That process boots before the list exists, so it records again a second later, and
+/// warns then of each entry of the list that it doesn't name. This waits for that record, so its
+/// warn lines can't fall among the lines of the processes of the test.
 async fn migrated(deployment: &Deployment) -> laravel::Result<Application> {
     let hand = by_hand(deployment);
     hand.scope(async || deployment.reset().await).await?;
-    let migrator = process(deployment, release());
+    let before = Before::watching();
+    let migrator = process_with(deployment, release(), before.clone(), None);
     migrator
         .scope(async || {
             migrator
@@ -108,6 +111,11 @@ async fn migrated(deployment: &Deployment) -> laravel::Result<Application> {
                 .assert_successful();
         })
         .await;
+    within_seconds(async || match before.tried(reads_the_list) {
+        2.. => Ok(()),
+        reads => Err(failed(format!("the migrator read the list {reads} times"))),
+    })
+    .await?;
     Ok(hand)
 }
 
