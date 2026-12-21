@@ -1,4 +1,4 @@
-//! The scope of `redhaven-tenant` holds what Tenantry's own scope holds, on each path that enters
+//! The scope of `redhaven-tenant-contract` holds what Tenantry's own scope holds, on each path that enters
 //! or carries a scope: the tenant's ID as text, central, or outside both.
 
 mod common;
@@ -12,7 +12,7 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::prelude::*;
 use laravel::queue::{IntoMiddleware, Queueable, job};
 use laravel::testing::prelude::*;
-use redhaven_tenant::{Current, Id};
+use redhaven_tenant_contract::{Current, Id};
 use redhaven_tenantry::impersonation;
 use redhaven_tenantry::{
     TenantEntered, TenantId, TenantLeft, TenantryServiceProvider, by, central, in_tenant, run,
@@ -39,11 +39,11 @@ fn tenantry() -> Current {
 
 /// The scope of the work, after a check that both scopes hold it.
 fn both() -> Current {
-    let shared = redhaven_tenant::current();
+    let shared = redhaven_tenant_contract::current();
     assert_eq!(
         shared,
         tenantry(),
-        "the scope of `redhaven-tenant` differs from Tenantry's"
+        "the scope of `redhaven-tenant-contract` differs from Tenantry's"
     );
     shared
 }
@@ -52,14 +52,18 @@ fn tenant(id: &str) -> Current {
     Current::Tenant(Id::from(id))
 }
 
-/// What each `see` saw: its label, then the scope of `redhaven-tenant`, then Tenantry's. The tests
+/// What each `see` saw: its label, then the scope of `redhaven-tenant-contract`, then Tenantry's. The tests
 /// of this file share it, so each test has labels of its own.
 static SEEN: Mutex<Vec<(String, Current, Current)>> = Mutex::new(Vec::new());
 
 /// Keeps both scopes under `label`, for a test to read with `seen`. A migration, a listener, a
 /// seeder, and a job call it, where a panic wouldn't reach the test.
 fn see(label: impl Into<String>) {
-    let seen = (label.into(), redhaven_tenant::current(), tenantry());
+    let seen = (
+        label.into(),
+        redhaven_tenant_contract::current(),
+        tenantry(),
+    );
     SEEN.lock().unwrap().push(seen);
 }
 
@@ -81,7 +85,11 @@ fn at_each_statement() -> Arc<Mutex<Vec<(String, Current, Current)>>> {
     db::listen({
         let statements = Arc::clone(&statements);
         move |query| {
-            let seen = (query.sql.clone(), redhaven_tenant::current(), tenantry());
+            let seen = (
+                query.sql.clone(),
+                redhaven_tenant_contract::current(),
+                tenantry(),
+            );
             statements.lock().unwrap().push(seen);
         }
     });
@@ -109,7 +117,7 @@ fn scopes_of(statements: &Mutex<Vec<(String, Current, Current)>>) -> Vec<Current
 fn a_program_with_tenantry_has_a_tenancy_package() {
     assert!(TenantId::new("acme").is_ok());
 
-    let tenancy = redhaven_tenant::tenancy().expect("Tenantry submits its `Tenancy`");
+    let tenancy = redhaven_tenant_contract::tenancy().expect("Tenantry submits its `Tenancy`");
     assert_eq!(tenancy.name(), "redhaven-tenantry");
 }
 
@@ -227,11 +235,11 @@ async fn the_job_middleware_enters_both_scopes(app: Application) -> laravel::Res
 }
 
 async fn scopes() -> String {
-    let (shared, own) = (redhaven_tenant::current(), tenantry());
+    let (shared, own) = (redhaven_tenant_contract::current(), tenantry());
     if shared == own {
         format!("{shared:?}")
     } else {
-        format!("redhaven-tenant has {shared:?}, Tenantry has {own:?}")
+        format!("redhaven-tenant-contract has {shared:?}, Tenantry has {own:?}")
     }
 }
 

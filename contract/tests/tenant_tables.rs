@@ -1,7 +1,7 @@
 //! A program whose crates submit tenant tables. This binary submits three, one of them marked as
 //! locked first, and no tenancy package.
 
-use redhaven_tenant::{TenantTable, tenancy, tenant_table, tenant_tables};
+use redhaven_tenant_contract::{TenantTable, tenancy, tenant_table, tenant_tables};
 
 tenant_table!(TenantTable::new("events", "tenant_id"));
 

@@ -1,8 +1,8 @@
 name: Release
 
 # Publishes each crate of the workspace to crates.io when main has a version that crates.io lacks.
-# `scripts/publish` leaves out each crate whose version crates.io has, such as `redhaven-tenant`,
-# which keeps a version of its own, so a push without a new version publishes nothing. Then the
+# `scripts/publish` leaves out each crate whose version crates.io has, such as
+# `redhaven-tenant-contract`, which keeps a version of its own, so a push without a new version publishes nothing. Then the
 # tag `v` + the version in `Cargo.toml` names the commit, unless that tag exists. The secret
 # `CARGO_REGISTRY_TOKEN` of the environment `release` holds a crates.io token that may publish each
 # crate of the workspace. Only main can use that environment, so a workflow on a branch can't
@@ -10,7 +10,7 @@ name: Release
 on:
   push:
     branches: [main]
-    paths: [Cargo.toml, tenant/Cargo.toml]
+    paths: [Cargo.toml, contract/Cargo.toml, tenant/Cargo.toml]
 
 permissions:
   contents: write

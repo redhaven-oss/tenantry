@@ -5,7 +5,7 @@
 use std::hint::black_box;
 use std::mem::size_of_val;
 
-use redhaven_tenant::{Current, Id, current, enter};
+use redhaven_tenant_contract::{Current, Id, current, enter};
 
 /// The bytes that `enter` may add to the future of `work`. They hold the state and what the scope
 /// needs to put it back. Measured on `x86_64`: 40 bytes. An `async fn` adds the size of `work`.

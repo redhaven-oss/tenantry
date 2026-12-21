@@ -4,7 +4,7 @@
 
 use std::hint::black_box;
 
-use redhaven_tenant::{Tenancy, tenancy};
+use redhaven_tenant_contract::{Tenancy, tenancy};
 
 tenancy!(Tenancy::new("test-tenancy"));
 

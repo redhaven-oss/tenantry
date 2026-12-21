@@ -1,6 +1,6 @@
 //! A program that links two tenancy packages, which is a mistake. This binary submits two.
 
-use redhaven_tenant::{Current, Tenancy, connection, hold, list, run, tenancy};
+use redhaven_tenant_contract::{Current, Tenancy, connection, hold, list, run, tenancy};
 
 tenancy!(Tenancy::new("alpha"));
 tenancy!(Tenancy::new("omega"));

@@ -9,7 +9,7 @@ use laravel::context::Context;
 use laravel::db::{self, Condition, IntoExpr};
 use laravel::event::{self, Event};
 use laravel::task;
-use redhaven_tenant::{Current, Id};
+use redhaven_tenant_contract::{Current, Id};
 use serde::de::{self, Deserialize, DeserializeOwned, Deserializer};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::{Error, Tenancy};
 
 pub(crate) fn stop_on_a_second_tenancy_package() {
-    let _linked = redhaven_tenant::tenancy();
+    let _linked = redhaven_tenant_contract::tenancy();
 }
 
 tokio::task_local! {
@@ -464,7 +464,7 @@ fn in_scope<F: Future>(scope: Scope, work: F) -> impl Future<Output = F::Output>
         Scope::Central => Current::Central,
     };
 
-    SCOPE.scope(scope, redhaven_tenant::enter(shared, work))
+    SCOPE.scope(scope, redhaven_tenant_contract::enter(shared, work))
 }
 
 /// Spawns `work` as a task that runs as the same tenant, or in the same [`central`] work, as the
