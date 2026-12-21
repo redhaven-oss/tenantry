@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Compares the public API of each crate of the workspace with its last version on crates.io. A
 # break needs a new minor version in `Cargo.toml` while the crates are 0.x.
-# `redhaven-tenant-contract` is 1.x forever, so each break of it fails. Its old name
-# `redhaven-tenant` re-exports it. A crate that crates.io doesn't have yet has no version to compare
-# with.
+# `redhaven-tenant-contract` is 1.x forever, so each break of it fails. A crate that crates.io
+# doesn't have yet has no version to compare with.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -51,13 +50,6 @@ for crate in $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].
   if [ "$crate" = redhaven-tenantry ]; then
     # An application's own `laravel-rust` selects the database driver. The crate needs one to build.
     features+=(--features database-sqlite)
-  fi
-  if [ "$crate" = redhaven-tenant ]; then
-    unchanged_at_its_version "$crate"
-    # cargo-semver-checks doesn't see what a crate re-exports from another crate, and from 1.2.0
-    # this crate re-exports `redhaven-tenant-contract` alone. So its API is the contract's, which
-    # this script checks, and `tenant/tests/re_export.rs` checks that it adds nothing.
-    continue
   fi
   if [ "$crate" = redhaven-tenant-contract ]; then
     unchanged_at_its_version "$crate"

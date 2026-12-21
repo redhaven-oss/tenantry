@@ -1,5 +1,0 @@
-# The bans of the crate. Clippy reads the nearest `clippy.toml`, so the bans of Tenantry's own, in
-# the root of the repository, don't hold here: they are for code that runs as a tenant.
-allow-expect-in-tests = true
-allow-panic-in-tests = true
-allow-unwrap-in-tests = true
