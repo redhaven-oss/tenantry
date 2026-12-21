@@ -12,7 +12,7 @@ unchanged_at_its_version() {
   local crate=$1 version info manifest
   version=$(cargo metadata --no-deps --format-version 1 |
     jq -r --arg crate "$crate" '.packages[] | select(.name == $crate) | .version')
-  if ! info=$(cargo info "$crate@$version" --registry crates-io 2>&1); then
+  if ! info=$(cargo info --color never "$crate@$version" --registry crates-io 2>&1); then
     if grep -q "could not find \`$crate@$version\`" <<<"$info"; then
       return 0
     fi
@@ -38,7 +38,7 @@ unchanged_at_its_version() {
 }
 
 for crate in $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].name' | sort); do
-  if ! info=$(cargo info "$crate" --registry crates-io 2>&1); then
+  if ! info=$(cargo info --color never "$crate" --registry crates-io 2>&1); then
     if grep -q "could not find \`$crate\`" <<<"$info"; then
       echo "$crate isn't on crates.io yet, so it has no version to compare with."
       continue
