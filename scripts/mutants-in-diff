@@ -25,7 +25,7 @@ done
 
 out="${RUNNER_TEMP:-target}/mutants"
 base=${MUTANTS_BASE:-$(git merge-base "origin/${GITHUB_BASE_REF:-main}" HEAD)}
-diff=$(git diff "$base" -- src crates contract/src tenant/src)
+diff=$(git diff "$base" -- src crates contract/src)
 if [ ! -f "$out/changed.diff" ] || [ "$diff" != "$(cat "$out/changed.diff")" ]; then
   rm -rf "$out"
   mkdir -p "$out"

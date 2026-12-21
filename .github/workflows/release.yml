@@ -10,7 +10,7 @@ name: Release
 on:
   push:
     branches: [main]
-    paths: [Cargo.toml, contract/Cargo.toml, tenant/Cargo.toml]
+    paths: [Cargo.toml, contract/Cargo.toml]
 
 permissions:
   contents: write

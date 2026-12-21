@@ -538,19 +538,14 @@ fn each_crate_has_the_lints_of_the_library() {
     };
     let library = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"))
         .expect("src/lib.rs is readable");
-    // `redhaven-tenant-contract` and its old name are public, so they are outside crates/, whose
-    // crates are internal, and `crates()` doesn't read them. Its own tests hold its other rules.
+    // `redhaven-tenant-contract` is public, so it is outside crates/, whose crates are internal, and
+    // `crates()` doesn't read it. Its own tests hold its other rules.
     let shared = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/contract/src/lib.rs"))
         .expect("contract/src/lib.rs is readable");
-    let old_name = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tenant/src/lib.rs"))
-        .expect("tenant/src/lib.rs is readable");
     let differ: Vec<_> = crates()
         .into_iter()
         .map(|krate| (format!("crates/{}/src/lib.rs", krate.folder), krate.lib))
-        .chain([
-            ("contract/src/lib.rs".to_owned(), shared),
-            ("tenant/src/lib.rs".to_owned(), old_name),
-        ])
+        .chain([("contract/src/lib.rs".to_owned(), shared)])
         .filter(|(_, lib)| lints(lib) != lints(&library))
         .map(|(file, _)| file)
         .collect();

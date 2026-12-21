@@ -2945,17 +2945,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "redhaven-tenant"
-version = "1.2.0"
-dependencies = [
- "redhaven-tenant-contract",
- "syn 2.0.119",
- "tokio",
-]
-
-[[package]]
 name = "redhaven-tenant-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "allocation-counter",
  "inventory",
