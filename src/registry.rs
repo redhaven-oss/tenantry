@@ -11,7 +11,7 @@ use laravel::db::{self, Condition, Connection, DatabaseError, Driver, ErrorKind,
 use laravel::event::Event;
 use laravel::queue::{Next, middleware};
 use laravel::{storage, str};
-use redhaven_tenant::{Current, Id, Listing, Reach, Reaching, Work};
+use redhaven_tenant_contract::{Current, Id, Listing, Reach, Reaching, Work};
 use serde_json::Value;
 
 use crate::guard::TenantTable;
@@ -401,11 +401,11 @@ impl TenantRows {
     }
 
     pub(crate) fn with_the_tables_of_packages(named: Vec<Self>) -> Vec<Self> {
-        let marked: Vec<&str> = redhaven_tenant::tenant_tables()
+        let marked: Vec<&str> = redhaven_tenant_contract::tenant_tables()
             .filter(|table| table.is_locked_first())
-            .map(redhaven_tenant::TenantTable::table)
+            .map(redhaven_tenant_contract::TenantTable::table)
             .collect();
-        let mut packages: Vec<(&str, &str)> = redhaven_tenant::tenant_tables()
+        let mut packages: Vec<(&str, &str)> = redhaven_tenant_contract::tenant_tables()
             .map(|table| (table.table(), table.column()))
             .filter(|(table, _)| !named.iter().any(|row| row.table == *table))
             .collect();
@@ -942,7 +942,7 @@ async fn remove(id: &TenantId, release: &[Entry], seen: Seen) -> laravel::Result
 ///
 /// The transaction takes its locks in one order. On PostgreSQL, it takes an advisory lock of the
 /// tenant's ID first. Then it locks the tenant's gate, which [`create`] writes and nothing changes.
-/// With one database for all tenants on PostgreSQL, MySQL, or MariaDB, each `redhaven_tenant::hold`
+/// With one database for all tenants on PostgreSQL, MySQL, or MariaDB, each `redhaven_tenant_contract::hold`
 /// of the tenant gives `Later` while the delete holds the gate. Then
 /// it deletes the tenant's rows of each tenant table that a package marks as locked first. A
 /// delete that joins a transaction takes the tenant down there. Then it locks the tenant's row.
@@ -1042,7 +1042,7 @@ async fn remove(id: &TenantId, release: &[Entry], seen: Seen) -> laravel::Result
 /// and the delete skips it. With a [database for each
 /// tenant](crate::TenantryServiceProvider::tenant_database), such a table goes with the drop.
 ///
-/// A package can name its own tenant tables, with `tenant_table!` of the crate `redhaven-tenant`.
+/// A package can name its own tenant tables, with `tenant_table!` of the crate `redhaven-tenant-contract`.
 /// Their rows go too, on the application's connection, after the rows of the provider's tables. So
 /// a table of the provider can refer to them. They go in the order of their names. A table that the
 /// provider names keeps the provider's column. The guard doesn't check the tables of packages.
@@ -1502,8 +1502,9 @@ pub(crate) async fn prepare(tenant: &Tenant) -> laravel::Result<usize> {
     database::prepare(tenant, generation, still_known).await
 }
 
-redhaven_tenant::tenancy!(
-    redhaven_tenant::Tenancy::new(env!("CARGO_PKG_NAME")).visits(visit, hold, connection, list)
+redhaven_tenant_contract::tenancy!(
+    redhaven_tenant_contract::Tenancy::new(env!("CARGO_PKG_NAME"))
+        .visits(visit, hold, connection, list)
 );
 
 fn keeps_tenants() -> bool {

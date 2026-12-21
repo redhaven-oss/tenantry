@@ -35,7 +35,7 @@ fn links_keeps_the_crate_to_one_copy_in_a_build() {
     let mut broken = Vec::new();
     if package.get("links").and_then(toml::Value::as_str) != Some(LINKS) {
         broken.push(format!(
-            "`links` of [package] in tenant/Cargo.toml isn't \"{LINKS}\". Put back `links = \
+            "`links` of [package] in contract/Cargo.toml isn't \"{LINKS}\". Put back `links = \
              \"{LINKS}\"`. Never change the value: a release with another value could share a \
              build with one with this value."
         ));
@@ -45,7 +45,7 @@ fn links_keeps_the_crate_to_one_copy_in_a_build() {
     {
         broken.push(
             "The build script is gone. Cargo takes `links` only from a package with a build \
-             script. Put back tenant/build.rs with an empty `main`, and `build = \"build.rs\"` in \
+             script. Put back contract/build.rs with an empty `main`, and `build = \"build.rs\"` in \
              [package]."
                 .to_owned(),
         );
@@ -66,7 +66,7 @@ fn the_crate_is_1_x() {
     assert_eq!(
         env!("CARGO_PKG_VERSION_MAJOR"),
         "1",
-        "\nThe version in tenant/Cargo.toml isn't 1.x. This crate has no other major version. A \
+        "\nThe version in contract/Cargo.toml isn't 1.x. This crate has no other major version. A \
          2.0 would be a second copy in a build, which `links` makes Cargo refuse, so no program \
          could use a package on 1.x beside a package on 2.0. Keep the version at 1.x, and add to the \
          public API instead of changing it.\n",
@@ -84,7 +84,7 @@ fn the_library_depends_on_tokio_and_inventory_alone() {
     for name in dependencies.keys() {
         if !DEPENDENCIES.iter().any(|(known, _)| known == name) {
             broken.push(format!(
-                "[dependencies] of tenant/Cargo.toml has `{name}`. The library depends on {} \
+                "[dependencies] of contract/Cargo.toml has `{name}`. The library depends on {} \
                  alone. Both callers and every program that runs them build each dependency of \
                  this crate, and a framework here would tie the agreement to it. Remove `{name}`, \
                  and write what it does with std.",
@@ -95,7 +95,7 @@ fn the_library_depends_on_tokio_and_inventory_alone() {
     for table in ["build-dependencies", "target"] {
         if manifest.contains_key(table) {
             broken.push(format!(
-                "tenant/Cargo.toml has [{table}]. The library depends on {} alone, on every \
+                "contract/Cargo.toml has [{table}]. The library depends on {} alone, on every \
                  target, and the build script on nothing. Remove [{table}].",
                 list(),
             ));
@@ -111,7 +111,7 @@ fn the_library_depends_on_tokio_and_inventory_alone() {
         .map(|features| features.iter().filter_map(toml::Value::as_str).collect());
     if default_features != Some(false) || features.as_deref() != Some(&TOKIO_FEATURES[..]) {
         broken.push(format!(
-            "Tokio in [dependencies] of tenant/Cargo.toml isn't `{{ version = \"1\", \
+            "Tokio in [dependencies] of contract/Cargo.toml isn't `{{ version = \"1\", \
              default-features = false, features = {TOKIO_FEATURES:?} }}`. The library needs the \
              task-local alone, and each feature here is built in every program that uses the \
              crate. Put a feature that only the tests use in [dev-dependencies].",

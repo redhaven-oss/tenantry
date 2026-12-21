@@ -14,14 +14,18 @@
 /tests/architecture.rs        @therecluse26
 /tests/lifecycle.rs           @therecluse26
 
-# `redhaven-tenant`: its lints and bans, `links` and the build script that `links` needs, the lint
-# list of its library, and the rules of its public API, its modules, and its `Cargo.toml`.
-/tenant/Cargo.toml            @therecluse26
-/tenant/clippy.toml           @therecluse26
-/tenant/build.rs              @therecluse26
-/tenant/src/lib.rs            @therecluse26
-/tenant/tests/architecture.rs @therecluse26
-/tenant/tests/manifest.rs     @therecluse26
+# `redhaven-tenant-contract`: its lints and bans, `links` and the build script that `links` needs,
+# the lint list of its library, and the rules of its public API, its modules, and its `Cargo.toml`.
+/contract/Cargo.toml            @therecluse26
+/contract/clippy.toml           @therecluse26
+/contract/build.rs              @therecluse26
+/contract/src/lib.rs            @therecluse26
+/contract/tests/architecture.rs @therecluse26
+/contract/tests/manifest.rs     @therecluse26
+# `redhaven-tenant`, its old name, which re-exports it.
+/tenant/Cargo.toml              @therecluse26
+/tenant/src/lib.rs              @therecluse26
+/tenant/tests/re_export.rs      @therecluse26
 
 # The checks, CI, and how mutants run.
 /scripts/                     @therecluse26

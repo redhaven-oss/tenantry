@@ -76,7 +76,7 @@ pub fn tenant_tables() -> impl Iterator<Item = &'static TenantTable> {
 /// A package calls it once for each table, outside each function. Its argument is a constant.
 ///
 /// ```
-/// redhaven_tenant::tenant_table!(redhaven_tenant::TenantTable::new("orders", "tenant_id"));
+/// redhaven_tenant_contract::tenant_table!(redhaven_tenant_contract::TenantTable::new("orders", "tenant_id"));
 /// ```
 #[macro_export]
 macro_rules! tenant_table {

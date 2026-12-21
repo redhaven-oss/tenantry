@@ -3,7 +3,7 @@
 
 use std::sync::mpsc;
 
-use redhaven_tenant::{
+use redhaven_tenant_contract::{
     Current, Id, Listing, Reach, Reaching, Tenancy, Work, connection, current, enter, hold, list,
     run, tenancy,
 };
@@ -64,7 +64,7 @@ fn fake_list(after: Option<Id>, limit: u32) -> Listing {
 const TENANCY: Tenancy =
     Tenancy::new("test-tenancy").visits(fake_run, fake_hold, fake_connection, fake_list);
 
-redhaven_tenant::tenancy!(TENANCY);
+redhaven_tenant_contract::tenancy!(TENANCY);
 
 fn tenant(id: &str) -> Current {
     Current::Tenant(Id::from(id))

@@ -6,7 +6,7 @@ mod common;
 use laravel::testing::prelude::*;
 use redhaven_tenantry::TenantryServiceProvider;
 
-redhaven_tenant::tenancy!(redhaven_tenant::Tenancy::new("another-tenancy"));
+redhaven_tenant_contract::tenancy!(redhaven_tenant_contract::Tenancy::new("another-tenancy"));
 
 #[test]
 #[should_panic(
