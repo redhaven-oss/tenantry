@@ -484,7 +484,10 @@ fn keep_central(config: &mut Config) {
 }
 
 /// Why tenancy stopped some work.
+///
+/// A minor release can add a variant, so a `match` on an `Error` needs a `_` arm.
 #[derive(Debug, thiserror::Error, Status)]
+#[non_exhaustive]
 pub enum Error {
     /// [`id`] ran outside [`run`].
     #[error("no tenant is active; run this work in `redhaven_tenantry::run`")]
