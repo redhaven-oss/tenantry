@@ -7,7 +7,7 @@ Tenantry finds the tenant of each request and runs the request as that tenant. A
 - **One database.** Tenant rows share tables and carry a `tenant_id`. A query on a tenant table that doesn't filter on its `tenant_id` fails before it reaches the database.
 - **A database for each tenant.** Inside a tenant, the tenant's database is the default connection. Tenantry creates, migrates, and drops the databases.
 
-It needs `laravel-rust` 0.4. Its tests run on PostgreSQL, MySQL, MariaDB, and SQLite.
+It needs `laravel-rust` 0.5. Its tests run on PostgreSQL, MySQL, MariaDB, and SQLite.
 
 [`examples/showcase`](examples/showcase) is a project tracker that uses each feature of this README that such an application needs. Its feature map names the line of each one, and its README lists what it leaves out.
 
@@ -15,13 +15,13 @@ It needs `laravel-rust` 0.4. Its tests run on PostgreSQL, MySQL, MariaDB, and SQ
 
 ```toml
 [dependencies]
-laravel-rust = { version = "0.4", features = ["database-postgres"] }
-redhaven-tenantry = "0.14"
+laravel-rust = { version = "0.5", features = ["database-postgres"] }
+redhaven-tenantry = "0.15"
 ```
 
 Your application's `laravel-rust` selects the database driver: `database-postgres`, `database-mysql`, or `database-sqlite`. Tenantry uses that driver. Without one, the framework's database crate doesn't compile, and its errors don't name the cause.
 
-Tenantry 0.14 needs `laravel-rust` 0.4. With another version in your application, Cargo builds both versions of the framework, one without a driver, and the build fails with those errors.
+Tenantry 0.15 needs `laravel-rust` 0.5. With another version in your application, Cargo builds both versions of the framework, one without a driver, and the build fails with those errors.
 
 Tenantry brings its own crates with it, such as `redhaven-tenantry-guard` and `redhaven-tenantry-macros`. Don't add them to your `Cargo.toml`.
 
@@ -956,6 +956,7 @@ One test waits up to 130 seconds for an unused connection to close. It runs only
 - A deleted tenant's values in a shared cache store or in Redis stay until they expire, or until the store is flushed. A new tenant with the same ID reads none of them. See the framework limits.
 - `delete` sends one statement for each tenant table, in one transaction. A tenant with many rows holds the transaction until each statement ends. Other work can wait for it then. A statement that reads the tenant's rows with a lock, such as one that the server runs as a scan of a tenant table, waits for the end of the `delete`. On MySQL and MariaDB, the server lowers its estimate of a table's rows by one for each row that the `delete` marks, at once, before the `delete` commits. So when the tenant holds most of a table's rows, the server can run another statement of that table, which used an index before, as a scan, and that scan waits for the end of the `delete`. An index hint in that statement, such as `FORCE INDEX`, keeps its index. `STATS_AUTO_RECALC` and `innodb_stats_include_delete_marked` don't change the estimate. An insert of a value that a unique key holds in a row of the tenant, such as its domain, waits for the end of the `delete`, and succeeds when the `delete` commits.
 - A `delete` whose future is dropped commits nothing. The framework closes its connection. The server keeps the session and its locks until the statement that runs ends, or until its wait for a lock times out, and then rolls the transaction back.
+- When the connection to the database drops during a statement outside a transaction, `laravel-rust` runs the statement once more, writes too. When the first run committed, the second one can fail or find nothing to do. Then `add_domain` returns `DomainTaken` for a domain that it added, `remove_domain` returns `UnknownDomain` for a domain that it removed, and `impersonation::finish` refuses a token that nobody used, so call `start` again. A tenant migration that takes a `&Connection` runs outside a transaction. So a write in it that must not repeat, such as an `UPDATE` that adds to a number, can run twice.
 - On MySQL and MariaDB, `delete` opens one more connection to your application's database, for its transaction. A server at its connection limit refuses it. Then `delete` returns the server's error before its transaction begins, the tenant stays, down, and a second `delete` does the rest.
 - A tenant model on a connection that isn't the application's loses its rows in a statement on that connection, which commits apart from the transaction. A `delete` that fails after that statement keeps the tenant without those rows.
 - In one database, work as a tenant needs no row in the `tenants` table. It reads the generation of the tenant's gate for `key`, and runs without a gate. So a job, or a request that started before the `delete`, can write a row after the `delete` removes the rows, and a new tenant with the same ID reads it. A foreign key from the tenant column to `tenants.id` refuses such a row.
