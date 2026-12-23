@@ -1729,7 +1729,9 @@ async fn a_delete_that_fails_in_each_run_keeps_the_tenant_for_a_second_delete()
         central(|| application.query(refusing).statement()).await?;
         let runs = runs_of_the_delete();
 
-        let refused = tenants::delete(tenant_id("t")).await;
+        let bounded =
+            tokio::time::timeout(Duration::from_secs(10), tenants::delete(tenant_id("t")));
+        let refused = bounded.await.expect("the third run is the last");
 
         let error = refused.expect_err("the delete deleted a ticket that a reply refers to");
         assert!(db::is_foreign_key_violation(&error), "{error:#}");

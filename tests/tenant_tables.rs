@@ -236,11 +236,14 @@ async fn create(process: &Application, ids: &[&str]) -> laravel::Result<()> {
         .await
 }
 
-/// Deletes the tenant `id` in `process`.
+/// Deletes the tenant `id` in `process`, in 20 seconds at most. A delete that runs again without
+/// end then fails the test, and doesn't hang it.
 async fn delete(process: &Application, id: &str) -> laravel::Result<()> {
-    process
-        .scope(async || tenants::delete(tenant_id(id)).await)
+    let deleted = process.scope(async || tenants::delete(tenant_id(id)).await);
+
+    tokio::time::timeout(Duration::from_secs(20), deleted)
         .await
+        .expect("the delete ends after its last run")
 }
 
 /// Each warn line of each process of this binary. The tests run at the same moment, so each test
@@ -1610,10 +1613,8 @@ async fn a_cycle_across_a_table_of_the_release_and_an_entry_fails_and_keeps_ever
     })
     .await?;
 
-    let bounded = tokio::time::timeout(Duration::from_secs(20), delete(&hens, "acme"));
-    let error = bounded
+    let error = delete(&hens, "acme")
         .await
-        .expect("a pass that deletes no table is the last pass")
         .expect_err("no order deletes a cycle");
 
     assert!(is_a_foreign_key_error(&error), "{error:#}");
