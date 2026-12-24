@@ -46,6 +46,7 @@ mod key;
 mod migrator;
 mod model;
 mod registry;
+mod stub;
 mod tables;
 mod tenant;
 
@@ -272,6 +273,7 @@ impl TenantryServiceProvider {
     /// ```
     ///
     /// [`tenant_migrations!`] makes the migrations from the files of a folder.
+    /// `tenants:make-migration` writes a new migration in that folder.
     ///
     /// A tenant uses the application's own connection, with the database `tenant_` and its ID,
     /// such as `tenant_acme`. `TENANT_DATABASE_PREFIX` replaces `tenant_`. One process opens as
@@ -412,6 +414,7 @@ impl ServiceProvider for TenantryServiceProvider {
         }
         if self.tenancy.database.is_some() {
             app.commands().add::<commands::Migrate>();
+            app.commands().add::<commands::MakeMigration>();
         }
         if identifies {
             let middleware = app.middleware();
@@ -616,6 +619,21 @@ pub enum Error {
         /// The names of the tenant seeders, each in backticks, with commas between them.
         seeders: String,
     },
+    /// `tenants:make-migration` got a name with a character other than a letter, a digit, or `_`.
+    #[error(
+        "the migration name `{name}` can only have letters, digits, and `_`, as in `create_notes_table`"
+    )]
+    InvalidMigrationName {
+        /// The name, as the command got it.
+        name: String,
+    },
+    /// `tenants:make-migration` ran with tenant migrations that no [`tenant_migrations!`] made,
+    /// so they name no folder.
+    #[error(
+        "the tenant migrations name no folder; make them with `redhaven_tenantry::tenant_migrations!`, \
+         which reads the folder"
+    )]
+    NoTenantMigrationFolder,
     /// A tenant migration called [`migrate`], [`tenants::create`], [`tenants::delete`], or
     /// [`tenants::up`]. The migrations hold the lock on their tenant's database, and work that
     /// holds one tenant's lock and waits for another could wait for a process that waits for it.
