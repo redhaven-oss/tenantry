@@ -105,6 +105,9 @@ pub fn hooks(args: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// A change to a file builds the crate again. A new file or a removed file does so when the
 /// `build.rs` of the crate prints `cargo::rerun-if-changed=database/migrations`.
+///
+/// The `TenantMigrations` keep the folder, as it is written, so that `tenants:make-migration`
+/// writes a new migration there, under the base path of the application.
 #[proc_macro]
 pub fn tenant_migrations(input: TokenStream) -> TokenStream {
     match tenant_migrations_of(input.into()) {
@@ -553,7 +556,7 @@ fn tenant_migrations_of(input: Tokens) -> syn::Result<Tokens> {
 
             pub(super) fn load() -> ::redhaven_tenantry::TenantMigrations {
                 #(#wrappers)*
-                ::redhaven_tenantry::TenantMigrations::default() #(#added)*
+                ::redhaven_tenantry::TenantMigrations::default().__folder(#folder) #(#added)*
             }
         }
 
@@ -960,6 +963,7 @@ mod tests {
                         ::std::boxed::Box::pin(__1::migrate(connection))
                     }
                     ::redhaven_tenantry::TenantMigrations::default()
+                        .__folder(#path)
                         .__in_transaction("2026_01_01_create_notes", __migrate_0)
                         .__on_connection("2026_01_02_add_tags", __migrate_1)
                 }
@@ -1011,12 +1015,20 @@ mod tests {
 
     #[test]
     fn tenant_migrations_of_an_empty_folder_are_none() {
-        let expanded = text(migrations_of(&folder("empty", &[])));
+        let folder = folder("empty", &[]);
+        let expanded = text(migrations_of(&folder));
 
-        assert!(expanded.contains(
-            "pub (super) fn load () -> :: redhaven_tenantry :: TenantMigrations \
-             { :: redhaven_tenantry :: TenantMigrations :: default () }"
-        ));
+        assert!(expanded.contains(&loads_none(&folder)), "{expanded}");
+    }
+
+    fn loads_none(folder: &Path) -> String {
+        let folder = folder.to_str().unwrap();
+        quote! {
+            pub(super) fn load() -> ::redhaven_tenantry::TenantMigrations {
+                ::redhaven_tenantry::TenantMigrations::default().__folder(#folder)
+            }
+        }
+        .to_string()
     }
 
     #[test]
@@ -1057,10 +1069,7 @@ mod tests {
 
         assert!(expanded.contains("# [path = \"a.rs\"] mod __0 ;"));
         assert!(expanded.contains("# [path = \"b.rs\"] mod __1 ;"));
-        assert!(expanded.contains(
-            "pub (super) fn load () -> :: redhaven_tenantry :: TenantMigrations \
-             { :: redhaven_tenantry :: TenantMigrations :: default () }"
-        ));
+        assert!(expanded.contains(&loads_none(&folder)), "{expanded}");
     }
 
     #[test]

@@ -19,9 +19,13 @@ pub use redhaven_tenantry_macros::tenant_migrations;
 /// one in the `migrations` table of the tenant's database, as the framework's `migrate` command
 /// does in the application's database. One run gives its migrations one batch number, which is
 /// one higher than the last run's.
+///
+/// `tenants:make-migration` writes a new tenant migration in the folder that
+/// [`tenant_migrations!`] read.
 #[derive(Clone, Debug, Default)]
 pub struct TenantMigrations {
     migrations: Vec<Migration>,
+    folder: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -43,6 +47,9 @@ type Migrating<'a> = Pin<Box<dyn Future<Output = laravel::Result<()>> + Send + '
 impl TenantMigrations {
     /// Adds the migrations of another set, such as the tenant migrations of a package.
     ///
+    /// The set keeps its own folder for `tenants:make-migration`. A set without a folder takes the
+    /// folder of the other set.
+    ///
     /// ```
     /// use redhaven_tenantry::TenantMigrations;
     ///
@@ -51,7 +58,19 @@ impl TenantMigrations {
     /// ```
     pub fn add(&mut self, migrations: Self) -> &mut Self {
         self.migrations.extend(migrations.migrations);
+        self.folder = self.folder.or(migrations.folder);
         self
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __folder(mut self, folder: &'static str) -> Self {
+        self.folder = Some(folder);
+        self
+    }
+
+    pub(crate) fn folder(&self) -> Option<&'static str> {
+        self.folder
     }
 
     #[doc(hidden)]

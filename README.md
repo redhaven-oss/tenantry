@@ -637,6 +637,8 @@ TenantryServiceProvider::new().tenant_database(tenant_migrations())
 - `pub async fn migrate(connection: &Connection) -> laravel::Result<()>` runs without one.
 - A file whose `migrate` comes from a macro call, such as `laravel::cache::tables!();`, runs in a transaction.
 
+`laravel tenants:make-migration create_notes_table` writes a new tenant migration in the folder.
+
 A change to a tenant migration builds the application again. A new or a removed tenant migration does so when your `build.rs` prints `cargo::rerun-if-changed=database/migrations`. A new application has that line, and it covers `database/migrations/tenant`.
 
 Tenantry runs the tenant migrations with a migrator of its own. It records them in the `migrations` table of the tenant's database, with the rows that the framework's `migrate` command writes in the application's database.
@@ -716,6 +718,7 @@ table.foreign(["tenant_id"]).references("tenants", ["id"]);
 laravel tenants:list
 laravel tenants:migrate                # every tenant
 laravel tenants:migrate acme globex
+laravel tenants:make-migration create_notes_table
 laravel tenants:seed                   # the first tenant seeder, as every tenant
 laravel tenants:seed demo --tenants=acme,globex
 laravel tenants:down acme              # each request for the tenant gets a 503
@@ -723,6 +726,13 @@ laravel tenants:up acme
 ```
 
 `tenants:migrate` runs the pending tenant migrations. Run it after you add a tenant migration. It also creates a database that is missing. `redhaven_tenantry::migrate(id).await?` does the same for one tenant from your code. It returns an error for an ID that names no tenant.
+
+`tenants:make-migration` writes a new tenant migration in the folder of `tenant_migrations!`. It takes what the framework's `make:migration` takes, and writes the same file:
+
+- A name, such as `create_notes_table`. A name of that form gives the migration a table to create, and a name such as `add_slug_to_notes_table` a table to change.
+- `--create=notes` names the table to create, and `--table=notes` the table to change.
+
+The folder is under the base path of the application, as for `make:migration`. Tenant migrations that `tenant_migrations!` didn't make name no folder, so the command fails for them.
 
 `tenants:seed` runs a tenant seeder as each tenant. Give the provider each tenant seeder, with its name:
 
@@ -987,5 +997,4 @@ Tenantry can't close these gaps. Each one needs a change in the framework.
 | The name of a test's copy of the database. | Tenantry asks the database for its name, with one query for each tenant in each test. |
 | A host of `None` for a `Host` header that isn't a host. `Request::host` gives `localhost` then. | Such a request equals a request for `localhost`. Keep `localhost` a central domain, or give it to no tenant. |
 | The bound values of a builder query in the statement hook. `QueryInfo` shows a value only when the query binds it with `bind_visible`, which the builder doesn't have. | `scope` writes the tenant's ID into the SQL, so that the guard can read it. So each tenant's query is a prepared statement of its own. The guard can't read a bound value, so it passes a condition with one, whatever tenant it names. A tenant key writes itself as text, so the guard reads it. |
-| A `--path` for `make:migration`. | Move a new tenant migration into the tenant folder by hand. |
 | A public migrator, and a public seeder registry. The framework's `Migrator` and the seeders of `db:seed` are outside its public API. | Tenantry has a migrator of its own, and takes the tenant seeders from `tenant_seeder`. It uses only the framework's public API. `tests/migrator.rs` alone runs the framework's `Migrator`, to check that both write the same `migrations` table. A seeder that two seeders call runs twice in `tenants:seed`. |
