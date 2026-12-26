@@ -1,20 +1,12 @@
 name: Showcase
 
-# Builds and tests the showcase app in examples/showcase, against the crate of the same commit. It
-# runs only when the showcase or the crate changes.
+# Builds and tests the showcase app in examples/showcase, against the crate of the same commit.
+# `tests.yml` runs it, so that its job `passed` needs it.
 on:
-  push:
-    branches: [main]
-  pull_request:
-    paths:
-      - "examples/showcase/**"
-      - "src/**"
-      - "crates/**"
-      - "contract/**"
-      - "database/**"
-      - "build.rs"
-      - "Cargo.toml"
-      - ".github/workflows/showcase.yml"
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   showcase:
@@ -32,14 +24,12 @@ jobs:
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: examples/showcase
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 22
           cache: npm

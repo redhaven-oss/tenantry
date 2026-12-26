@@ -12,6 +12,7 @@ Each rule of this crate is a check, and each failure names its fix:
 - `tests/architecture.rs`: which module uses which, and which modules use each framework surface and each crate of `crates/`. The library crates have no `//` comments, and no doc lines on items that aren't `pub`. Each crate of `crates/` says in its README, its description, and its docs that it is internal.
 - `contract/`: the crate `redhaven-tenant-contract`, with rules of its own. The section below lists them.
 - `tests/lifecycle.rs`: a Stateright model of one tenant's create, work, migrate, down, up, and delete in two processes, with a crash at any step. Its `AWAITS` lists the `.await`s of each function that it models, and `tests/architecture.rs` fails when src/ differs. Then change the model's steps first, and `AWAITS` after them.
+- `.github/shared.sha256`: the files that the Red Haven repositories share. Never change one here. Change it in `shared/` of redhaven-oss/redhaven-maintenance. `scripts/shared-files` fails when one changed.
 - `scripts/semver`: CI compares the public API of each crate with its version on crates.io. A break needs a new minor version in `Cargo.toml`. A break of `redhaven-tenant-contract` always fails: it has no 2.0. A new version in `Cargo.toml` on main publishes the crates, from `.github/workflows/release.yml` and `scripts/publish`, which leaves out each crate whose version crates.io has. Then the run tags the commit, such as `v0.2.0`.
 - `scripts/mutants-in-diff`: CI runs it on each pull request, on each database. A missed mutant is a changed line that no test checks. cargo-mutants makes no mutant in a function named `new` or in an `impl Default`, so `tests/architecture.rs` fails when one holds logic. Run `scripts/mutants-in-diff --last` to see them on SQLite before you push.
 
@@ -41,4 +42,4 @@ The maintainer gives an agent that works at their request this standing permissi
 - Merge it without asking, when each check passes, it has no conflict, and each review comment has an answer. Then go on with the next part of the task.
 - Release without asking, on the same terms, also when the merge itself publishes.
 
-Ask the maintainer first about new spending, a deletion of data, the disclosure of a security problem, or the direction of the product. A pull request of another person is theirs to decide. What they say in a task wins over this section.
+Ask the maintainer first about new spending, a deletion of data, the disclosure of a security problem, or the direction of the product. A pull request of another person is theirs to decide. The pull requests of the maintenance bot and of Renovate are the maintainer's alone: never approve or merge one. What they say in a task wins over this section.

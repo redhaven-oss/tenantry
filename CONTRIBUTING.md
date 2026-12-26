@@ -34,10 +34,12 @@ Branch from `main`, and open the pull request against `main`. A pull request mer
 
 - The owner in [`.github/CODEOWNERS`](.github/CODEOWNERS) approves it. The owner's own pull request needs no approval.
 - The `rules` job of CI warns on each file that holds rules. `.github/CODEOWNERS` names those files by their path.
-- Each CI job passes: `tests`, `semver`, `rules`, and `mutants (0)` to `mutants (3)`. CI runs the tests on SQLite, PostgreSQL, MySQL, and MariaDB.
+- Each CI job passes: `tests`, `showcase`, `semver`, `rules`, and `mutants (0)` to `mutants (3)`. CI runs the tests on SQLite, PostgreSQL, MySQL, and MariaDB.
 - Each review conversation is resolved.
 
 A push after an approval cancels the approval.
+
+Two rulesets of GitHub enforce these. `Checks` asks for the jobs `passed`, which needs each other job, and `age`. Nobody can bypass it. `Owner` asks for the approval. A pull request that changes only `Cargo.lock` or `rust-toolchain.toml` needs no approval when each new version is at least 3 days old, which `age` checks.
 
 A break of the public API needs a new minor version in `Cargo.toml`. The `semver` job fails until it has one.
 
@@ -51,9 +53,13 @@ TENANTRY_ORACLE_SEED=7 TENANTRY_ORACLE_STEPS=1000 cargo test --test oracle
 
 A failure prints the seed, the steps, and the smallest step that still fails. `OPEN` in `tests/oracle/known.rs` lists the open findings, whose forms the oracle leaves out. A fix removes its entry, and the oracle checks those forms from then on.
 
-## The canary
+## The maintenance
 
-`.github/workflows/canary.yml` runs `scripts/canary` each Monday. It runs the tests on SQLite with the `0.x` branch of the framework, which becomes its next release. A failure is a break that the next framework release brings. It stops no pull request. Run `scripts/canary` to see the break.
+[redhaven-maintenance](https://github.com/redhaven-oss/redhaven-maintenance) looks after this repository. Its daily run opens the pull requests that move the crate to a new `laravel-rust`, and tests it with the framework's next release. Renovate opens the ones for other crates, for Actions, and for Rust.
+
+`.github/shared.sha256` names the files that are the same in each Red Haven repository. `scripts/check` fails when one of them changes here. Change it in `shared/` of redhaven-maintenance, which then opens a pull request here.
+
+`rust-toolchain.toml` names the version of Rust that CI uses, and `rustup` installs it on the first run of `cargo`.
 
 ## Agents
 
@@ -63,4 +69,4 @@ An agent works with your account. So its pull requests are yours, and you answer
 
 ## Releases
 
-An admin of the repository releases. The tag, such as `v0.2.0`, names a commit of `main` and the version in `Cargo.toml`. Then `.github/workflows/release.yml` publishes the crates to crates.io, with `scripts/publish`, each before the crates that depend on it. It leaves out each crate whose version crates.io has: `redhaven-tenant-contract` in `contract/`, which keeps a version of its own, and each crate that a run before it uploaded. So a release that stops half way finishes when the job runs again. Only an admin can push a `v*` tag.
+A pull request releases when it raises the version in `Cargo.toml` and merges. On that push to `main`, `.github/workflows/release.yml` checks the crates and publishes the crates to crates.io, with `scripts/publish`, each before the crates that depend on it. It leaves out each crate whose version crates.io has: `redhaven-tenant-contract` in `contract/`, which keeps a version of its own, and each crate that a run before it uploaded. So a release that stops half way finishes when the job runs again. Then it tags the commit: `v0.2.0` for the crates, and `contract-v1.0.2` for the contract.

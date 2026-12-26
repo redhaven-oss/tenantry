@@ -3,50 +3,79 @@ name: Release
 # Publishes each crate of the workspace to crates.io when main has a version that crates.io lacks.
 # `scripts/publish` leaves out each crate whose version crates.io has, such as
 # `redhaven-tenant-contract`, which keeps a version of its own, so a push without a new version
-# publishes nothing. A change to `scripts/publish` or to this file runs it too, so a fix of a run
-# that failed publishes what that run left. Then the tag `v` + the version in `Cargo.toml` names
-# the commit, unless that tag exists. The secret `CARGO_REGISTRY_TOKEN` of the environment `release`
-# holds a crates.io token that may publish each crate of the workspace. Only main can use that environment, so a workflow on a branch can't
-# read the token. The ruleset "Release tags" lets this workflow create a `v*` tag.
+# publishes nothing. A change to `scripts/publish` or to this file runs it too, and a run by hand
+# publishes what a run that failed left. Then a tag names the commit of each new version, unless the
+# tag exists: `v` + the version of `redhaven-tenantry`, and `contract-v` + the version of the contract.
+#
+# `check` builds and tests, and has no key. `publish` has the key, and builds nothing, so no build
+# script runs beside the key. crates.io gives the key to this file in the environment `release` for 30
+# minutes, which only main can use. A new crate needs a token of the maintainer instead, once, in the
+# environment's secret `CARGO_REGISTRY_TOKEN`. The ruleset "Release tags" lets this workflow create a
+# `v*` tag.
 on:
   push:
     branches: [main]
     paths: [Cargo.toml, contract/Cargo.toml, scripts/publish, .github/workflows/release.yml]
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
-concurrency: release
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
-  publish:
+  check:
     runs-on: ubuntu-latest
-    environment: release
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: cargo-semver-checks
       - name: Checks, and the tests on SQLite
         run: scripts/check
       - name: The public API against crates.io
         run: scripts/semver
-      - name: Publish
-        run: scripts/publish
+      - name: Build each crate as crates.io gets it
+        run: scripts/publish --dry-run
+
+  publish:
+    needs: check
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Ask crates.io for a key
+        id: key
+        continue-on-error: true
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish, without a build
+        run: scripts/publish --no-verify
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-      - name: Tag the version, unless the tag exists
+          CARGO_REGISTRY_TOKEN: ${{ steps.key.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+      - name: Tag each version, unless the tag exists
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version=$(cargo metadata --no-deps --format-version 1 |
-            jq -r '.packages[] | select(.name == "redhaven-tenantry") | .version')
-          if git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null; then
-            echo "The tag v$version exists, so this run tags nothing."
-            exit 0
-          fi
-          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/v$version" -f sha="$GITHUB_SHA"
+          cargo metadata --no-deps --format-version 1 | jq -r '.packages[]
+            | if .name == "redhaven-tenantry" then "v" + .version
+              elif .name == "redhaven-tenant-contract" then "contract-v" + .version
+              else empty end' | while read -r tag; do
+            if git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY" "refs/tags/$tag" > /dev/null; then
+              echo "The tag $tag exists already."
+            else
+              gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA"
+            fi
+          done
