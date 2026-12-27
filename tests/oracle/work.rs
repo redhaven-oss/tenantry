@@ -710,9 +710,8 @@ impl Op {
                             .await?;
                         }
                         Self::ModelUpdateValues(_) => {
-                            ticket
-                                .update_values(Values::new().set("body", mark("values")?))
-                                .await?;
+                            let values = Values::new().set("body", mark("values")?);
+                            Box::pin(ticket.update_values(values)).await?;
                         }
                         _ => {
                             return Ok(ticket

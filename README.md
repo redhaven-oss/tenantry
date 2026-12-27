@@ -7,7 +7,7 @@ Tenantry finds the tenant of each request and runs the request as that tenant. A
 - **One database.** Tenant rows share tables and carry a `tenant_id`. A query on a tenant table that doesn't filter on its `tenant_id` fails before it reaches the database.
 - **A database for each tenant.** Inside a tenant, the tenant's database is the default connection. Tenantry creates, migrates, and drops the databases.
 
-It needs `laravel-rust` 0.5. Its tests run on PostgreSQL, MySQL, MariaDB, and SQLite.
+It needs `laravel-rust` 0.7. Its tests run on PostgreSQL, MySQL, MariaDB, and SQLite.
 
 [`examples/showcase`](examples/showcase) is a project tracker that uses each feature of this README that such an application needs. Its feature map names the line of each one, and its README lists what it leaves out.
 
@@ -15,13 +15,13 @@ It needs `laravel-rust` 0.5. Its tests run on PostgreSQL, MySQL, MariaDB, and SQ
 
 ```toml
 [dependencies]
-laravel-rust = { version = "0.5", features = ["database-postgres"] }
-redhaven-tenantry = "0.15"
+laravel-rust = { version = "0.7", features = ["database-postgres"] }
+redhaven-tenantry = "0.16"
 ```
 
 Your application's `laravel-rust` selects the database driver: `database-postgres`, `database-mysql`, or `database-sqlite`. Tenantry uses that driver. Without one, the framework's database crate doesn't compile, and its errors don't name the cause.
 
-Tenantry 0.15 needs `laravel-rust` 0.5. With another version in your application, Cargo builds both versions of the framework, one without a driver, and the build fails with those errors.
+Tenantry 0.16 needs `laravel-rust` 0.7. With another version in your application, Cargo builds both versions of the framework, one without a driver, and the build fails with those errors.
 
 Tenantry brings its own crates with it, such as `redhaven-tenantry-guard` and `redhaven-tenantry-macros`. Don't add them to your `Cargo.toml`.
 
@@ -441,7 +441,7 @@ impl Hooks for Project {
 
 `scope` is easy to forget, so Tenantry checks each statement before it reaches the database. A statement on a tenant table must compare `tenant_id` with the current tenant's ID, and an insert must set it. A statement that doesn't fails with a `redhaven_tenantry::Error` that names the table, the cause, and its fix.
 
-The error names the line of your code that built the statement, as the framework gives it. Some framework functions don't pass on that line, such as a model's `get`, `first`, `find`, and `fresh`. For them, the error says that a framework function sent the statement.
+The error names the line of your code that built the statement, as the framework gives it. Some framework functions don't pass on that line, such as route model binding. For them, the error says that a framework function sent the statement.
 
 The guard reads only `tenant_id = <the tenant>` joined to the rest of the conditions with `AND`. Under `OR` or `NOT`, the tenant condition can match the rows of other tenants. So `.filter(scope(Project::tenant_id) | Project::name.eq("Alpha"))` fails with `Error::Unscoped`, and its `condition` is `TenantCondition::Loose`. Join `scope` to the other conditions with `&`, or give it a `filter` of its own.
 
@@ -788,6 +788,8 @@ route
 ```
 
 A throttle in the global middleware runs before identification, so it can't count each tenant apart.
+
+The framework's `attempt` and `validate` count failed logins by email address and client network only. In a shared store, five wrong passwords on one tenant's host then lock the same address out of the others. Give `attempt` the limit `.throttle(Limit::per_minute(u32::MAX))`, and count the logins with `rate_limit` and a `key` of your own. [`sessions.rs`](examples/showcase/src/http/handlers/sessions.rs) of the showcase does this.
 
 A mail view of the framework links its header to `APP_URL`, which no tenant serves. Give the view the tenant's URL, and replace the `header` block:
 

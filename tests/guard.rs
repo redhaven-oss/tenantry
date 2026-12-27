@@ -139,14 +139,15 @@ async fn a_tenant_model_that_the_provider_doesnt_name_is_stopped_before_the_data
         .iter()
         .filter(|sql| !["BEGIN IMMEDIATE", "ROLLBACK"].contains(&sql.as_str()));
     assert_eq!(reached.count(), 0);
-    let error = Project::query().get().await.unwrap_err();
+    let error = <Project as RouteModel>::find(3).await.unwrap_err();
     assert!(
         error
             .to_string()
             .contains("add `.tenant_model::<Project>()` to the `TenantryServiceProvider`"),
         "{error}"
     );
-    // `get` doesn't pass on its caller, so the error names no line of the framework. `count` does.
+    // Route model binding doesn't pass on its caller, so the error names no line of the framework.
+    // `count` does.
     let of_the_framework = "the statement of a framework function, such as a model's `get` or \
                             `find`, uses `projects`";
     assert!(error.to_string().starts_with(of_the_framework), "{error}");
@@ -246,10 +247,16 @@ async fn the_error_of_an_unscoped_query_names_its_cause_and_its_fix(
             message,
             format!("the query at {at} {missing}; {UPDATE_VALUES}")
         );
-        // `find` doesn't pass on its caller, so the framework gives a line of its own. The reload
-        // of a model's `update_values` comes from the line of the call, so only the error of a
-        // line of the application names its fix.
-        let (condition, at, found) = unscoped(Project::find(gamma).await);
+        let (condition, at, message) = unscoped_at(Project::find(gamma).await, line!());
+        assert_eq!(condition, TenantCondition::Missing);
+        assert_eq!(
+            message,
+            format!("the query at {at} {missing}; {UPDATE_VALUES}")
+        );
+        // Route model binding doesn't pass on its caller, so the framework gives a line of its own.
+        // The reload of a model's `update_values` comes from the line of the call, so only the
+        // error of a line of the application names its fix.
+        let (condition, at, found) = unscoped(<Project as RouteModel>::find(gamma).await);
         assert_eq!(condition, TenantCondition::Missing);
         assert_ne!(at.file(), file!());
         assert_eq!(
@@ -267,7 +274,8 @@ async fn the_error_of_an_unscoped_query_names_its_cause_and_its_fix(
 async fn a_statement_outside_a_tenant_is_stopped(_app: Application) -> laravel::Result<()> {
     seed().await?;
 
-    let read = Project::query().get().await.unwrap_err().to_string();
+    let read = <Project as RouteModel>::find(3).await;
+    let read = read.unwrap_err().to_string();
     assert_eq!(
         read,
         "the statement of a framework function, such as a model's `get` or `find`, uses the \
@@ -543,7 +551,7 @@ async fn a_models_update_values_fails_after_its_update_and_ours_updates_the_row(
 
     run(1, || async {
         let mut model = Project::ours().find_or_fail(alpha).await?;
-        let renamed = model.update_values(db::values! { name: "Aleph" }).await;
+        let renamed = Box::pin(model.update_values(db::values! { name: "Aleph" })).await;
         let (condition, _, message) = unscoped_at(renamed, line!() - 1);
         assert_eq!(condition, TenantCondition::Missing);
         assert!(message.ends_with(UPDATE_VALUES), "{message}");

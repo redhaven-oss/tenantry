@@ -36,6 +36,8 @@ pub async fn store(auth: Auth<User>, login: ValidRequest<Login>) -> laravel::Res
     rate_limit::check(&key, limit).await??;
     if let Err(error) = auth
         .attempt(&login.email, &login.password)
+        // The framework's own limit counts an email address once for all tenants, so it never applies.
+        .throttle(Limit::per_minute(u32::MAX))
         .remember(login.remember)
         .await
     {
