@@ -7,7 +7,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # Fails when crates.io has the version of `$1` in its `Cargo.toml`, with other files. A release
-# publishes no version that crates.io has, so the change would reach no user. Needs no token.
+# publishes no version that crates.io has, so the change would reach no user. A user builds neither the
+# tests nor what only they need, so a change to those passes. Needs no token.
 unchanged_at_its_version() {
   local crate=$1 version info manifest
   version=$(cargo metadata --no-deps --format-version 1 |
@@ -26,8 +27,10 @@ unchanged_at_its_version() {
   cargo package -p "$crate" --no-verify --allow-dirty --quiet
   tar -xzf "$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)/package/$crate-$version.crate" \
     -C "$files/here"
-  # Cargo writes these three as it packages, from more than the crate's own files.
-  if ! diff -r -x .cargo_vcs_info.json -x Cargo.lock -x Cargo.toml "$files/released" "$files/here" >&2; then
+  # `Cargo.toml.orig` is the manifest as it is in the repository.
+  perl -0pi -e 's/^\[dev-dependencies\]\n.*?(?=^\[|\z)//ms' "$files"/*/*/Cargo.toml.orig
+  # Cargo writes the first three as it packages, from more than the crate's own files.
+  if ! diff -r -x .cargo_vcs_info.json -x Cargo.lock -x Cargo.toml -x tests "$files/released" "$files/here" >&2; then
     echo "The files of $crate differ from $crate $version on crates.io, and a release publishes" >&2
     manifest=$(cargo metadata --no-deps --format-version 1 |
       jq -r --arg crate "$crate" '.packages[] | select(.name == $crate) | .manifest_path')
