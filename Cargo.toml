@@ -106,7 +106,7 @@ laravel_database = { package = "laravel-rust-database", version = "0.7", default
 proc-macro2 = { version = "1", features = ["span-locations"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 stateright = "0.31"
-syn = { version = "2", features = ["full", "visit"] }
+syn = { version = "3", features = ["full", "visit"] }
 tokio = { version = "1", features = ["macros", "time"] }
 tokio-postgres = "0.7"
 url = "2"
