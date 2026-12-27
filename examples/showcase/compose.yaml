@@ -43,7 +43,7 @@ services:
             retries: 60
 
     redis:
-        image: redis:7
+        image: redis:8
         profiles: [redis]
         ports:
             - '127.0.0.1:54333:6379'
