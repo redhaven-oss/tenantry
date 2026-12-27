@@ -386,7 +386,7 @@ fn hooks_of(args: Tokens, item: Tokens) -> syn::Result<Tokens> {
     let mut hooks: ItemImpl =
         syn::parse2(item).map_err(|_| syn::Error::new(Span::call_site(), ON_HOOKS))?;
     let of_hooks = hooks.trait_.as_ref();
-    if !of_hooks.is_some_and(|(_, path, _)| is_last(path, "Hooks")) {
+    if !of_hooks.is_some_and(|(path, _)| is_last(path, "Hooks")) {
         return Err(syn::Error::new(Span::call_site(), ON_HOOKS));
     }
     let creating = hooks.items.iter_mut().find_map(|item| match item {
