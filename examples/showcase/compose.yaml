@@ -28,7 +28,7 @@ services:
             retries: 60
 
     mariadb:
-        image: mariadb:11.7
+        image: mariadb:11.8
         profiles: [mariadb]
         # The framework's `refresh_database` needs it off, for the tests.
         command: ['--innodb-snapshot-isolation=OFF']
