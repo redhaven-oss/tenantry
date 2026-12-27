@@ -789,6 +789,8 @@ route
 
 A throttle in the global middleware runs before identification, so it can't count each tenant apart.
 
+The framework's `attempt` and `validate` count failed logins by email address and client network only. In a shared store, five wrong passwords on one tenant's host then lock the same address out of the others. Give `attempt` the limit `.throttle(Limit::per_minute(u32::MAX))`, and count the logins with `rate_limit` and a `key` of your own. [`sessions.rs`](examples/showcase/src/http/handlers/sessions.rs) of the showcase does this.
+
 A mail view of the framework links its header to `APP_URL`, which no tenant serves. Give the view the tenant's URL, and replace the `header` block:
 
 ```html
