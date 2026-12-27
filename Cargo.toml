@@ -21,7 +21,7 @@ default-members = [
 exclude = ["examples/showcase"]
 
 [workspace.package]
-version = "0.15.0"
+version = "0.16.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -66,11 +66,11 @@ exclude = [
 ]
 
 [dependencies]
-laravel-rust = { version = "0.5", default-features = false, features = ["database"] }
-redhaven-tenantry-database-url = { version = "0.15.0", path = "crates/database-url" }
-redhaven-tenantry-guard = { version = "0.15.0", path = "crates/guard" }
-redhaven-tenantry-host = { version = "0.15.0", path = "crates/host" }
-redhaven-tenantry-macros = { version = "0.15.0", path = "crates/macros" }
+laravel-rust = { version = "0.7", default-features = false, features = ["database"] }
+redhaven-tenantry-database-url = { version = "0.16.0", path = "crates/database-url" }
+redhaven-tenantry-guard = { version = "0.16.0", path = "crates/guard" }
+redhaven-tenantry-host = { version = "0.16.0", path = "crates/host" }
+redhaven-tenantry-macros = { version = "0.16.0", path = "crates/macros" }
 # Which tenant the running work is for, shared with the packages that hold tenant data.
 redhaven-tenant-contract = { version = "1.0.1", path = "contract" }
 form_urlencoded = "1"
@@ -94,7 +94,7 @@ database-sqlite = ["laravel-rust/database-sqlite"]
 features = ["database-sqlite"]
 
 [dev-dependencies]
-laravel-rust = { version = "0.5", default-features = false, features = [
+laravel-rust = { version = "0.7", default-features = false, features = [
     "database-mysql",
     "database-postgres",
     "database-sqlite",
@@ -102,7 +102,7 @@ laravel-rust = { version = "0.5", default-features = false, features = [
 # The framework's own crate, outside its public API. Only `tests/migrator.rs` uses it: it runs the
 # framework's migrator beside Tenantry's, and compares what they write. `laravel-rust` pins the
 # same version.
-laravel_database = { package = "laravel-rust-database", version = "0.5", default-features = false }
+laravel_database = { package = "laravel-rust-database", version = "0.7", default-features = false }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 stateright = "0.31"

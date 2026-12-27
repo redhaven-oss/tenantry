@@ -140,7 +140,7 @@ async fn a_model_with_a_tenant_key_works_by_its_key_in_its_tenant(
         update!(board { name: "Plan" }).await?;
         assert_eq!(Board::find_or_fail(board.id.clone()).await?.name, "Plan");
 
-        board.update_values(values! { name: "Final" }).await?;
+        Box::pin(board.update_values(values! { name: "Final" })).await?;
         assert_eq!(board.name, "Final");
 
         let key = board.id.clone();
