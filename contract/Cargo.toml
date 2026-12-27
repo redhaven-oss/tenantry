@@ -3,7 +3,7 @@ name = "redhaven-tenant-contract"
 # 1.x forever, and a version of its own: not the shared version of the workspace. A 2.0 would be a
 # second copy of the crate in a build, so `tests/manifest.rs` fails on any other major version. A
 # release of Tenantry publishes this crate only when crates.io doesn't have this version yet.
-version = "1.0.2"
+version = "1.0.1"
 edition.workspace = true
 rust-version.workspace = true
 description = "Which tenant the running work is for: the agreement between a tenancy package and the packages that hold tenant data."
@@ -19,9 +19,8 @@ categories = ["web-programming"]
 # with both names. `tests/manifest.rs` checks both.
 links = "redhaven_tenant"
 build = "build.rs"
-# A user of the crate needs neither its bans nor its tests. With the tests in the package, an edit of
-# one would need a release.
-exclude = ["clippy.toml", "tests/"]
+# A user of the crate doesn't need its bans.
+exclude = ["clippy.toml"]
 
 # These two alone. `tests/manifest.rs` fails on a third.
 [dependencies]

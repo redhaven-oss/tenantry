@@ -3020,7 +3020,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-tenant-contract"
-version = "1.0.2"
+version = "1.0.1"
 dependencies = [
  "inventory",
  "tokio",
