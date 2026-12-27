@@ -3023,7 +3023,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-tenant-contract"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "allocation-counter",
  "inventory",
