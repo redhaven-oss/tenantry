@@ -2,7 +2,7 @@
 # `scripts/dev-setup.sh` starts the one that `.env` names.
 services:
     postgres:
-        image: postgres:17
+        image: postgres:19
         profiles: [postgres]
         environment:
             POSTGRES_PASSWORD: postgres
