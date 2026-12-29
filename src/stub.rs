@@ -1,9 +1,10 @@
 //! A new tenant migration: the file that `tenants:make-migration` writes. It is the file of the
 //! framework's `make:migration`, filled in from a stub of the folder `stubs`.
 
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use laravel::ErrorContext as _;
 use laravel::str::Str as _;
@@ -42,7 +43,9 @@ impl NewMigration {
         let stamp = laravel::now().strftime("%Y_%m_%d_%H%M%S");
         let path = format!("{folder}/{stamp}_{}.rs", self.name);
         let file = laravel::config().app.base_path.join(&path);
-        write_new(&file, &self.text()).with_context(|| format!("failed to write `{path}`"))?;
+        let text = self.text();
+        write_new(&file, |file| file.write_all(text.as_bytes()))
+            .with_context(|| format!("failed to write `{path}`"))?;
 
         Ok(path)
     }
@@ -72,11 +75,19 @@ fn fill(stub: &str, table: &str) -> String {
     stub.replace("{{ table }}", &format!("{table:?}"))
 }
 
-fn write_new(file: &Path, text: &str) -> io::Result<()> {
-    if let Some(folder) = file.parent() {
-        fs::create_dir_all(folder)?;
-    }
-    File::create_new(file)?.write_all(text.as_bytes())
+fn write_new(file: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let part = part_of(file);
+    let written = write(&mut File::create(&part)?);
+    let linked = written.and_then(|()| fs::hard_link(&part, file));
+    fs::remove_file(&part).ok();
+    linked
+}
+
+fn part_of(file: &Path) -> PathBuf {
+    let mut name = OsString::from(".");
+    name.push(file.file_name().unwrap_or_default());
+    name.push(".part");
+    file.with_file_name(name)
 }
 
 fn created(name: &str) -> Option<&str> {
@@ -103,4 +114,124 @@ fn tables_after_a_word(name: &str) -> impl Iterator<Item = &str> {
 
 fn non_empty(text: Option<&str>) -> Option<&str> {
     text.filter(|text| !text.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::{self, Write as _};
+    use std::path::{Path, PathBuf};
+
+    use super::write_new;
+
+    fn a_new_folder(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir()
+            .join(format!("redhaven-tenantry-stub-{}", std::process::id()))
+            .join(name);
+        if folder.exists() {
+            fs::remove_dir_all(&folder).unwrap();
+        }
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    fn files_in(file: &Path) -> Vec<String> {
+        let folder = file.parent().unwrap();
+        let mut names: Vec<String> = fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_write_that_fails_after_the_file_is_made_leaves_no_file() {
+        let file = a_new_folder("fails").join("2026_12_24_101112_create_notes_table.rs");
+
+        let written = write_new(&file, |file| {
+            file.write_all(b"use laravel::db::Tran")?;
+            Err(io::Error::other("the disk is full"))
+        });
+
+        assert_eq!(written.unwrap_err().to_string(), "the disk is full");
+        assert_eq!(files_in(&file), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_write_that_never_ends_leaves_no_migration() {
+        let file = a_new_folder("ends").join("2026_12_24_101112_create_notes_table.rs");
+
+        let stopped = std::panic::catch_unwind(|| {
+            write_new(&file, |file| {
+                file.write_all(b"use laravel::db::Tran").unwrap();
+                panic!("the process stops");
+            })
+        });
+
+        assert!(stopped.is_err());
+        assert_eq!(
+            files_in(&file),
+            [".2026_12_24_101112_create_notes_table.rs.part"]
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_there_keeps_its_text() {
+        let file = a_new_folder("there").join("2026_12_24_101112_create_notes_table.rs");
+        fs::write(&file, "the first migration").unwrap();
+
+        let written = write_new(&file, |file| file.write_all(b"the second migration"));
+
+        assert_eq!(written.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "the first migration");
+        assert_eq!(files_in(&file), ["2026_12_24_101112_create_notes_table.rs"]);
+    }
+
+    #[test]
+    fn a_write_after_one_that_never_ended_gives_the_whole_text() {
+        let file = a_new_folder("again").join("2026_12_24_101112_create_notes_table.rs");
+        let part = file.with_file_name(".2026_12_24_101112_create_notes_table.rs.part");
+        fs::write(&part, "use laravel::db::Tran").unwrap();
+
+        write_new(&file, |file| {
+            file.write_all(b"use laravel::db::Transaction;")
+        })
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "use laravel::db::Transaction;"
+        );
+        assert_eq!(files_in(&file), ["2026_12_24_101112_create_notes_table.rs"]);
+    }
+
+    #[test]
+    fn a_write_gives_the_whole_text() {
+        let file = a_new_folder("whole").join("2026_12_24_101112_create_notes_table.rs");
+
+        write_new(&file, |file| {
+            file.write_all(b"use laravel::db::Transaction;")
+        })
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "use laravel::db::Transaction;"
+        );
+        assert_eq!(files_in(&file), ["2026_12_24_101112_create_notes_table.rs"]);
+    }
+
+    #[test]
+    fn a_folder_that_is_not_there_stays_away() {
+        let folder = a_new_folder("away").join("package");
+        let file = folder.join("2026_12_24_101112_create_notes_table.rs");
+
+        let written = write_new(&file, |file| {
+            file.write_all(b"use laravel::db::Transaction;")
+        });
+
+        assert_eq!(written.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!folder.exists());
+    }
 }

@@ -734,6 +734,16 @@ laravel tenants:up acme
 
 The folder is under the base path of the application, as for `make:migration`. Tenant migrations that `tenant_migrations!` didn't make name no folder, so the command fails for them.
 
+The command creates no folder, so it fails for a folder that the application doesn't have. `add` keeps the folder of the set that it adds to, and a set of a package names the package's folder. So start with the application's own set:
+
+```rust
+let mut migrations = tenant_migrations();
+migrations.add(package_migrations());
+TenantryServiceProvider::new().tenant_database(migrations)
+```
+
+The command writes the whole file under a hidden name, then gives it its name. So a write that stops halfway leaves no migration that breaks the build.
+
 `tenants:seed` runs a tenant seeder as each tenant. Give the provider each tenant seeder, with its name:
 
 ```rust

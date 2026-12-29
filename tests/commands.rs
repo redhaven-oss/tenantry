@@ -329,11 +329,13 @@ const STAMP: &str = "2026_12_24_101112";
 
 /// An application whose base path is a new folder of its own, `test`, so that
 /// `tenants:make-migration` writes no file in this repository.
+/// An application in a base path of its own, which holds the folder of `tenant_migrations` alone.
 fn making(test: &str, migrations: TenantMigrations) -> Application {
     let base = base_of(test);
     if base.exists() {
         fs::remove_dir_all(&base).unwrap();
     }
+    fs::create_dir_all(base.join("tests/migrations/tenant")).unwrap();
     let provider = TenantryServiceProvider::new().tenant_database(migrations);
 
     common::configure()
@@ -452,6 +454,7 @@ async fn make_migration_writes_what_the_frameworks_make_migration_writes(
                 fs::remove_dir_all(folder).unwrap();
             }
         }
+        fs::create_dir_all(&ours).unwrap();
 
         app.command(&format!("make:migration {arguments}"))
             .await
@@ -536,6 +539,38 @@ async fn make_migration_needs_tenant_migrations_from_tenant_migrations(
              `redhaven_tenantry::tenant_migrations!`",
         );
 
-    assert!(!base_of("unnamed").exists());
+    assert_eq!(
+        files_in(&base_of("unnamed").join("tests/migrations/tenant")),
+        []
+    );
+    Ok(())
+}
+
+redhaven_tenantry::tenant_migrations!(fn package_migrations = "tests/migrations/packages");
+
+/// A package's tenant migrations keep their folder when the application's join them. That folder
+/// is the package's, so the application has no such folder, and builds no migration of it.
+fn package_first() -> Application {
+    let mut migrations = package_migrations();
+    migrations.add(tenant_migrations());
+    making("package-first", migrations)
+}
+
+#[laravel::test(app = package_first)]
+async fn make_migration_writes_no_folder_that_the_application_lacks(
+    app: Application,
+) -> laravel::Result<()> {
+    at_the_stamp(&app);
+
+    app.command("tenants:make-migration create_notes_table")
+        .await
+        .assert_failed()
+        .assert_error_output_contains(&format!(
+            "failed to write `tests/migrations/packages/{STAMP}_create_notes_table.rs`"
+        ));
+
+    let base = base_of("package-first");
+    assert!(!base.join("tests/migrations/packages").exists());
+    assert_eq!(files_in(&base.join("tests/migrations/tenant")), []);
     Ok(())
 }
