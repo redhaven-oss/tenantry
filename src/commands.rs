@@ -7,6 +7,7 @@ use laravel::console::{Console, clap};
 use laravel::db;
 
 use crate::registry;
+use crate::stub::{NewMigration, Table};
 use crate::{Error, Tenant, TenantId};
 
 type Seeding = Pin<Box<dyn Future<Output = laravel::Result<()>> + Send>>;
@@ -77,6 +78,58 @@ impl Migrate {
             );
         }
         Ok(outcome.exit_code(console))
+    }
+}
+
+#[derive(clap::Parser)]
+#[command(
+    name = "tenants:make-migration",
+    about = "Create a tenant migration in the folder of the tenant migrations"
+)]
+pub(crate) struct MakeMigration {
+    #[arg(help = "What the migration does, such as `create_notes_table`")]
+    name: String,
+    #[arg(
+        long,
+        value_name = "TABLE",
+        conflicts_with = "table",
+        help = "The table to create"
+    )]
+    create: Option<String>,
+    #[arg(long, value_name = "TABLE", help = "The table to change")]
+    table: Option<String>,
+}
+
+#[laravel::console::command]
+impl MakeMigration {
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "the framework's `command` attribute takes an `async fn handle`"
+    )]
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        let config = laravel::config();
+        let tenancy = config.get::<crate::Tenancy>();
+        let database = tenancy.and_then(|tenancy| tenancy.database.as_ref());
+        let migrations = &database.ok_or(Error::NoTenantDatabase)?.migrations;
+        let folder = migrations.folder().ok_or(Error::NoTenantMigrationFolder)?;
+
+        let migration = NewMigration::named(&self.name, self.table())?;
+        let path = migration.write_in(folder)?;
+
+        console.success(format!("Tenant migration created at `{path}`."));
+        console.line("Run `tenants:migrate` to run it on each tenant.");
+        Ok(())
+    }
+}
+
+impl MakeMigration {
+    fn table(&self) -> Option<Table> {
+        match (&self.table, &self.create) {
+            (Some(table), _) => Some(Table::Change(table.clone())),
+            (None, Some(table)) => Some(Table::Create(table.clone())),
+            (None, None) => None,
+        }
     }
 }
 

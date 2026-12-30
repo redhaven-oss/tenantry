@@ -9,7 +9,7 @@ use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
 
 /// The modules of `src/`, from the bottom layer up. A module uses only the modules below it.
-const LAYERS: [&str; 13] = [
+const LAYERS: [&str; 14] = [
     "tenant",
     "key",
     "model",
@@ -22,6 +22,7 @@ const LAYERS: [&str; 13] = [
     "registry",
     "identify",
     "impersonation",
+    "stub",
     "commands",
 ];
 
@@ -976,7 +977,7 @@ impl Paths {
             if self.depth > 0 {
                 return;
             }
-            path[0] = "crate".to_owned();
+            "crate".clone_into(&mut path[0]);
         }
         self.found.push((path, line));
     }
