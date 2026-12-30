@@ -21,7 +21,7 @@ default-members = [
 exclude = ["examples/showcase"]
 
 [workspace.package]
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -67,10 +67,10 @@ exclude = [
 
 [dependencies]
 laravel-rust = { version = "0.7", default-features = false, features = ["database"] }
-redhaven-tenantry-database-url = { version = "0.16.0", path = "crates/database-url" }
-redhaven-tenantry-guard = { version = "0.16.0", path = "crates/guard" }
-redhaven-tenantry-host = { version = "0.16.0", path = "crates/host" }
-redhaven-tenantry-macros = { version = "0.16.0", path = "crates/macros" }
+redhaven-tenantry-database-url = { version = "0.17.0", path = "crates/database-url" }
+redhaven-tenantry-guard = { version = "0.17.0", path = "crates/guard" }
+redhaven-tenantry-host = { version = "0.17.0", path = "crates/host" }
+redhaven-tenantry-macros = { version = "0.17.0", path = "crates/macros" }
 # Which tenant the running work is for, shared with the packages that hold tenant data.
 redhaven-tenant-contract = { version = "1.0.1", path = "contract" }
 form_urlencoded = "1"
