@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Publishes the crates of the workspace to crates.io, each before the crates that depend on it. A
-# crate whose version crates.io has already stays out: `redhaven-tenant-contract`, which keeps a
-# version of its own, and each crate that a run before this one uploaded before it stopped. A run where
-# crates.io has each crate publishes nothing. `.github/workflows/release.yml` runs it on main. The
-# arguments go to `cargo publish`: `scripts/publish --dry-run` uploads nothing.
+# crate with `publish = false`, such as `readme/`, stays out. A crate whose version crates.io has
+# already stays out too: `redhaven-tenant-contract`, which keeps a version of its own, and each crate
+# that a run before this one uploaded before it stopped. A run where crates.io has each crate
+# publishes nothing. `.github/workflows/release.yml` runs it on main. The arguments go to
+# `cargo publish`: `scripts/publish --dry-run` uploads nothing.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-packages=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | "\(.name) \(.version)"')
+packages=$(cargo metadata --no-deps --format-version 1 |
+  jq -r '.packages[] | select(.publish != []) | "\(.name) \(.version)"')
 exclude=()
 features=()
 left=0

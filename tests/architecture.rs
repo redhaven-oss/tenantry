@@ -592,6 +592,39 @@ fn tenantry_asks_for_the_version_of_redhaven_tenant_contract_in_contract() {
 }
 
 #[test]
+fn each_member_outside_crates_and_contract_is_never_published() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let manifest = |folder: &str| {
+        fs::read_to_string(format!("{root}/{folder}/Cargo.toml"))
+            .unwrap_or_else(|_| panic!("{folder}/Cargo.toml is readable"))
+    };
+    let workspace = manifest(".");
+    let members = workspace
+        .split_once("\nmembers = [")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(members, _)| members)
+        .expect("Cargo.toml lists the members of the workspace");
+    let broken: Vec<_> = members
+        .split(',')
+        .map(|member| member.trim().trim_matches('"'))
+        .filter(|member| !member.is_empty() && *member != "contract")
+        .filter(|member| !member.starts_with("crates/"))
+        .filter(|member| {
+            let manifest = manifest(member);
+            !manifest.lines().any(|line| line == "publish = false")
+        })
+        .collect();
+
+    assert!(
+        broken.is_empty(),
+        "\nThe members {broken:?} can be published. A member of the workspace outside crates/ and \
+         contract/ holds tests or tools, and `scripts/publish` would publish it beside \
+         `redhaven-tenantry`. Give its `[package]` the line `publish = false`, or move a library \
+         crate to crates/.\n",
+    );
+}
+
+#[test]
 fn the_crates_of_crates_keep_the_framework_out() {
     let mut broken = Vec::new();
     for krate in crates() {

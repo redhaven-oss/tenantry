@@ -312,7 +312,7 @@ use laravel::model::model;
 #[model]
 pub struct Project {
     pub id: i64,
-    pub tenant_id: i64,
+    pub tenant_id: String,
     pub name: String,
 }
 ```
@@ -322,7 +322,7 @@ Name the model with `tenant_model`. Its table becomes a tenant table, with the m
 ```rust
 use redhaven_tenantry::TenantryServiceProvider;
 
-TenantryServiceProvider::new().tenant_model::<Project>();
+TenantryServiceProvider::new().tenant_model::<Project>()
 ```
 
 The guard checks only the tables that the provider names. So each statement on the table of a tenant model that it doesn't name fails with `Error::UnnamedTenantModel`, which names the call, in `central` too. A statement that changes the schema, such as a migration's, still runs.
@@ -345,7 +345,7 @@ use redhaven_tenantry::{TenantTable, TenantryServiceProvider};
 
 TenantryServiceProvider::new()
     .tenant_table("projects")
-    .tenant_table(TenantTable::new("documents").column("team_id").key("uuid"));
+    .tenant_table(TenantTable::new("documents").column("team_id").key("uuid"))
 ```
 
 The rest of this section uses `tenant_id` and `id`. For such a table, read them as the names that it gave.
@@ -424,14 +424,18 @@ A model with `#[model(hooks)]` keeps its own `impl Hooks`. Mark it with `#[redha
 #[model(hooks)]
 pub struct Project {
     pub id: i64,
-    pub tenant_id: i64,
+    pub tenant_id: String,
     pub name: String,
+    pub locale: String,
 }
 
 #[redhaven_tenantry::hooks]
 impl Hooks for Project {
     async fn creating(project: &mut Draft<Self>) -> laravel::Result<()> {
         // `tenant_id` is set here.
+        let tenant = redhaven_tenantry::tenant().await?;
+        project.set(Project::locale, tenant.get("locale").unwrap_or("en".to_owned()));
+
         Ok(())
     }
 }
@@ -573,7 +577,7 @@ use redhaven_tenantry::{TenantTable, TenantryServiceProvider};
 TenantryServiceProvider::new()
     .tenant_model::<Label>()
     .tenant_model::<Ticket>()
-    .tenant_table(TenantTable::join("label_ticket", ["label_id", "ticket_id"]));
+    .tenant_table(TenantTable::join("label_ticket", ["label_id", "ticket_id"]))
 ```
 
 Then, in `run`:
@@ -694,7 +698,7 @@ pub struct Ticket {
 
 TenantryServiceProvider::new()
     .tenant_database(tenant_migrations())
-    .tenant_model::<Ticket>();
+    .tenant_model::<Ticket>()
 ```
 
 Without the connection, each query of the model inside `run` goes to the tenant's database, which has no `tickets` table. It fails with the database's error, such as `relation "tickets" does not exist (Connection: tenant_acme, ...)`. A query of a table without a tenant model names the connection too, as in `db::connection("postgres")?.table("replies")`. In `central`, the default connection is the application's own, so a query there needs no name.

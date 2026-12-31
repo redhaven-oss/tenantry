@@ -20,6 +20,9 @@
 /tests/architecture.rs        @therecluse26
 /tests/lifecycle.rs           @therecluse26
 
+# The rule that each Rust example of a README compiles.
+/readme/tests/examples.rs     @therecluse26
+
 # `redhaven-tenant-contract`: its lints and bans, `links` and the build script that `links` needs,
 # the lint list of its library, and the rules of its public API, its modules, and its `Cargo.toml`.
 /contract/Cargo.toml            @therecluse26
