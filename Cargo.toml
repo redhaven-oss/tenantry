@@ -1,12 +1,13 @@
 [workspace]
 # The crates of `crates/` are internal. `contract` is `redhaven-tenant-contract`: public, with a
-# version of its own.
+# version of its own. `readme` holds the Rust examples of the README, and is never published.
 members = [
   "contract",
   "crates/database-url",
   "crates/guard",
   "crates/host",
   "crates/macros",
+  "readme",
 ]
 default-members = [
   ".",
@@ -15,6 +16,7 @@ default-members = [
   "crates/guard",
   "crates/host",
   "crates/macros",
+  "readme",
 ]
 # The showcase app is a package of its own, with its own lock file and build folder. No check of
 # the crate builds it.
