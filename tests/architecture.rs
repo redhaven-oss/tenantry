@@ -163,6 +163,61 @@ fn only_its_owners_use_each_framework_surface() {
 }
 
 #[test]
+fn clippy_sees_each_file_that_sends_text_as_sql() {
+    let mut broken = Vec::new();
+    let mut sends = 0;
+    for (file, text) in rust_files("") {
+        let found = SqlText::read(&text);
+        sends += usize::from(found.imported);
+        broken.extend(found.hidden().into_iter().map(|line| {
+            format!(
+                "{file}:{line} sends text as SQL with no bound values, and Clippy doesn't see it: \
+                 its ban of `AssertSqlSafe` sees a `use` that names the type, but no call by a \
+                 path or through a glob. Bind the values with the query builder or `db::query!`. \
+                 If no value can bind, write `use laravel::db::AssertSqlSafe;` and the name \
+                 alone. Clippy then says who may."
+            )
+        }));
+    }
+    assert!(
+        sends > 0,
+        "No file has a `use` of `AssertSqlSafe`. If the framework gave the type another name, \
+         change it in `SqlText` of tests/architecture.rs and in clippy.toml."
+    );
+
+    assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
+}
+
+#[test]
+fn sql_text_is_hidden_without_a_use_that_names_it() {
+    for (code, hidden) in [
+        ("fn f() { q(db::AssertSqlSafe(t)) }", true),
+        ("fn f() { t.map(laravel::db::AssertSqlSafe) }", true),
+        ("fn f() { db::raw!(db::AssertSqlSafe(t)) }", true),
+        ("use laravel::db::*; fn f() { q(AssertSqlSafe(t)) }", true),
+        (
+            "use laravel::db::*; fn f() { db::raw!(AssertSqlSafe(t)) }",
+            true,
+        ),
+        (
+            "use laravel::db::{self, AssertSqlSafe}; fn f() { q(db::AssertSqlSafe(t)) }",
+            true,
+        ),
+        (
+            "use laravel::db::{self, AssertSqlSafe}; fn f() { q(AssertSqlSafe(t)) }",
+            false,
+        ),
+        (
+            "fn f() { use laravel::db::AssertSqlSafe; db::raw!(AssertSqlSafe(t)) }",
+            false,
+        ),
+        ("fn f() { db::query!(\"select {id}\") }", false),
+    ] {
+        assert_eq!(!SqlText::read(code).hidden().is_empty(), hidden, "{code}");
+    }
+}
+
+#[test]
 fn src_uses_no_item_that_the_framework_hides() {
     let source = Source::read();
     let mut broken = Vec::new();
@@ -794,6 +849,27 @@ fn files() -> Vec<(String, String)> {
     files
 }
 
+/// Each Rust file of the repository in `folder` and below, as `tests/common/mod.rs`, with its text.
+/// `folder` is empty, or ends in `/`.
+fn rust_files(folder: &str) -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    let root = env!("CARGO_MANIFEST_DIR");
+    for entry in fs::read_dir(format!("{root}/{folder}")).expect("a folder is readable") {
+        let path = entry.expect("a folder is readable").path();
+        let name = path.file_name().expect("a name").to_string_lossy();
+        let file = format!("{folder}{name}");
+        if path.is_dir() {
+            if name != "target" && name != "node_modules" && !name.starts_with('.') {
+                files.extend(rust_files(&format!("{file}/")));
+            }
+        } else if name.ends_with(".rs") {
+            let text = fs::read_to_string(&path).expect("a Rust file is readable");
+            files.push((file, text));
+        }
+    }
+    files
+}
+
 /// Each file of the library crates, as `src/tenant.rs`, with its text.
 fn library_files() -> Vec<(String, String)> {
     let crates = crates()
@@ -1063,6 +1139,69 @@ impl<'ast> Visit<'ast> for Paths {
             .iter()
             .map(|segment| segment.ident.to_string());
         self.add(segments.collect(), path.span().start().line);
+        visit::visit_path(self, path);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        visit::visit_macro(self, mac);
+        self.add_tokens(mac.tokens.clone());
+    }
+}
+
+/// Where a file names `AssertSqlSafe`, which sends text as SQL.
+#[derive(Default)]
+struct SqlText {
+    /// A `use` names it. Clippy sees that.
+    imported: bool,
+    /// The line of each name in code and in the tokens of macro calls, and whether it ends a path,
+    /// as in `db::AssertSqlSafe`.
+    named: Vec<(usize, bool)>,
+}
+
+impl SqlText {
+    const NAME: &str = "AssertSqlSafe";
+
+    fn read(text: &str) -> Self {
+        let mut found = Self::default();
+        found.visit_file(&syn::parse_file(text).expect("a file of the repository parses"));
+        found
+    }
+
+    /// The lines that Clippy doesn't see.
+    fn hidden(&self) -> Vec<usize> {
+        self.named
+            .iter()
+            .filter(|(_, by_path)| *by_path || !self.imported)
+            .map(|(line, _)| *line)
+            .collect()
+    }
+
+    fn add_tokens(&mut self, tokens: TokenStream) {
+        let mut by_path = false;
+        for token in tokens {
+            match &token {
+                TokenTree::Group(group) => self.add_tokens(group.stream()),
+                TokenTree::Ident(name) if name == Self::NAME => {
+                    self.named.push((name.span().start().line, by_path));
+                }
+                _ => {}
+            }
+            by_path = matches!(&token, TokenTree::Punct(punct) if punct.as_char() == ':');
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for SqlText {
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        let mut paths = expand(&item.tree).into_iter();
+        self.imported |= paths.any(|path| path.last().is_some_and(|name| name == Self::NAME));
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        if last(path) == Self::NAME {
+            let line = path.span().start().line;
+            self.named.push((line, path.segments.len() > 1));
+        }
         visit::visit_path(self, path);
     }
 
