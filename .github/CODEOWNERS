@@ -18,6 +18,7 @@
 
 # The rules of the module graph, the crates, and comments. The life-cycle model and its `AWAITS`.
 /tests/architecture.rs        @therecluse26
+/tests/architecture/          @therecluse26
 /tests/lifecycle.rs           @therecluse26
 
 # The rule that each Rust example of a README compiles.
