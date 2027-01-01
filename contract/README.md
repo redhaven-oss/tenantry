@@ -5,7 +5,7 @@ Which tenant the running work is for: in a tenant, in central, or outside both.
 This crate is the agreement between a tenancy package and the packages that hold tenant data. The two never depend on each other. Each depends on this crate alone.
 
 - A tenancy package, such as [`redhaven-tenantry`](https://crates.io/crates/redhaven-tenantry), says which tenant the work is for. It submits a `Tenancy` with `tenancy!`, and runs each piece of work in a scope with `enter`.
-- A package that holds rows of tenants reads `current()` before it reads or writes them. It submits each table that holds them with `tenant_table!`, so the tenancy package can delete a tenant's rows.
+- A package that holds rows of tenants reads `current()` before it reads or writes them. It submits each table that holds them with `tenant_table!`, so the tenancy package can delete a tenant's rows. When a tenant has a database of its own, `connection()` names the connection to it.
 - A package that runs work in the background for each tenant pages through the tenants with `list`, runs work in a tenant's scope with `run`, and calls `hold` last in each transaction that wrote tenant data. A tenancy package lets it do so with `Tenancy::visits`.
 
 An application calls none of them. It uses the functions of its tenancy package.
