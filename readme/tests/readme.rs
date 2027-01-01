@@ -114,7 +114,6 @@ mod installation {
             providers.add(
                 TenantryServiceProvider::new()
                     .identify(by::domain()) // find the tenant of each request
-                    .tenant_database(tenant_migrations()) // a database for each tenant
                     .tenant_model::<Project>(), // a shared table with a `tenant_id`
             );
         })
@@ -125,22 +124,44 @@ mod installation {
     }
 
     #[laravel::test(app = app)]
-    async fn the_application_boots(app: Application) {
-        app.command("tenants:list").await.assert_successful();
+    async fn running_work_in_the_application_of_the_installation(
+        _app: Application,
+    ) -> laravel::Result<()> {
+        use redhaven_tenantry::{TenantId, central, run};
+
+        for id in ["acme", "globex"] {
+            let id: TenantId = id.parse()?;
+            redhaven_tenantry::tenants::create().id(&id).await?;
+            run(&id, || Project::factory().create()).await?;
+        }
+
+        let acme: TenantId = "acme".parse()?;
+        let projects = run(&acme, || Project::ours().get()).await?;
+        let total = central(|| Project::query().count()).await?;
+
+        assert_eq!(projects.len(), 1);
+        assert_eq!(total, 2);
+        Ok(())
     }
-}
 
-#[laravel::test(app = one_database)]
-async fn running_work_as_a_tenant(_app: Application) -> laravel::Result<()> {
-    use redhaven_tenantry::{TenantId, central, run};
+    #[test]
+    fn the_readme_makes_each_folder_of_tenant_migrations_before_it_names_the_folder() {
+        let readme = include_str!("../../README.md");
+        let named: Vec<_> = readme
+            .match_indices("tenant_migrations = \"")
+            .filter_map(|(at, _)| Some((at, readme[at..].split('"').nth(1)?)))
+            .collect();
 
-    let acme: TenantId = "acme".parse()?;
-    let projects = run(&acme, || Project::ours().get()).await?;
-    let total = central(|| Project::query().count()).await?;
-
-    assert!(projects.is_empty());
-    assert_eq!(total, 0);
-    Ok(())
+        assert_ne!(named.len(), 0);
+        for (at, folder) in named {
+            assert!(
+                readme[..at].contains(&format!("\nmkdir -p {folder}\n")),
+                "README.md names `{folder}` in `tenant_migrations!`, and no step before it makes \
+                 the folder, so a new application doesn't compile. Add a ```sh block with \
+                 `mkdir -p {folder}` before it.",
+            );
+        }
+    }
 }
 
 mod finding_the_tenant_of_a_request {

@@ -27,23 +27,22 @@ Tenantry brings its own crates with it, such as `redhaven-tenantry-guard` and `r
 
 It brings [`redhaven-tenant-contract`](contract) too, which this repository also holds. That crate is public, while Tenantry's own crates are internal. It is the agreement between a tenancy package, such as Tenantry, and the packages that hold tenant data, so that neither depends on the other. A package with tenant data adds it, and your application doesn't need to. It has three rules. A build has one copy of it, and its `links` key makes Cargo refuse a second. It is 1.x forever, and a release only adds to its public API. It depends on `tokio` and `inventory` alone. It keeps a version of its own. It was `redhaven-tenant` until 1.1.0.
 
-Register the provider in `src/app.rs`, and call the methods for the parts that you want:
+Register the provider in `src/app.rs`, and name each [tenant model](#one-database) of your application, such as `Project`:
 
 ```rust
 use redhaven_tenantry::{TenantryServiceProvider, by};
-
-redhaven_tenantry::tenant_migrations!(fn tenant_migrations = "database/migrations/tenant");
 
 Application::configure()
     .with_providers(|providers| {
         providers.add(
             TenantryServiceProvider::new()
-                .identify(by::domain())                 // find the tenant of each request
-                .tenant_database(tenant_migrations())   // a database for each tenant
-                .tenant_model::<Project>(),             // a shared table with a `tenant_id`
+                .identify(by::domain())       // find the tenant of each request
+                .tenant_model::<Project>(),   // a shared table with a `tenant_id`
         );
     })
 ```
+
+To give each tenant a database of its own instead, call `tenant_database`, as "[A database for each tenant](#a-database-for-each-tenant)" says. An application can have [both](#tenant-tables-beside-tenant-databases).
 
 With `identify` or `tenant_database`, Tenantry adds the `tenants` and `domains` tables to the application's migrations. Run `laravel migrate` once.
 
@@ -627,7 +626,13 @@ Limits of tenant keys:
 
 ## A database for each tenant
 
-`tenant_database` takes the migrations that build a tenant's database. Keep them in a folder of their own, apart from the application's migrations.
+`tenant_database` takes the migrations that build a tenant's database. Keep them in a folder of their own, apart from the application's migrations. Make the folder first, because the application doesn't compile without it:
+
+```sh
+mkdir -p database/migrations/tenant
+```
+
+Git keeps no empty folder, so add a tenant migration before you commit. Then name the folder:
 
 ```rust
 redhaven_tenantry::tenant_migrations!(fn tenant_migrations = "database/migrations/tenant");
