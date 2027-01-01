@@ -4,8 +4,9 @@ name: Release
 # `scripts/publish` leaves out each crate whose version crates.io has, such as
 # `redhaven-tenant-contract`, which keeps a version of its own, so a push without a new version
 # publishes nothing. A change to `scripts/publish` or to this file runs it too, and a run by hand
-# publishes what a run that failed left. Then a tag names the commit of each new version, unless the
-# tag exists: `v` + the version of `redhaven-tenantry`, and `contract-v` + the version of the contract.
+# publishes what a run that failed left. Then `scripts/tag-release` tags the commit of each new version
+# and writes its GitHub release, each unless it exists: `v` + the version of `redhaven-tenantry`, and
+# `contract-v` + the version of the contract.
 #
 # `check` builds and tests, and has no key. `publish` has the key, and builds nothing, so no build
 # script runs beside the key. crates.io gives the key to this file in the environment `release` for 30
@@ -65,7 +66,7 @@ jobs:
         run: scripts/publish --no-verify
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.key.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
-      - name: Tag each version, unless the tag exists
+      - name: Tag each version, and write its GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -73,9 +74,5 @@ jobs:
             | if .name == "redhaven-tenantry" then "v" + .version
               elif .name == "redhaven-tenant-contract" then "contract-v" + .version
               else empty end' | while read -r tag; do
-            if git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY" "refs/tags/$tag" > /dev/null; then
-              echo "The tag $tag exists already."
-            else
-              gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA"
-            fi
+            scripts/tag-release "$tag"
           done
