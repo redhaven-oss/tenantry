@@ -1,6 +1,9 @@
 /target
 /mutants.out*
 
+# What Evidence Kit records before it posts it.
+/.evidence/
+
 # The showcase app's build output and local files.
 /examples/showcase/target
 /examples/showcase/node_modules
