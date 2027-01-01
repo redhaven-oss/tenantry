@@ -20,7 +20,7 @@ Each rule of this crate is a check, and each failure names its fix:
   - For a bug fix, `regress --claim "..." --tests tests/<name>.rs --test-cmd "cargo test --test <name>"` shows that the test fails on `main` and passes here.
   - For another change that a command can show, use `run --kind cli --claim "..." --expect-output "..." -- <command>`.
   - When CI's checks already show all of it, use `none --reason "..."`.
-  - `post --pr <number>` posts it and sets the status. After a push, record what changed and post again.
+  - `post --pr <number>` posts it and sets the status. When it warns that it couldn't set the status, run `gh api repos/redhaven-oss/tenantry/actions/workflows/evidence.yml/dispatches -f ref=main -f 'inputs[pr]=<number>'`. After a push, record what changed and post again.
 
 When a review corrects the same mistake twice, add a check instead of a line in this file. Take the first that fits: a type that makes the mistake impossible, a `clippy.toml` entry, a lint, a rule in `tests/architecture.rs`, a behaviour test. Write its message for the next agent, and name the fix in it.
 

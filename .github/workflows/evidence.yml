@@ -6,6 +6,12 @@ on:
   pull_request:
   issue_comment:
     types: [created, edited, deleted]
+  # Evidence starts no run by itself, and a cloud session can't write the status. So it starts this.
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: The number of the pull request
+        required: true
 
 permissions:
   contents: read
@@ -14,7 +20,7 @@ permissions:
   statuses: write
 
 concurrency:
-  group: evidence-${{ github.event.pull_request.number || github.event.issue.number }}
+  group: evidence-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
   cancel-in-progress: true
 
 jobs:
@@ -22,7 +28,8 @@ jobs:
   # of a pull request from a fork can't write a status.
   status:
     if: >-
-      github.event_name == 'pull_request'
+      github.event_name == 'workflow_dispatch'
+      || github.event_name == 'pull_request'
       && github.event.pull_request.user.type != 'Bot'
       && github.event.pull_request.head.repo.full_name == github.repository
       || github.event.issue.pull_request
