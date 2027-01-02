@@ -9,6 +9,7 @@ use laravel::config::app::Environment;
 use laravel::config::database::{ConnectionConfig, Host, Source};
 use laravel::db::{self, Connection, Driver, QueryInfo};
 use redhaven_tenantry_database_url::{database_of, file_stem, with_database, with_suffix};
+use sha1::{Digest, Sha1};
 use tokio::sync::Mutex;
 
 use crate::migrator::{self, TenantMigrations};
@@ -134,12 +135,16 @@ async fn in_one_process<T>(
             let lock = held.query(until_the_transaction_ends).bind(database);
             lock.statement().await?;
         } else {
+            let database = match database {
+                Some(database) => Some(database),
+                None => held.query(CURRENT_DATABASE).scalar::<String>().await?,
+            };
+            let as_each_version_names_it = database.map(mysql_lock_of);
             let until_the_session_ends_or_a_day_as_mariadb_has_no_endless_wait =
-                "SELECT CAST(GET_LOCK(CONCAT('tenantry:', SHA1(COALESCE(?, DATABASE()))), 86400) \
-                 AS CHAR)";
+                "SELECT CAST(GET_LOCK(?, 86400) AS CHAR)";
             let lock = held
                 .query(until_the_session_ends_or_a_day_as_mariadb_has_no_endless_wait)
-                .bind(database);
+                .bind(as_each_version_names_it);
             if lock.scalar::<String>().await?.as_deref() != Some("1") {
                 return Err(Error::MigrationLock.into());
             }
@@ -151,6 +156,14 @@ async fn in_one_process<T>(
     session.close().await;
 
     done
+}
+
+fn mysql_lock_of(database: String) -> String {
+    Sha1::digest(database)
+        .iter()
+        .fold("tenantry:".to_owned(), |name, byte| {
+            format!("{name}{byte:02x}")
+        })
 }
 
 async fn lock_file(connection: &Connection) -> laravel::Result<Option<std::fs::File>> {
@@ -264,7 +277,7 @@ async fn copy() -> laravel::Result<String> {
     };
     let (current, configured) = match central.driver() {
         Driver::Postgres => ("SELECT current_database()::text", database_of(url)),
-        Driver::MySql | Driver::MariaDb => ("SELECT CAST(DATABASE() AS CHAR)", database_of(url)),
+        Driver::MySql | Driver::MariaDb => (CURRENT_DATABASE, database_of(url)),
         Driver::Sqlite => (SQLITE_FILE_OR_EMPTY_IN_MEMORY, file_stem(url)),
     };
     let current = central.query(current).scalar::<String>().await?;
@@ -276,6 +289,8 @@ async fn copy() -> laravel::Result<String> {
         .unwrap_or_default()
         .to_owned())
 }
+
+const CURRENT_DATABASE: &str = "SELECT CAST(DATABASE() AS CHAR)";
 
 const SQLITE_FILE_OR_EMPTY_IN_MEMORY: &str =
     "SELECT file FROM pragma_database_list WHERE name = 'main'";

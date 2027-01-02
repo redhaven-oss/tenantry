@@ -30,6 +30,7 @@ use redhaven_tenantry::{
     tenants,
 };
 use serde_json::json;
+use sha1::{Digest, Sha1};
 use tokio::sync::Notify;
 
 impl Deployment {
@@ -105,10 +106,8 @@ impl Deployment {
             };
         };
         if server.driver() != Driver::Postgres {
-            let lock = db::query!(
-                &server,
-                "SELECT GET_LOCK(CONCAT('tenantry:', SHA1({database})), 0)"
-            );
+            let name = mysql_lock_of(&database);
+            let lock = db::query!(&server, "SELECT GET_LOCK({name}, 0)");
             let held = lock.scalar::<i64>().await? == Some(1);
             return Ok(held.then_some(Held::Session(server)));
         }
@@ -139,6 +138,25 @@ impl Deployment {
 
         Ok(())
     }
+}
+
+/// The name of the lock on a database of MySQL or MariaDB.
+fn mysql_lock_of(database: &str) -> String {
+    Sha1::digest(database)
+        .iter()
+        .fold("tenantry:".to_owned(), |name, byte| {
+            format!("{name}{byte:02x}")
+        })
+}
+
+/// Tenantry 0.17.1 let MySQL compute the name, and this one is from MySQL 8.4. Processes of two
+/// versions run at once in a deploy. With two names, both could migrate one database at once.
+#[test]
+fn each_version_takes_the_same_lock_on_mysql() {
+    assert_eq!(
+        mysql_lock_of("tenantry_acme"),
+        "tenantry:2a27a205b37e1a9704a8ec7a947d79d14d65026d"
+    );
 }
 
 /// The lock of another process on a tenant's database. It ends when its file or its session closes.
@@ -1271,25 +1289,26 @@ async fn tenants_beside_t(rows: usize) -> laravel::Result<()> {
     .await
 }
 
-/// How MySQL or MariaDB reads `table` for the delete of the rows of `t`: `range`, through the
-/// index of `tenant_id`, or `ALL`, a scan of the whole table.
-async fn plan_of_the_delete_of_t(table: &str) -> laravel::Result<String> {
-    let explain = format!("EXPLAIN FORMAT=JSON DELETE FROM {table} WHERE tenant_id = 't'");
+/// How MySQL or MariaDB reads the table of a delete: `range` or `ref`, through the index `key`, or
+/// `ALL`, a scan of the whole table.
+#[derive(db::FromRow)]
+struct Plan {
+    r#type: String,
+    key: Option<String>,
+}
+
+async fn plan_of(delete: &str) -> laravel::Result<Plan> {
+    // MySQL 9 changed the JSON of a plan, and the format of a plain `EXPLAIN`.
+    let explain = format!("EXPLAIN FORMAT=TRADITIONAL {delete}");
     let plan = central(|| async {
         let application = db::default_connection()?;
         application
             .query(AssertSqlSafe(explain))
-            .scalar::<String>()
+            .select_as::<Plan>()
             .await
-    })
-    .await?
-    .unwrap_or_default();
-    let access = plan
-        .split("\"access_type\"")
-        .nth(1)
-        .and_then(|rest| rest.split('"').nth(1));
+    });
 
-    Ok(access.unwrap_or_default().to_owned())
+    Ok(plan.await?.into_iter().next().expect("a plan"))
 }
 
 /// Notifies when a delete from `table` is about to run. A tenant's delete locks the tenant's row,
@@ -1368,7 +1387,8 @@ async fn inserts_beside_a_delete(
         let driver = db::default_connection()?.driver();
         if matches!(driver, Driver::MySql | Driver::MariaDb) {
             for table in ["replies", "tickets"] {
-                let read = plan_of_the_delete_of_t(table).await?;
+                let delete = format!("DELETE FROM {table} WHERE tenant_id = 't'");
+                let read = plan_of(&delete).await?.r#type;
                 assert_eq!(read, plan, "the server reads `{table}` with another plan");
             }
         }
@@ -1801,13 +1821,26 @@ const NOTES_WITH_AN_INDEX_OF_EACH_SHAPE: [(&str, Option<&str>); 9] = [
     ("notes`quoted", None),
 ];
 
+/// Whether MySQL refuses a change of a table without transactions, such as `notes_hashed`, in a
+/// transaction. It does with `enforce_gtid_consistency` ON, the default of MySQL 26.10.
+async fn refuses_a_table_without_transactions() -> laravel::Result<bool> {
+    let application = db::default_connection()?;
+    if application.driver() != Driver::MySql {
+        return Ok(false);
+    }
+    let refuses = "SELECT CAST(@@GLOBAL.enforce_gtid_consistency = 'ON' AS SIGNED)";
+
+    Ok(central(|| application.query(refuses).scalar::<i64>()).await? == Some(1))
+}
+
 /// On MySQL and MariaDB, the delete names an index of a tenant table only when the server reads
 /// the tenant's rows through it alone. An index whose first part is another column, or an
 /// expression, reads other rows. The server refuses a hint of an invisible or ignored index with
 /// error 1176. It reads a full-text index with a scan, and a prefix index reads the rows of each
 /// tenant whose ID starts the same, such as `acmes` beside `acme`. The test asserts the index
 /// that each delete names, and that the server reads that index for the same statement of the
-/// tenant `acmes`, which still has a row beside a row of `beta`.
+/// tenant `acmes`, which still has a row beside a row of `beta`. Where the server refuses a table
+/// without transactions, the delete fails and keeps the tenant, until the table has them.
 #[laravel::test]
 async fn a_delete_names_only_an_index_that_reads_the_tenant_rows_alone() -> laravel::Result<()> {
     let deployment = Deployment::new("index_shapes");
@@ -1827,6 +1860,12 @@ async fn a_delete_names_only_an_index_that_reads_the_tenant_rows_alone() -> lara
                  'two'), ('acmes', 'three'), ('beta', 'four')"
             );
             central(|| application.query(AssertSqlSafe(notes)).statement()).await?;
+        }
+        if refuses_a_table_without_transactions().await? {
+            assert!(tenants::delete(&acme).await.is_err());
+            assert!(tenants::find(&acme).await?.is_some());
+            let transactional = "ALTER TABLE notes_hashed ENGINE = InnoDB";
+            central(|| application.query(transactional).statement()).await?;
         }
         let deletes = Arc::new(Mutex::new(Vec::new()));
         db::listen({
@@ -1854,15 +1893,9 @@ async fn a_delete_names_only_an_index_that_reads_the_tenant_rows_alone() -> lara
             assert_eq!(named, index, "{sql}");
             if index.is_some() {
                 let of_the_tenant_beside = sql.replace("= 'acme'", "= 'acmes'");
-                let plan = format!("EXPLAIN FORMAT=JSON {of_the_tenant_beside}");
-                let plan = central(|| application.query(AssertSqlSafe(plan)).scalar::<String>());
-                let plan = plan.await?.unwrap_or_default();
-                let reads = format!("\"key\": \"{}\"", index.unwrap_or_default());
-                assert!(plan.contains(&reads), "{table}: {plan}");
-                assert!(
-                    !plan.contains("\"access_type\": \"ALL\""),
-                    "{table}: {plan}"
-                );
+                let plan = plan_of(&of_the_tenant_beside).await?;
+                assert_eq!(plan.key.as_deref(), index, "{table}");
+                assert_ne!(plan.r#type, "ALL", "{table}");
             }
             let left = format!(
                 "SELECT COUNT(*) FROM {} WHERE tenant_id LIKE 'acme%'",
@@ -1923,18 +1956,7 @@ async fn a_scan_of_another_tenant_beside_the_delete_of_a_large_tenant_commits()
             Driver::MySql | Driver::MariaDb
         );
         if mysql {
-            let explain = format!("EXPLAIN FORMAT=JSON {its_own}");
-            let plan = central(|| async {
-                let application = db::default_connection()?;
-                application
-                    .query(AssertSqlSafe(explain))
-                    .scalar::<String>()
-                    .await
-            });
-            assert!(
-                plan.await?.unwrap_or_default().contains("\"ALL\""),
-                "no scan"
-            );
+            assert_eq!(plan_of(its_own).await?.r#type, "ALL", "no scan");
         }
         let work = other_work()?;
         let mut zz = work.begin().await?;
