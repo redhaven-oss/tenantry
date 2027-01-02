@@ -16,6 +16,7 @@ Each rule of this crate is a check, and each failure names its fix. [`AGENTS.md`
    ```sh
    docker run -d --rm --name tenantry-pg -e POSTGRES_PASSWORD=secret -e POSTGRES_DB=tenantry -p 5432:5432 postgres:17
    docker run -d --rm --name tenantry-mysql -e MYSQL_ROOT_PASSWORD=secret -e MYSQL_DATABASE=tenantry -p 3306:3306 mysql:8.4
+   docker run -d --rm --name tenantry-mysql-newest -e MYSQL_ROOT_PASSWORD=secret -e MYSQL_DATABASE=tenantry -p 3308:3306 mysql:26.10
    docker run -d --rm --name tenantry-mariadb -e MARIADB_ROOT_PASSWORD=secret -e MARIADB_DATABASE=tenantry -p 3307:3306 mariadb:11.7
    ```
 

@@ -154,6 +154,7 @@ const AWAITS: &[(&str, &[&str])] = &[
             "begin",
             "statement",
             "scalar",
+            "scalar",
             "scope",
             "close",
         ],
@@ -323,7 +324,8 @@ enum Step {
     Enter,
     /// `tenant::within`: waits for the listener to end. A listener that fails is reported.
     Listen,
-    /// `database::in_one_process`: waits for the lock of the database.
+    /// `database::in_one_process`: waits for the lock of the database. On MySQL and MariaDB, a
+    /// connection without a URL reads the name of its database first. That changes nothing.
     LockDatabase,
     /// `registry::prepare`: inside the lock, the tenant must still have a row.
     Recheck,

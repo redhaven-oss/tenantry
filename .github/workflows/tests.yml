@@ -56,6 +56,17 @@ jobs:
         options: >-
           --health-cmd "mysqladmin ping -uroot -psecret"
           --health-interval 5s --health-timeout 5s --health-retries 20
+      # The newest MySQL. The one above is the oldest with support, and `default.json` of
+      # redhaven-maintenance keeps Renovate from raising it.
+      mysql-newest:
+        image: mysql:26.10
+        env:
+          MYSQL_ROOT_PASSWORD: secret
+          MYSQL_DATABASE: tenantry
+        ports: ["3308:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -uroot -psecret"
+          --health-interval 5s --health-timeout 5s --health-retries 20
       mariadb:
         image: mariadb:11.8
         env:
@@ -71,18 +82,28 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Checks, and the tests on SQLite
         run: scripts/check
+      # Each database runs even when a check or a database before it fails.
       - name: PostgreSQL
+        if: ${{ !cancelled() }}
         run: cargo test
         env:
           TENANTRY_TEST_DATABASE: postgres://postgres:secret@127.0.0.1:5432/tenantry
       - name: MySQL
+        if: ${{ !cancelled() }}
         run: cargo test
         env:
           TENANTRY_TEST_DATABASE: mysql://root:secret@127.0.0.1:3306/tenantry
+      - name: The newest MySQL
+        if: ${{ !cancelled() }}
+        run: cargo test
+        env:
+          TENANTRY_TEST_DATABASE: mysql://root:secret@127.0.0.1:3308/tenantry
       # The framework's `refresh_database` fails with this setting on, which is MariaDB's default.
       - name: Turn off snapshot isolation on MariaDB
+        if: ${{ !cancelled() }}
         run: mysql -h 127.0.0.1 -P 3307 -uroot -psecret -e "SET GLOBAL innodb_snapshot_isolation = OFF"
       - name: MariaDB
+        if: ${{ !cancelled() }}
         run: cargo test
         env:
           TENANTRY_TEST_DATABASE: mariadb://root:secret@127.0.0.1:3307/tenantry
