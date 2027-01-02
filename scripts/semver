@@ -23,7 +23,7 @@ unchanged_at_its_version() {
   files=$(mktemp -d)
   trap 'rm -rf "$files"' EXIT
   mkdir "$files/released" "$files/here"
-  curl -sSfL "https://static.crates.io/crates/$crate/$crate-$version.crate" | tar -xz -C "$files/released"
+  curl -sSfL --retry 3 "https://static.crates.io/crates/$crate/$crate-$version.crate" | tar -xz -C "$files/released"
   cargo package -p "$crate" --no-verify --allow-dirty --quiet
   tar -xzf "$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)/package/$crate-$version.crate" \
     -C "$files/here"
